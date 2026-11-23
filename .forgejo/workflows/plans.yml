@@ -222,7 +222,9 @@ jobs:
           # pytest-randomly is deliberate: this suite's env-leak class of bug
           # (a var read at import, not cleared between loads) is invisible in
           # a fixed order and was found twice by random ordering.
-          .venv/bin/python -m pip install -q pytest pytest-randomly
+          # pytest-xdist runs the suite on several workers (see the step
+          # that runs the whole suite).
+          .venv/bin/python -m pip install -q pytest pytest-randomly pytest-xdist
           end=$(date +%s)
           echo "TIMING label=$CI_LABEL step=install seconds=$((end - start))"
 
@@ -234,7 +236,46 @@ jobs:
           # -rs: a skip's reason goes to the job log, not only a count — the
           # root-user chmod-lease skip is otherwise invisible next to a bare
           # "1 skipped".
-          .venv/bin/python -m pytest -q -rs
+          #
+          # -n 8: eight workers. The suite is 5,302 tests run one at a time,
+          # and this step took 24 to 29 minutes on every push (median 26 on
+          # 2026-11-12, creeping up by the day). The reviewer waits at most 30
+          # minutes for CI, so a slow run meant no review at all. Measured on
+          # opshost, 2026-11-13, same tree: 39 min 13 s in one process, 7 min 36 s
+          # with eight workers, 5,283 passed both times. No single culprit: the
+          # ten slowest tests are 18% of the time and 4,813 tests take under a
+          # second each. The floor is one test of about three minutes
+          # (test_fleet_bundle.py::test_no_function_body_appears).
+          #
+          # Eight and not `auto`: cihost has 16 cores and also serves models.
+          # Runs on different branches overlap (plan 0113), so two of them
+          # are sixteen workers. That figure has not been measured on cihost.
+          #
+          # One seed, one shuffled order, divided between the workers:
+          # pytest-randomly hands every worker the controller's seed. So one
+          # order is exercised per run, as before, and there is no per-worker
+          # seed to look for. Each worker is its own process, so the env-leak
+          # class pytest-randomly is here for cannot cross between workers.
+          #
+          # WHEN A RUN IS RED AND THE SAME TREE IS GREEN ELSEWHERE, check in
+          # this order. It comes BEFORE plan 0113 D5's revert trigger (the
+          # `concurrency:` comment in ci.yml), which describes the same
+          # signature and was written when the suite ran in one process:
+          #   1. Re-run locally with the log's seed and `-n 8`. If it fails,
+          #      the cause is inside one run. Then run the failing worker's
+          #      own tests in its order (`-n 8 -v` prints `[gwN]` per test).
+          #      Failing there too is an order-dependent test; fix the test.
+          #      Passing there is two tests sharing something on the host (a
+          #      port, a fixed path, a launchd label); fix the test, and if
+          #      it cannot be fixed the same day, drop `-n 8` until it is.
+          #   2. If it passes locally with `-n 8` AND with `-n 0`, it is not
+          #      this change. That is D5's case: two runs overlapping.
+          #   3. A test that "ran longer than 300s" is neither. The slowest
+          #      test takes about three minutes alone and fails its limit
+          #      (tests/conftest.py) when the host is busy; seen on opshost on
+          #      2026-11-13 at a load average above 80. Re-run before
+          #      reverting anything.
+          .venv/bin/python -m pytest -q -rs -n 8
           end=$(date +%s)
           echo "TIMING label=$CI_LABEL step=tests seconds=$((end - start))"
 

@@ -61,6 +61,7 @@ class FakeForge:
         self.requests = []               # every request, in order
         self.unmodelled = []             # "METHOD /path" the fake did not serve
         self.ntfy = []                   # bodies POSTed to /ntfy
+        self._faults = []                # [method, compiled path regex, status, times left|None]
         self._id = 0
         self._lock = threading.RLock()
         self._httpd = None
@@ -188,7 +189,31 @@ class FakeForge:
                 return self._unmodelled(method, path)
             if login is None:
                 return 401, None
+            fault = self._fault(method, path[len(API):])
+            if fault is not None:
+                return fault, {"message": "scripted fault (FakeForge.fail)"}
             return self._route(method, path[len(API):], query, body, login)
+
+    def fail(self, method, pattern, status=500, times=None):
+        """Answer `status` to every `method` request whose API path matches
+        `pattern`, `times` times (None: until the forge stops). The request is
+        still recorded. For rehearsing a forge that does not answer, which is
+        an outage the loop must name, not a path this fake forgot to model."""
+        with self._lock:
+            self._faults.append([method, re.compile(pattern), status, times])
+
+    def clear_faults(self):
+        """The forge is back: drop every scripted fault."""
+        with self._lock:
+            self._faults.clear()
+
+    def _fault(self, method, path):
+        for f in self._faults:
+            if f[0] == method and f[1].search(path) and (f[3] is None or f[3] > 0):
+                if f[3] is not None:
+                    f[3] -= 1
+                return f[2]
+        return None
 
     def _unmodelled(self, method, path):
         self.unmodelled.append(f"{method} {path}")
@@ -207,9 +232,44 @@ class FakeForge:
                 return 404, None
             return 200, {"full_name": repo, "default_branch": "main"}
 
+        # Forgejo's `GET /repos/{o}/{r}/branches/{branch}`: 200 with the branch
+        # and its tip when the ref exists in the repository, 404 when it does
+        # not. The branch name may hold slashes (`feat/…`). The loop asks this
+        # to learn whether a stopped session pushed anything.
+        m = re.fullmatch(_REPO + r"/branches/(?P<b>.+)", path)
+        if m and method == "GET":
+            repo = f"{m['o']}/{m['r']}"
+            if repo not in self.repos:
+                return 404, None
+            sha = self._head_sha(repo, m["b"])
+            if not sha:
+                return 404, {"message": "The target couldn't be found."}
+            return 200, {"name": m["b"], "commit": {"id": sha}}
+
         m = re.fullmatch(_REPO + r"/branch_protections", path)
         if m and method == "GET":
             return 200, [{"rule_name": "main", "required_approvals": 2}]
+
+        # Forgejo's issues index asked for pull requests only
+        # (`GET /repos/{o}/{r}/issues?type=pulls`), which fleet-watch's dedupe
+        # scan reads since plan 0218: one issue-shaped row per pull request,
+        # newest first, with the fields that scan uses (`number`, `state`,
+        # `body`, `user`) and Forgejo's `pull_request` stub. Any other `type`
+        # is not modelled: this fake holds no plain issues.
+        m = re.fullmatch(_REPO + r"/issues", path)
+        if m and method == "GET" and (query.get("type") or [""])[0] == "pulls":
+            repo = f"{m['o']}/{m['r']}"
+            if repo not in self.repos:
+                return 404, None
+            state = (query.get("state") or ["open"])[0]
+            rows = [{"number": p["number"], "title": p["title"], "body": p["body"],
+                     "state": p["state"], "user": p["user"],
+                     "created_at": p["created_at"],
+                     "pull_request": {"merged": p["merged"]}}
+                    for p in self.pulls
+                    if p["repo"] == repo and state in ("all", p["state"])]
+            rows.reverse()
+            return 200, self._page(rows, query)
 
         m = re.fullmatch(_REPO + r"/pulls", path)
         if m:

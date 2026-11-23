@@ -200,6 +200,17 @@ def test_the_other_auth_phrases_are_credential_failures(orch, mp, phrase):
     assert mp.classify(_reason(orch, rec)) == "credential"
 
 
+def test_a_fix_rounds_rejection_is_the_same_class(orch, mp):
+    """bin/orchestrator's review loop words a fix round's rejection with the
+    same prefix and the round after the message (2026-11-13). The rule is
+    anchored at the start, so the suffix does not move the class."""
+    reason = _reason(orch, AUTH_RESULT) + " (fix round 2)"
+    assert mp.classify(reason) == "credential"
+    venture = f"{orch.rejected_prefix('v')}: Not logged in (fix round 1)"
+    assert mp.classify(venture) == "credential"
+    assert mp.CREDENTIAL_RULE.search(venture).group(1) == "v"
+
+
 def test_a_429_or_an_overload_is_not_a_credential_failure(orch, mp):
     for rec in (RATE_RESULT, OVERLOAD_RESULT):
         assert orch.read_auth_rejection(_transcript(rec)) is None

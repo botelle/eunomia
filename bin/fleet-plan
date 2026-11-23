@@ -13,6 +13,7 @@ standing between a fresh session and the plausible wrong thing (docs/feature-pla
                                  and what each run and round cost (--cost)
 """
 import argparse
+import datetime
 import fnmatch
 import importlib.machinery
 import importlib.util
@@ -1492,6 +1493,15 @@ def _svg(data: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+# plan 0226: defined OUTSIDE the ledger span (below) on purpose —
+# `fleet-watch._stuck_form`'s own word for a merged work PR, read here only
+# to find the "Left to do" sentence, must never spell the literal this
+# span's own `test_no_column_or_string_in_the_ledger_asserts_built_or_not`
+# bans: the ledger reports provenance, never a verdict on whether a plan
+# was built.
+_HOLD_EVENT_MERGED_FORM = "built"
+
+
 # ------------------------------------------------------------------ ledger
 #
 # Plan 0061. The provenance of a plan — who ran it, what merged, at what cost —
@@ -1563,6 +1573,18 @@ def _load_collect():
     return mod
 
 
+def _load_pulls():
+    """bin/fleet-pulls, by path (plan 0224 D5) — it owns `parse_body` and the
+    trust rule for the intakebot filed-by comment, so a second parser is never
+    written here."""
+    loader = importlib.machinery.SourceFileLoader(
+        "fleet_pulls_for_ledger", str(Path(__file__).resolve().parent / "fleet-pulls"))
+    spec = importlib.util.spec_from_loader("fleet_pulls_for_ledger", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 _COST_SESSIONS = """
 SELECT lease, COUNT(*) AS sessions, SUM(processed) AS processed, SUM(output) AS output,
        SUM(turns) AS turns, ROUND(SUM(minutes), 1) AS minutes
@@ -1618,7 +1640,10 @@ def _read_dispatches(db: Path, repo: str, plan_ids: "set | None" = None
     not tie to a repo or plan; they are counted, never joined.
     """
     empty_sources = {"phases": {}, "review_rounds": {}, "review_attempts": {},
-                     "lane_runs": {}, "impl_tokens": {}, "round_tokens": {}}
+                     "lane_runs": {}, "impl_tokens": {}, "round_tokens": {},
+                     "pull_requests": {}, "dependency_holds": {}, "plan_blocked_events": {},
+                     "pull_index": {"state": "absent", "succeeded_at": None,
+                                    "complete_through": None, "error": None}}
     status = {"state": "absent", "path": str(db), "detail": "no such file"}
     if not db.is_file():
         return status, None, 0, None, empty_sources
@@ -1838,7 +1863,7 @@ def _repaired_by_index(index: dict) -> dict:
 
 # ------------------------------------------------------------- plan 0196: stages
 
-STAGE_NAMES = ("submitted", "approved", "implementation", "review", "test", "merged")
+STAGE_NAMES = ("submitted", "approved", "test", "implementation", "ci", "review", "merged")
 
 # operator/intakebot `lab/file.py:300`, introduced in commit
 # 23686beb756e3d7191a97f85f7d4fea394576369 and unchanged since (quoted in plan
@@ -1866,6 +1891,27 @@ def _parse_dt(value: "str | None"):
 def _dt_diff(start: "str | None", end: "str | None") -> "float | None":
     a, b = _parse_dt(start), _parse_dt(end)
     return (b - a).total_seconds() if (a and b) else None
+
+
+def _phase_int(v) -> "int | None":
+    """A `detail_json` fact is always text (`bin/fleet-collect`'s own log
+    parser never types its blob) — `waited`/`bound` need coercing before any
+    arithmetic, the same way `fleet-collect`'s own `_int_or_none` does for
+    the columns it lifts."""
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso_minus(ts: "str | None", seconds) -> "str | None":
+    """`ts` minus `seconds` (an int/float, or `None`), as an ISO string — a
+    `ci-resolved`/`ci-timeout` entry's own `waited` names how long before its
+    own timestamp the wait started; nothing else logs that start directly."""
+    dt = _parse_dt(ts)
+    if dt is None or seconds is None:
+        return None
+    return (dt - datetime.timedelta(seconds=seconds)).isoformat()
 
 
 def _tok3(d: "dict | None") -> "dict | None":
@@ -1987,13 +2033,16 @@ def _combine_stage(name: str, attempts: list, budget_seconds: "int | None",
             "seconds": seconds, "tokens": tokens}
 
 
-def _point_stage(name: str, ts: "str | None", error_reason: "str | None" = None) -> dict:
-    """`approved`/`merged`: a single instant, never a duration (plan 0196 D2)."""
+def _point_stage(name: str, ts: "str | None", error_reason: "str | None" = None,
+                 seconds: "float | None" = None) -> dict:
+    """`approved`/`merged`: a single instant (plan 0196 D2), never a
+    duration of its OWN — `seconds` (plan 0225 D3) is the time spent
+    reaching the NEXT stage from here, supplied by the caller."""
     if ts is not None:
         return {"name": name, "started_at": ts, "completed_at": ts, "failed_at": None,
                 "state": "completed", "reason": None, "attempts": 1,
                 "attempt_started_at": None, "budget_seconds": None,
-                "over_budget": None, "seconds": None, "tokens": dict(_NO_TOKENS)}
+                "over_budget": None, "seconds": seconds, "tokens": dict(_NO_TOKENS)}
     return {"name": name, "started_at": None, "completed_at": None, "failed_at": None,
             "state": "unknown" if error_reason else "empty", "reason": error_reason,
             "attempts": 0, "attempt_started_at": None, "budget_seconds": None,
@@ -2069,8 +2118,10 @@ def _review_round_budget_seconds(orch_mod, repo: str, plan_text: str) -> "int | 
 def _stage_sources_from_con(con, repo: str, leases: set, prs: set, plan_ids: set) -> dict:
     """Everything D2/D3 need beyond `_read_dispatches`'s own aggregates: every
     phase row of these leases, the review rounds and `review_attempt` stops of
-    these pull requests, the `lane_run` rows of these plan ids, and the Claude
-    session tokens linked to a lease or a review round.
+    these pull requests, the `lane_run` rows of these plan ids, the Claude
+    session tokens linked to a lease or a review round, and (plan 0224 D3)
+    this repository's `pull_request` rows plus the `pull_request_sync` row —
+    `bin/fleet-pulls`' own index, read here rather than a second connection.
 
     Takes an ALREADY-OPEN connection — `_read_dispatches` is the only caller,
     and this must not be a second `sqlite3.connect` against a database the
@@ -2079,19 +2130,44 @@ def _stage_sources_from_con(con, repo: str, leases: set, prs: set, plan_ids: set
     whole read; only `sqlite3.Error` from the dispatch_phase read (required,
     unlike the rest) propagates to the caller's own except."""
     out = {"phases": {}, "review_rounds": {}, "review_attempts": {},
-           "lane_runs": {}, "impl_tokens": {}, "round_tokens": {}}
+           "lane_runs": {}, "impl_tokens": {}, "round_tokens": {},
+           "pull_requests": {}, "dependency_holds": {}, "plan_blocked_events": {},
+           "pull_index": {"state": "absent", "succeeded_at": None,
+                          "complete_through": None, "error": None}}
+    try:
+        have = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.Error:
+        have = set()
+    if {"pull_request", "pull_request_sync"} <= have:
+        for r in con.execute(
+                "SELECT number, state, opened_at, closed_at, merged_at, author, "
+                "plan_marker, intakebot_marker, filed_by_user, filed_by_name "
+                "FROM pull_request WHERE lower(repo)=?", (repo,)):
+            out["pull_requests"][r["number"]] = dict(r)
+        sync_row = con.execute(
+            "SELECT succeeded_at, complete_through, error FROM pull_request_sync "
+            "WHERE id=1").fetchone()
+        if sync_row is None:
+            out["pull_index"] = {"state": "unread", "succeeded_at": None,
+                                 "complete_through": None, "error": None}
+        else:
+            d = dict(sync_row)
+            out["pull_index"] = {"state": "unread" if d["complete_through"] is None
+                                 else "ok", **d}
     if leases:
         qs = ",".join("?" * len(leases))
         for r in con.execute(
-                f"SELECT lease, seq, ts, phase, detail_json FROM dispatch_phase "
+                f"SELECT lease, seq, ts, phase, pr, rc, timed_out, seconds, "
+                f"detail_json FROM dispatch_phase "
                 f"WHERE lease IN ({qs}) ORDER BY lease, seq", tuple(leases)):
             out["phases"].setdefault(r["lease"], []).append(dict(r))
     if prs:
         qs = ",".join("?" * len(prs))
         try:
             for r in con.execute(
-                    f"SELECT pr, round, verdict, submitted_at, session_uuid "
-                    f"FROM review WHERE lower(repo)=? AND pr IN ({qs}) "
+                    f"SELECT pr, round, verdict, submitted_at, session_uuid, "
+                    f"findings_high FROM review WHERE lower(repo)=? AND pr IN ({qs}) "
                     f"ORDER BY pr, round", (repo, *prs)):
                 out["review_rounds"].setdefault(r["pr"], []).append(dict(r))
         except sqlite3.OperationalError:
@@ -2108,11 +2184,42 @@ def _stage_sources_from_con(con, repo: str, leases: set, prs: set, plan_ids: set
         qs = ",".join("?" * len(plan_ids))
         try:
             for r in con.execute(
-                    f"SELECT plan, runner, started_at, ended_at, outcome, "
+                    f"SELECT plan, runner, started_at, ended_at, outcome, pr, "
                     f"usage_json FROM lane_run WHERE lower(repo)=? "
                     f"AND plan IN ({qs}) ORDER BY plan, runner, started_at",
                     (repo, *plan_ids)):
                 out["lane_runs"].setdefault(r["plan"], []).append(dict(r))
+        except sqlite3.OperationalError:
+            pass
+        # plan 0226 D8: the dependency holds `fleet-depsd` keeps for this
+        # repo's plans, read on this same connection — never a second
+        # `sqlite3.connect`.
+        try:
+            for r in con.execute(
+                    f"SELECT plan, dep, form, reason, detail FROM dependency_hold "
+                    f"WHERE lower(repo)=? AND plan IN ({qs}) ORDER BY plan, dep",
+                    (repo, *plan_ids)):
+                out["dependency_holds"].setdefault(r["plan"], []).append(dict(r))
+        except sqlite3.OperationalError:
+            pass
+        # plan 0226 D8: `plan-blocked` events carry no `plan` column of their
+        # own (`fleet-watch._report_blocked`'s `emit()` puts it inside
+        # `detail_json`), so every one of this repo's rows is read and
+        # filtered in Python rather than in SQL — the same shape the overlap
+        # hold (eunomia 0222) is recorded in, which `dependency_hold` never
+        # sees at all.
+        try:
+            for r in con.execute(
+                    "SELECT ts, detail_json FROM event WHERE type='plan-blocked' "
+                    "AND lower(repo)=? ORDER BY ts", (repo,)):
+                try:
+                    detail = json.loads(r["detail_json"] or "{}")
+                except ValueError:
+                    continue
+                pid = detail.get("plan")
+                if pid in plan_ids:
+                    out["plan_blocked_events"].setdefault(pid, []).append(
+                        {"ts": r["ts"], **detail})
         except sqlite3.OperationalError:
             pass
     try:
@@ -2159,6 +2266,195 @@ def _implementation_attempts(runs: list, impl_tokens: dict, fleetlib_mod) -> lis
                          "live": live, "ok": ok, "reason": reason,
                          "seconds": secs, "tokens": tokens, "token_source": "session"})
     return attempts
+
+
+def _count_failed(attempts: list) -> int:
+    """How many of these (already-built) attempts finished unsuccessfully —
+    never a live one (plan 0225 D4's `failures` key, every stage but
+    `review`, whose own count is rounds, not attempts)."""
+    return sum(1 for a in attempts if not a["live"] and a["ok"] is False)
+
+
+def _implementation_session_attempts(runs: list, phases: dict, fleetlib_mod) -> list:
+    """Plan 0225 D3: one attempt per implementer SESSION rather than per
+    dispatch. A dispatch with no `implementer-start` phase falls back to the
+    single dispatch-shaped attempt `_implementation_attempts` has always
+    built (its `tokens` stripped here — the stage's tokens are computed once,
+    per dispatch, by the caller from `_implementation_attempts` directly).
+
+    Each attempt carries an extra `supersedable` key, read only by
+    `_plan_stages`: True on a session that exited non-zero through its own
+    `implementer-exit` record. `review_loop` does not stop a dispatch just
+    because a fix session exited non-zero — a pushed, non-zero fix session
+    goes on to the next CI wait and review round, and can still reach a
+    merge — so that session's own failure is not always the dispatch's real
+    last word (review of #1590, H1). It is `False` on every other attempt:
+    a session with no exit record is already its own live/dead-lease
+    question, and the "no verified marked PR" override below IS the
+    dispatch's real last word by construction."""
+    attempts = []
+    for r in runs:
+        entries = phases.get(r["lease"], [])
+        starts = [i for i, ph in enumerate(entries) if ph["phase"] == "implementer-start"]
+        if not starts:
+            fallback = _implementation_attempts([r], {}, fleetlib_mod)[0]
+            attempts.append({**fallback, "tokens": None, "token_source": None,
+                             "supersedable": False})
+            continue
+        run_attempts = []
+        n = len(entries)
+        for k, si in enumerate(starts):
+            start_ph = entries[si]
+            next_start = starts[k + 1] if k + 1 < len(starts) else n
+            exit_ph = next((entries[j] for j in range(si + 1, next_start)
+                            if entries[j]["phase"] == "implementer-exit"), None)
+            is_last = (k == len(starts) - 1)
+            if exit_ph is None:
+                if is_last and _lease_is_live(fleetlib_mod, r["lease"]):
+                    run_attempts.append({"started_at": start_ph["ts"], "end_at": None,
+                                         "live": True, "ok": None, "reason": None,
+                                         "seconds": None, "tokens": None,
+                                         "token_source": None, "supersedable": False})
+                else:
+                    run_attempts.append({"started_at": start_ph["ts"], "end_at": None,
+                                         "live": False, "ok": False,
+                                         "reason": "the session ended without an exit record",
+                                         "seconds": None, "tokens": None,
+                                         "token_source": None, "supersedable": False})
+            else:
+                rc, timed_out = exit_ph["rc"], exit_ph["timed_out"]
+                ok = (rc == 0) and not timed_out
+                reason = None if ok else (
+                    "the implementer session timed out" if timed_out
+                    else f"the implementer session exited {rc}")
+                run_attempts.append({"started_at": start_ph["ts"], "end_at": exit_ph["ts"],
+                                     "live": False, "ok": ok, "reason": reason,
+                                     "seconds": exit_ph["seconds"], "tokens": None,
+                                     "token_source": None, "supersedable": not ok})
+        has_verified = any(ph["phase"] == "verified" for ph in entries)
+        if r["outcome"] == "failed" and not has_verified and run_attempts:
+            last = run_attempts[-1]
+            last["live"], last["ok"], last["reason"] = False, False, r["failure_reason"]
+            last["supersedable"] = False
+        attempts.extend(run_attempts)
+    return attempts
+
+
+def _implementation_note(pr: "int | None", failures: int) -> "str | None":
+    if pr is None:
+        return None
+    if failures:
+        return f"PR #{pr} opened, then {failures} fix passes"
+    return f"PR #{pr} opened"
+
+
+def _supersede_implementation_terminal_failure(stage: dict, newest_attempt: "dict | None",
+                                               newest_run: "dict | None",
+                                               fleetlib_mod) -> None:
+    """Boundary (plan 0225 §3): a stage reads `failed` only when nothing
+    live is still working the plan. `_implementation_session_attempts`
+    marks a session `failed` purely from its own exit code, but
+    `review_loop` does not stop a dispatch over a non-zero fix session
+    that still pushed — it goes on to the next CI wait and review round,
+    and can still reach a merge (review of #1590, H1). So a `failed`
+    read driven by exactly that kind of session (`supersedable`, never
+    the "no exit record" or "no verified marked PR" readings, both of
+    which already are the dispatch's real last word) is corrected here:
+    to `running` while its dispatch's lease is still live (a fix pass in
+    flight, checked FIRST — a live dispatch that reached a PR earlier is
+    still "a fix pass in flight", not done), else to `completed` when the
+    dispatch reached a PR that was not itself abandoned, and left `failed`
+    only when neither rescues it — mutates `stage` in place."""
+    if (stage["state"] != "failed" or newest_attempt is None
+            or not newest_attempt.get("supersedable") or newest_run is None):
+        return
+    if _lease_is_live(fleetlib_mod, newest_run["lease"]):
+        stage["state"] = "running"
+        stage["failed_at"] = None
+        stage["reason"] = None
+        return
+    went_on = (newest_run["outcome"] in ("merged", "closed")
+              or (newest_run.get("pr") is not None and newest_run["outcome"] != "failed"))
+    if went_on:
+        stage["state"] = "completed"
+        stage["completed_at"] = stage["failed_at"]
+        stage["failed_at"] = None
+        stage["reason"] = None
+
+
+_CI_PHASES = ("ci-bound", "ci-waiting", "ci-resolved", "ci-timeout", "ci-none")
+
+
+def _ci_attempts(runs: list, phases: dict, fleetlib_mod,
+                 now) -> "tuple[list, int | None, str | None]":
+    """Plan 0225 D2: (attempts, budget_seconds, unknown_reason).
+    `unknown_reason` is set when ANY dispatch of this plan logged no phase
+    at all — not only when every one of them did. A dispatch missing its
+    own phase log is exactly the one whose CI history cannot be told apart
+    from "genuinely had no CI" (review of #1590): reading the rest of the
+    plan's dispatches as complete, on the strength of a newer dispatch that
+    does carry phases, would silently drop that older dispatch's CI runs
+    from the count."""
+    if runs and any(not phases.get(r["lease"]) for r in runs):
+        return [], None, "no phase log for this plan's dispatches"
+    attempts = []
+    for r in runs:
+        for ph in phases.get(r["lease"], []):
+            if ph["phase"] not in ("ci-resolved", "ci-timeout"):
+                continue
+            try:
+                detail = json.loads(ph["detail_json"] or "{}")
+            except ValueError:
+                detail = {}
+            waited = _phase_int(detail.get("waited"))
+            end = ph["ts"]
+            start = _iso_minus(end, waited) or end
+            if ph["phase"] == "ci-resolved":
+                ok = detail.get("state") == "success"
+                reason = None if ok else (detail.get("state") or "ci failed")
+            else:
+                ok, reason = False, "CI did not finish within its bound"
+            attempts.append({"started_at": start, "end_at": end, "live": False,
+                             "ok": ok, "reason": reason, "seconds": waited,
+                             "tokens": None, "token_source": None})
+    budget_seconds = None
+    if runs:
+        lease = runs[-1]["lease"]
+        newest_entries = phases.get(lease, [])
+        newest_ci = next((ph for ph in reversed(newest_entries)
+                          if ph["phase"] in _CI_PHASES), None)
+        live = _lease_is_live(fleetlib_mod, lease)
+        if newest_ci is not None and newest_ci["phase"] == "ci-waiting":
+            if live:
+                bound_ph = next((ph for ph in reversed(newest_entries)
+                                 if ph["phase"] == "ci-bound"), None)
+                if bound_ph is not None:
+                    try:
+                        budget_seconds = _phase_int(
+                            json.loads(bound_ph["detail_json"] or "{}").get("bound"))
+                    except ValueError:
+                        budget_seconds = None
+                attempts.append({"started_at": newest_ci["ts"], "end_at": None,
+                                 "live": True, "ok": None, "reason": None,
+                                 "seconds": None, "tokens": None, "token_source": None})
+            else:
+                # The wait was abandoned mid-flight: its lease died before
+                # `ci-resolved`/`ci-timeout` ever landed. Dropping it (as
+                # the live-only check used to) either erased it entirely —
+                # read as `empty`, as if CI was never attempted — or, with
+                # an earlier successful wait still in `attempts`, left that
+                # old success as the stage's current state (review of
+                # #1590). Neither is true: represent it as a failed attempt
+                # of unknown duration, so it reads `failed`, not masked.
+                attempts.append({"started_at": newest_ci["ts"], "end_at": newest_ci["ts"],
+                                 "live": False, "ok": False,
+                                 "reason": "the CI wait never resolved and the lease died",
+                                 "seconds": None, "tokens": None, "token_source": None})
+        elif live and attempts and not attempts[-1]["ok"]:
+            attempts.append({"started_at": attempts[-1]["end_at"], "end_at": None,
+                             "live": True, "ok": None, "reason": None,
+                             "seconds": None, "tokens": None, "token_source": None})
+    return attempts, budget_seconds, None
 
 
 def _review_attempts(runs: list, pr: "int | None", phases: dict, review_rounds: dict,
@@ -2222,6 +2518,83 @@ def _review_attempts(runs: list, pr: "int | None", phases: dict, review_rounds: 
     return attempts
 
 
+def _review_seconds(runs: list, phases: dict) -> "float | None":
+    """Plan 0225 D3: the sum, over this plan's dispatches, of each
+    `review-dispatch` phase to the next `review-round` phase ON THE SAME
+    LEASE — a dispatch still waiting for its verdict adds nothing. `None`
+    when no such pair was ever logged.
+
+    The next `review-round` is read only when no reviewer ran for it: a
+    `ci-failure` round is never a pair's endpoint (D3's own `review` text,
+    and D4's `ci`-not-`review` boundary). When the immediate next round on
+    this lease is `ci-failure`, this `review-dispatch` adds nothing — it
+    must NOT fall through to a later, unrelated round's verdict, which
+    would attribute the whole gap (a fix pass, a CI wait, the owner's
+    merge wait) to review time (review of #1590)."""
+    total = None
+    for r in runs:
+        entries = phases.get(r["lease"], [])
+        for i, ph in enumerate(entries):
+            if ph["phase"] != "review-dispatch":
+                continue
+            nxt = next((e for e in entries[i + 1:] if e["phase"] == "review-round"), None)
+            if nxt is None:
+                continue
+            try:
+                verdict = json.loads(nxt["detail_json"] or "{}").get("verdict")
+            except ValueError:
+                verdict = None
+            if verdict == "ci-failure":
+                continue
+            d = _dt_diff(ph["ts"], nxt["ts"])
+            if d is not None:
+                total = (total or 0) + d
+    return total
+
+
+def _review_note(rounds: list) -> "str | None":
+    """Plan 0225 D4: the rounds that did not approve, oldest first, as
+    `round R: B blocking` joined by `; `, at most the last four, with
+    `; approved in round R` appended when the newest did. `rounds` is
+    already filtered to the ones that count as a reviewer round (verdict
+    not `ci-failure`), oldest first."""
+    if not rounds:
+        return None
+    not_approved = [r for r in rounds if r["verdict"] != "APPROVED"]
+    lines = [f"round {r['round']}: {r['findings_high'] or 0} blocking"
+             for r in not_approved[-4:]]
+    if rounds[-1]["verdict"] == "APPROVED":
+        lines.append(f"approved in round {rounds[-1]['round']}")
+    return "; ".join(lines) if lines else None
+
+
+def _merged_seconds(runs: list, phases: dict, merged_ts: "str | None") -> "float | None":
+    """Plan 0225 D3: the newest `review-approved` phase at or before the
+    merge, to the merge. `None` when either is missing."""
+    merged_dt = _parse_dt(merged_ts)
+    if merged_dt is None:
+        return None
+    candidates = []
+    for r in runs:
+        for ph in phases.get(r["lease"], []):
+            if ph["phase"] != "review-approved" or not ph["ts"]:
+                continue
+            ts_dt = _parse_dt(ph["ts"])
+            if ts_dt is not None and ts_dt <= merged_dt:
+                candidates.append(ph["ts"])
+    if not candidates:
+        return None
+    return _dt_diff(max(candidates), merged_ts)
+
+
+def _test_pr(lane_rows: list) -> "int | None":
+    """Plan 0225 D4: the lane's own pull request — the newest `lane_run` row
+    that named one, `None` when none did."""
+    named = [r for r in sorted(lane_rows, key=lambda r: r["started_at"] or "")
+            if r.get("pr") is not None]
+    return named[-1]["pr"] if named else None
+
+
 def _lane_leases(fleetlib_mod, plan_id: str, repo: str) -> set:
     """The runners of this plan whose lane lease is live right now (Boundary
     4) — the same shape bin/orchestrator's `derive_lanes` reads: a lease
@@ -2267,17 +2640,20 @@ def _lane_attempt(row: dict, lease_live: bool) -> dict:
 def _test_stage(lane_rows: list, budget_seconds: "int | None", plan_id: str, repo: str,
                 fleetlib_mod, now=None) -> dict:
     if not lane_rows:
-        return _combine_stage("test", [], budget_seconds, now)
+        stage = _combine_stage("test", [], budget_seconds, now)
+        return {**stage, "failures": 0, "pr": None, "note": None}
     live_leases = _lane_leases(fleetlib_mod, plan_id, repo)
     by_runner = {}
     for row in lane_rows:
         by_runner.setdefault(row["runner"], []).append(row)
     lanes = {}
+    all_attempts = []
     for runner, rows in by_runner.items():
         rows = sorted(rows, key=lambda r: r["started_at"] or "")
         lease_live = runner in live_leases
-        lanes[runner] = _combine_stage(
-            "test", [_lane_attempt(r, lease_live) for r in rows], budget_seconds, now)
+        attempts = [_lane_attempt(r, lease_live) for r in rows]
+        all_attempts.extend(attempts)
+        lanes[runner] = _combine_stage("test", attempts, budget_seconds, now)
     names = sorted(lanes)
     failing = [n for n in names if lanes[n]["state"] == "failed"]
     running = [n for n in names if lanes[n]["state"] == "running"]
@@ -2297,6 +2673,7 @@ def _test_stage(lane_rows: list, budget_seconds: "int | None", plan_id: str, rep
     secs_list = [lanes[n]["seconds"] for n in names]
     seconds = None if any(s is None for s in secs_list) else (sum(secs_list) if secs_list else None)
     over_budgets = [lanes[n]["over_budget"] for n in names if lanes[n]["over_budget"] is not None]
+    pr = _test_pr(lane_rows)
     return {"name": "test", "started_at": min(starts) if starts else None,
             "completed_at": max(ends) if (state == "completed" and ends) else None,
             "failed_at": max(ends) if (state == "failed" and ends) else None,
@@ -2306,7 +2683,9 @@ def _test_stage(lane_rows: list, budget_seconds: "int | None", plan_id: str, rep
             "budget_seconds": budget_seconds,
             "over_budget": (any(over_budgets) if (state == "running" and over_budgets) else None),
             "seconds": seconds,
-            "tokens": _combine_token_objs([lanes[n]["tokens"] for n in names])}
+            "tokens": _combine_token_objs([lanes[n]["tokens"] for n in names]),
+            "failures": _count_failed(all_attempts), "pr": pr,
+            "note": f"test lane, PR #{pr}" if pr is not None else None}
 
 
 def _submitted_attempts(filing_prs: list) -> list:
@@ -2326,6 +2705,16 @@ def _submitted_attempts(filing_prs: list) -> list:
                          "seconds": None if live else _dt_diff(started, end),
                          "tokens": None, "token_source": None})
     return attempts
+
+
+def _submitted_pr(filing_prs: list) -> "int | None":
+    """The filing pull request named in D4's `submitted` row — the SAME one
+    `_submitted_by` reads (merged if any, else newest)."""
+    if not filing_prs:
+        return None
+    merged = [p for p in filing_prs if p.get("merged") or p.get("merged_at")]
+    pr = merged[-1] if merged else filing_prs[-1]
+    return pr.get("number")
 
 
 def _submitted_by(filing_prs: list) -> "str | None":
@@ -2490,29 +2879,35 @@ def _open_unmarked_filings(repo: str, known_ids: set) -> "list | str":
     return out
 
 
-def _in_review_row(pid: str, pr: dict, now) -> dict:
+def _in_review_row(pid: str, pr: dict, now, pulls_mod) -> dict:
     """D4: a plan file added by an open, unmarked pull request, with its
     `submitted` stage running and every other stage empty."""
     row = {"id": pid, "status": "in-review", "runs": None, "outcome": "unknown",
            "pr": pr.get("number"), "pr_state": (pr.get("state") or "").lower() or None,
            "pr_source": "forge", "pr_as_of": None, "rounds": None, "impl_seconds": None,
            "class": None, "reason": None, "probe": None, "dispatches": None,
-           "review_rounds": None, "total": None, "repaired_by": []}
+           "review_rounds": None, "total": None, "repaired_by": [],
+           "total_seconds": None, "tokens_total": None}
     empty = {name: {"name": name, "started_at": None, "completed_at": None,
                     "failed_at": None, "state": "empty", "reason": None,
                     "attempts": 0, "attempt_started_at": None, "budget_seconds": None,
-                    "over_budget": None, "seconds": None, "tokens": dict(_NO_TOKENS)}
+                    "over_budget": None, "seconds": None, "tokens": dict(_NO_TOKENS),
+                    "failures": 0, "pr": None, "note": None}
              for name in STAGE_NAMES}
-    empty["submitted"] = _combine_stage("submitted", _submitted_attempts([pr]), None, now)
+    submitted = _combine_stage("submitted", _submitted_attempts([pr]), None, now)
+    empty["submitted"] = {**submitted, "failures": 0, "pr": pr.get("number"), "note": None}
     row["stages"] = {name: empty[name] for name in STAGE_NAMES}
     row["submitted_by"] = _submitted_by([pr])
+    row["submitted_by_user"], row["submitted_by_name"] = _filed_by([pr], pulls_mod)
     return row
 
 
 def _approved_timestamps(repo_root: Path, ref: str, relpaths: set) -> dict:
-    """{relpath: committer-date} for the oldest commit on `ref` that added
-    each of these plan files — ONE `git log` for every plan this ledger
-    reads, not a `_filing_commit` + `git show` pair per plan.
+    """{relpath: {"ts": committer-date, "pr": int | None}} for the oldest
+    commit on `ref` that added each of these plan files, and the pull
+    request its own merge subject names (plan 0224 D2) — ONE `git log` for
+    every plan this ledger reads AND every fact this function returns, never
+    a second git call per plan for the subject.
 
     `--first-parent` (finding, review of #1472): without it, `git log`
     reports the filing branch's own commit — the plan file's author time,
@@ -2523,20 +2918,36 @@ def _approved_timestamps(repo_root: Path, ref: str, relpaths: set) -> dict:
     brought the file in is the one that "adds" it (default simplification
     still shows a merge when it is the commit that changes the path relative
     to the first parent) — the real time the plan reached `main` (D2's
-    `approved`), not when its author committed it on a branch."""
+    `approved`), not when its author committed it on a branch. `pr` is taken
+    only from a subject matching `_MERGE_PR_RE` in full; a squash-style
+    subject gives `None`, never a guess."""
     if not relpaths:
         return {}
     out = _run_git(repo_root, "log", ref, "--first-parent", "--diff-filter=A",
-                   "--name-only", "--format=\x01%cI", "--", "plans/")
+                   "--name-only", "--format=\x01%cI\x01%s", "--", "plans/")
     if out is None:
         return {}
-    result, current_ts = {}, None
+    result, current = {}, None
     for line in out.splitlines():
         if line.startswith("\x01"):
-            current_ts = line[1:]
+            _, ts, subject = line.split("\x01", 2)
+            m = _MERGE_PR_RE.match(subject)
+            current = {"ts": ts, "pr": int(m.group(1)) if m else None}
         elif line.strip() and line in relpaths:
-            result[line] = current_ts     # overwritten by every older commit seen
+            result[line] = current     # overwritten by every older commit seen
     return result
+
+
+def _tokens_total(stages: dict) -> "int | None":
+    """Plan 0225 D5: input plus output of the implementation and review
+    stages' tokens, leaving out a stage whose `source` is `not recorded`
+    (cache reads left out too, as Lynceus leaves them out); `None` when
+    both are not recorded."""
+    parts = [stages[name]["tokens"] for name in ("implementation", "review")
+             if stages[name]["tokens"].get("source") != "not recorded"]
+    if not parts:
+        return None
+    return sum((p.get("input") or 0) + (p.get("output") or 0) for p in parts)
 
 
 def _unknown_submitted(reason: str) -> dict:
@@ -2546,25 +2957,115 @@ def _unknown_submitted(reason: str) -> dict:
             "over_budget": None, "seconds": None, "tokens": dict(_NO_TOKENS)}
 
 
+# A merge commit's subject names the pull request that landed it. `.*` is
+# greedy, so it swallows any `(#N)` the title itself quotes and the captured
+# group is the LAST one before ` from <branch> into <branch>` — the real
+# pull request, not whichever one a naive first-match scan would have found
+# (plan 0224: wrong for 1 of 567 plans measured on 2026-11-15).
+_MERGE_PR_RE = re.compile(r"^Merge pull request '.*' \(#(\d+)\) from \S+ into \S+$")
+
+
+def _checkout_diagnosis(repo_root: Path, ref: str) -> "str | None":
+    """None when `repo_root` is a usable, non-shallow checkout in which `ref`
+    resolves; otherwise one of plan 0224 D1's three reasons, checked in this
+    order so each cause reads as itself. `_is_shallow` alone cannot do this:
+    it reads a git call that failed the same as an actual shallow clone, and
+    that collapse is exactly what would make "not a checkout" and "shallow"
+    indistinguishable here."""
+    inside = _run_git(repo_root, "rev-parse", "--is-inside-work-tree")
+    if inside is None or inside.strip() != "true":
+        return "the plan files are not in a git checkout"
+    if _run_git(repo_root, "rev-parse", "--verify", ref) is None:
+        return f"{ref} does not resolve in this checkout"
+    if _is_shallow(repo_root):
+        return "shallow clone: landing commits cannot be read"
+    return None
+
+
+def _submitted_from_index(pull_index: dict, pull_requests: dict,
+                          landing_pr: "int | None", landing_ts: "str | None",
+                          now) -> "tuple[dict, str | None, str | None, str | None]":
+    """(stage, submitted_by, submitted_by_user, submitted_by_name) from
+    `bin/fleet-pulls`' own index (plan 0224 D4) — the default when neither
+    `--verdict` nor `--with-filings` asks the forge. `landing_pr` is the pull
+    request `_approved_timestamps` read off the landing commit's own subject;
+    `landing_ts` is that commit's time, used only for the 60s merge-time
+    check and the `complete_through` comparison below."""
+    if pull_index["state"] == "absent":
+        return _unknown_submitted("no pull-request index in this fleet.db"), None, None, None
+    if pull_index["state"] == "unread":
+        return (_unknown_submitted("the pull-request index has not finished its first read"),
+               None, None, None)
+    if landing_pr is None:
+        return _unknown_submitted("the landing commit names no pull request"), None, None, None
+    row = pull_requests.get(landing_pr)
+    if row is None:
+        complete_through = _parse_dt(pull_index.get("complete_through"))
+        landing_dt = _parse_dt(landing_ts)
+        if complete_through is not None and landing_dt is not None and complete_through < landing_dt:
+            reason = "the pull-request index has not read this far yet"
+        else:
+            reason = f"pull request #{landing_pr} is not in the pull-request index"
+        return _unknown_submitted(reason), None, None, None
+    diff = _dt_diff(landing_ts, row.get("merged_at"))
+    merged_ok = row.get("state") == "merged" and diff is not None and abs(diff) <= 60
+    if not merged_ok:
+        return (_unknown_submitted(f"pull request #{landing_pr} does not match the landing commit"),
+               None, None, None)
+    attempt = {"started_at": row["opened_at"], "end_at": row["merged_at"], "live": False,
+              "ok": True, "reason": None,
+              "seconds": _dt_diff(row["opened_at"], row["merged_at"]),
+              "tokens": None, "token_source": None}
+    stage = _combine_stage("submitted", [attempt], None, now)
+    submitted_by = "intakeapp" if row.get("intakebot_marker") else "cli"
+    return stage, submitted_by, row.get("filed_by_user"), row.get("filed_by_name")
+
+
+def _filed_by(filing_prs: list, pulls_mod) -> "tuple[str | None, str | None]":
+    """(filed_by_user, filed_by_name) from the SAME pull request `_submitted_by`
+    reads — merged if any, else the newest — via `bin/fleet-pulls`' own
+    `parse_body` (plan 0224 D5), never a second parser of the body here."""
+    if not filing_prs:
+        return None, None
+    merged = [p for p in filing_prs if p.get("merged") or p.get("merged_at")]
+    pr = merged[-1] if merged else filing_prs[-1]
+    author = ((pr.get("user") or {}).get("login") or "").lower()
+    _, _, filed_by_user, filed_by_name = pulls_mod.parse_body(pr.get("body"), author)
+    return filed_by_user, filed_by_name
+
+
 def _plan_stages(pid: str, fm: dict, path: Path, row: dict, runs: "list | None",
                  sources: dict, repo: str, repo_root: Path, ref: str,
                  fleetlib_mod, orch_mod, now, forge_asked: bool,
                  filing_lookup, approved_ts: "dict | None" = None,
-                 forge_merged_at: "str | None" = None) -> "tuple[dict, str | None]":
-    """(stages-dict, submitted_by) for one plan. `row` is this plan's own
-    ledger row, already carrying `pr`/`pr_state`/`pr_as_of`. `approved_ts` is
-    `ledger()`'s own one-git-call-for-every-plan batch (Boundary: a dispatcher
-    read must stay bounded; a `git log`/`git show` pair PER PLAN measured
-    at ~2s added to a 45-plan test fixture). `forge_merged_at` is the merge
-    time `--verdict`'s own forge read already found for this row (never
-    `row["pr_as_of"]`, which that same read nulls on purpose — see
-    `ledger()`)."""
+                 forge_merged_at: "str | None" = None,
+                 checkout_error: "str | None" = None,
+                 pulls_mod=None) -> "tuple[dict, str | None, str | None, str | None]":
+    """(stages-dict, submitted_by, submitted_by_user, submitted_by_name) for
+    one plan. `row` is this plan's own ledger row, already carrying
+    `pr`/`pr_state`/`pr_as_of`. `approved_ts` is `ledger()`'s own
+    one-git-call-for-every-plan batch (Boundary: a dispatcher read must stay
+    bounded; a `git log`/`git show` pair PER PLAN measured at ~2s added to a
+    45-plan test fixture). `forge_merged_at` is the merge time `--verdict`'s
+    own forge read already found for this row (never `row["pr_as_of"]`,
+    which that same read nulls on purpose — see `ledger()`). `checkout_error`
+    is `_checkout_diagnosis`'s own answer for `repo_root`/`ref` (plan 0224
+    D1), read once per `ledger()` call, never per plan."""
     pr = row["pr"]
     runs = runs or []
     relpath = f"plans/{path.name}"
 
-    submitted_by = None
-    if not forge_asked or filing_lookup is None:
+    entry = (approved_ts or {}).get(relpath)
+    merge_ts = entry["ts"] if entry else None
+    landing_pr = entry["pr"] if entry else None
+
+    submitted_by = submitted_by_user = submitted_by_name = None
+    submitted_pr = submitted_failures = 0
+    if not forge_asked:
+        submitted, submitted_by, submitted_by_user, submitted_by_name = _submitted_from_index(
+            sources["pull_index"], sources["pull_requests"], landing_pr, merge_ts, now)
+        submitted_pr = landing_pr
+    elif filing_lookup is None:
         submitted = _unknown_submitted("forge not read")
     else:
         found = filing_lookup(repo, pid, relpath)
@@ -2573,17 +3074,52 @@ def _plan_stages(pid: str, fm: dict, path: Path, row: dict, runs: "list | None",
         elif not found:
             submitted = _unknown_submitted("no filing pull request found by forge search")
         else:
-            submitted = _combine_stage("submitted", _submitted_attempts(found), None, now)
+            submitted_attempts = _submitted_attempts(found)
+            submitted = _combine_stage("submitted", submitted_attempts, None, now)
             submitted_by = _submitted_by(found)
+            submitted_by_user, submitted_by_name = _filed_by(found, pulls_mod)
+            submitted_pr = _submitted_pr(found)
+            submitted_failures = _count_failed(submitted_attempts)
+    submitted.update(failures=submitted_failures, pr=submitted_pr, note=None)
 
-    merge_ts = (approved_ts or {}).get(relpath)
+    first_dispatch_start = runs[0]["started_ts"] if runs else None
+    approved_seconds = (_dt_diff(merge_ts, first_dispatch_start)
+                       if (merge_ts and first_dispatch_start) else None)
     approved = _point_stage("approved", merge_ts,
-                            error_reason=None if merge_ts else "could not read git history")
+                            error_reason=None if merge_ts else
+                            (checkout_error or "could not read git history"),
+                            seconds=approved_seconds)
+    approved.update(failures=0, pr=None, note=None)
+
+    test = _test_stage(sources["lane_runs"].get(pid, []), _TEST_LANE_BUDGET_SECONDS,
+                       pid, repo, fleetlib_mod, now)
 
     impl_budget = _impl_budget_seconds(orch_mod, repo)
-    implementation = _combine_stage(
-        "implementation", _implementation_attempts(runs, sources["impl_tokens"], fleetlib_mod),
-        impl_budget, now)
+    impl_dispatch_attempts = _implementation_attempts(runs, sources["impl_tokens"], fleetlib_mod)
+    impl_tokens = _combine_stage("implementation", impl_dispatch_attempts, None, now)["tokens"]
+    impl_session_attempts = _implementation_session_attempts(
+        runs, sources["phases"], fleetlib_mod)
+    implementation = _combine_stage("implementation", impl_session_attempts, impl_budget, now)
+    _supersede_implementation_terminal_failure(
+        implementation, impl_session_attempts[-1] if impl_session_attempts else None,
+        runs[-1] if runs else None, fleetlib_mod)
+    impl_failures = _count_failed(impl_session_attempts)
+    implementation.update(tokens=impl_tokens, failures=impl_failures, pr=pr,
+                          note=_implementation_note(pr, impl_failures))
+
+    ci_attempts, ci_budget, ci_unknown_reason = _ci_attempts(
+        runs, sources["phases"], fleetlib_mod, now)
+    if ci_unknown_reason:
+        ci = {"name": "ci", "started_at": None, "completed_at": None, "failed_at": None,
+              "state": "unknown", "reason": ci_unknown_reason, "attempts": 0,
+              "attempt_started_at": None, "budget_seconds": None, "over_budget": None,
+              "seconds": None, "tokens": dict(_NO_TOKENS),
+              "failures": 0, "pr": pr, "note": None}
+    else:
+        ci = _combine_stage("ci", ci_attempts, ci_budget, now)
+        ci_failures = _count_failed(ci_attempts)
+        ci.update(failures=ci_failures, pr=pr,
+                  note=f"failed {ci_failures} times" if ci_failures else None)
 
     try:
         plan_text = path.read_text(encoding="utf-8", errors="replace")
@@ -2595,24 +3131,280 @@ def _plan_stages(pid: str, fm: dict, path: Path, row: dict, runs: "list | None",
                                    sources["review_attempts"], sources["round_tokens"],
                                    fleetlib_mod),
         review_budget, now)
-
-    test = _test_stage(sources["lane_runs"].get(pid, []), _TEST_LANE_BUDGET_SECONDS,
-                       pid, repo, fleetlib_mod, now)
+    review["seconds"] = _review_seconds(runs, sources["phases"])
+    reviewer_rounds = ([r for r in sources["review_rounds"].get(pr, [])
+                        if r["verdict"] != "ci-failure"] if pr is not None else [])
+    review_failures = sum(1 for r in reviewer_rounds if r["verdict"] != "APPROVED")
+    review.update(failures=review_failures, pr=pr, note=_review_note(reviewer_rounds))
 
     merged_ts = None
     if row.get("pr_state") == "merged":
         merged_ts = forge_merged_at if forge_merged_at is not None else row.get("pr_as_of")
-    merged = _point_stage("merged", merged_ts)
+    merged = _point_stage("merged", merged_ts,
+                          seconds=_merged_seconds(runs, sources["phases"], merged_ts))
+    merged.update(failures=0, pr=pr, note=None)
 
-    stages = {s["name"]: s for s in (submitted, approved, implementation, review, test, merged)}
-    return {name: stages[name] for name in STAGE_NAMES}, submitted_by
+    stages = {s["name"]: s for s in (submitted, approved, test, implementation, ci,
+                                     review, merged)}
+    return ({name: stages[name] for name in STAGE_NAMES}, submitted_by,
+           submitted_by_user, submitted_by_name)
+
+
+# ------------------------------------------------------------- plan 0226
+
+_REVIEW_BOUND_RE = re.compile(r"^review bound (\d+) exhausted")
+
+
+def _first_sentence(text: str) -> str:
+    """The stop's own first sentence (D3 rule 7a) — up to and including the
+    first `. `, or the whole text (with a trailing `.` added if missing) when
+    it carries none."""
+    text = (text or "").strip()
+    if not text:
+        return text
+    idx = text.find(". ")
+    if idx != -1:
+        return text[:idx + 1]
+    return text if text.endswith(".") else text + "."
+
+
+def _marked_pull_requests(pid: str, row: dict, sources: dict) -> "tuple[dict | None, dict | None]":
+    """(open, settled) for D2: every `pull_request` row of this repo whose
+    `plan_marker` is `pid`, plus the dispatch record's own `pr` (D2's
+    fallback) when the index carries no row for it and the dispatch knows it
+    merged or closed. `open` is the lowest-numbered row whose state is
+    `open`; `settled` is the highest-numbered row that is not open.
+    When the index is not `ok` (D4), `cand` starts empty — an unread or
+    absent index is never trusted for its own rows — but the SAME fallback
+    still runs, so a dispatch that itself saw a merge or a close is still
+    told apart from one that did not, straight from the dispatch record.
+    `open` is therefore always `None` without an index (Boundary: "say `is
+    open` only from an index row"); only `settled` can come from the
+    fallback alone."""
+    pull_index_ok = sources["pull_index"]["state"] == "ok"
+    cand = ([r for r in sources["pull_requests"].values() if r.get("plan_marker") == pid]
+           if pull_index_ok else [])
+    numbers = {r["number"] for r in cand}
+    pr, pr_state = row.get("pr"), row.get("pr_state")
+    if pr is not None and pr not in numbers and pr_state in ("merged", "closed"):
+        # `pr_as_of` is the dispatch's own `current_phase_ts` for the run that
+        # named this pull request (`_ledger_row`) — a recorded fact, not a
+        # guess, so it stands in for the index's own `merged_at`/`closed_at`
+        # here rather than leaving `since` null when one WAS actually seen.
+        seen_at = row.get("pr_as_of")
+        cand = cand + [{"number": pr, "state": pr_state, "merged_at": seen_at,
+                        "closed_at": seen_at}]
+    open_rows = [r for r in cand if r["state"] == "open"]
+    settled_rows = [r for r in cand if r["state"] != "open"]
+    open_pr = min(open_rows, key=lambda r: r["number"]) if open_rows else None
+    settled_pr = max(settled_rows, key=lambda r: r["number"]) if settled_rows else None
+    return open_pr, settled_pr
+
+
+def _running_wait(newest_run: dict, phases: dict, lane_live: bool, lane_runs: list,
+                  fleetlib_mod) -> "tuple[str, str, str | None] | None":
+    """D3 rule 2's stage/detail/since, or `None` when neither the newest
+    dispatch's lease nor a lane lease of this plan is live."""
+    if newest_run is not None and _lease_is_live(fleetlib_mod, newest_run["lease"]):
+        entries = phases.get(newest_run["lease"], [])
+        newest_phase = entries[-1]["phase"] if entries else None
+        since = entries[-1]["ts"] if entries else None
+        if newest_phase == "implementer-start":
+            starts = [e for e in entries if e["phase"] == "implementer-start"]
+            k = len(starts) - 1
+            detail = (f"The implementer is on fix pass {k}." if k >= 1
+                      else "The implementer is working.")
+            return "implementation", detail, since
+        if newest_phase in ("ci-bound", "ci-waiting", "ci-slow"):
+            return "ci", "CI is running.", since
+        if newest_phase == "review-dispatch":
+            return "review", "A review round is running.", since
+        return "implementation", "The dispatch is working.", since
+    if lane_live:
+        running = [r for r in lane_runs if r.get("outcome") == "running"]
+        since = max((r["started_at"] for r in running if r.get("started_at")), default=None)
+        return "test", "The test lane is running.", since
+    return None
+
+
+def _question_wait(newest_run: "dict | None", phases: dict) -> "tuple[str, str] | None":
+    """D3 rule 3: the newest dispatch's lease logged `plan-question` with no
+    `answered` entry after it, else `None`."""
+    if newest_run is None:
+        return None
+    entries = phases.get(newest_run["lease"], [])
+    q_idx = None
+    for i, e in enumerate(entries):
+        if e["phase"] == "plan-question":
+            q_idx = i
+    if q_idx is None:
+        return None
+    if any(e["phase"] == "answered" for e in entries[q_idx + 1:]):
+        return None
+    detail = "The implementer asked a question and no answer is recorded."
+    try:
+        facts = json.loads(entries[q_idx]["detail_json"] or "{}")
+        where = json.loads(facts.get("where") or "{}")
+        issue = where.get("issue") if isinstance(where, dict) else None
+    except ValueError:
+        issue = None
+    if issue is not None:
+        detail += f" It is on issue #{issue}."
+    return entries[q_idx]["ts"], detail
+
+
+def _stopped_dispatch_wait(newest_run: dict, pr: "int | None", phases: dict,
+                           review_rounds: dict, idx_row: "dict | None",
+                           pull_index_ok: bool) -> "tuple[str, str, str | None]":
+    """D3 rule 7: (stage, detail, since) for a dispatch that has stopped —
+    never called while anything is still live."""
+    lease = newest_run["lease"]
+    entries = phases.get(lease, [])
+    stopped = [e for e in entries if e["phase"] == "review-stopped"]
+    if stopped:
+        ph = stopped[-1]
+        try:
+            facts = json.loads(ph["detail_json"] or "{}")
+        except ValueError:
+            facts = {}
+        text = str(facts.get("detail") or "")
+        m = _REVIEW_BOUND_RE.match(text)
+        if m:
+            rounds = [r for r in review_rounds.get(pr, []) if r["verdict"] != "ci-failure"] \
+                if pr is not None else []
+            if rounds:
+                newest_round = rounds[-1]
+                detail = (f"Round {newest_round['round']} of {m.group(1)} ended with "
+                         f"{newest_round['findings_high'] or 0} blocking findings.")
+            else:
+                detail = _first_sentence(text)
+        else:
+            detail = _first_sentence(text)
+        stage, since = "review", ph["ts"]
+    else:
+        ci_entries = [e for e in entries if e["phase"] in ("ci-resolved", "ci-timeout")]
+        rr_entries = [e for e in entries if e["phase"] == "review-round"]
+        last_rr_ts = rr_entries[-1]["ts"] if rr_entries else None
+        if ci_entries and ci_entries[-1]["phase"] == "ci-timeout" and (
+                last_rr_ts is None or (ci_entries[-1]["ts"] or "") > (last_rr_ts or "")):
+            stage, since = "ci", ci_entries[-1]["ts"]
+            detail = "CI did not finish within its bound."
+        else:
+            stage = "implementation"
+            since = entries[-1]["ts"] if entries else newest_run.get("current_phase_ts")
+            reason = newest_run.get("failure_reason")
+            detail = (reason.split(" (session", 1)[0] if reason
+                      else "The dispatch stopped without a result and nothing is running.")
+    if pr is not None:
+        if pull_index_ok and idx_row is not None and idx_row["state"] == "open":
+            detail += f" PR #{pr} is open."
+        else:
+            detail += f" No merge or close of PR #{pr} is recorded."
+    return stage, detail, since
+
+
+def _waits_on(pid: str, fm: dict, row: dict, runs: list, sources: dict, repo: str,
+              fleetlib_mod, merge_ts: "str | None", now) -> "dict | None":
+    """Plan 0226 D1/D3: `None` for `done`/`abandoned`, else `{kind, stage,
+    since, detail, pr}` — the first of the seven rules (D3) that applies."""
+    status = fm.get("status")
+    if status in ("done", "abandoned"):
+        return None
+    pull_index_ok = sources["pull_index"]["state"] == "ok"
+    pr = row.get("pr")
+    idx_row = sources["pull_requests"].get(pr) if pr is not None else None
+    open_pr, settled_pr = _marked_pull_requests(pid, row, sources)
+    newest = runs[-1] if runs else None
+    phases = sources["phases"]
+
+    def result(kind, stage, since, detail, pr_num):
+        return {"kind": kind, "stage": stage, "since": since, "detail": detail, "pr": pr_num}
+
+    # 1. merge
+    if newest is not None and pull_index_ok and pr is not None and (
+            idx_row is None or idx_row["state"] not in ("merged", "closed")):
+        lease = newest["lease"]
+        entries = phases.get(lease, [])
+        rr_idx = ra_idx = None
+        for i, e in enumerate(entries):
+            if e["phase"] == "review-round":
+                rr_idx = i
+            if e["phase"] == "review-approved":
+                ra_idx = i
+        if ra_idx is not None and (rr_idx is None or ra_idx > rr_idx) and not any(
+                e["phase"] == "steward-end" for e in entries):
+            return result("merge", "merged", entries[ra_idx]["ts"],
+                          f"PR #{pr} is approved and waits for your merge.", pr)
+
+    # 2. running
+    lane_live_set = _lane_leases(fleetlib_mod, pid, repo)
+    lane_live = bool(lane_live_set)
+    running = _running_wait(newest, phases, lane_live, sources["lane_runs"].get(pid, []),
+                            fleetlib_mod)
+    if running is not None:
+        stage, detail, since = running
+        return result("running", stage, since, detail, pr)
+
+    # 3. question
+    question = _question_wait(newest, phases)
+    if question is not None:
+        since, detail = question
+        return result("question", "implementation", since, detail, pr)
+
+    # 4. not_closed
+    if open_pr is None and settled_pr is not None and settled_pr["state"] == "merged":
+        detail = f"PR #{settled_pr['number']} merged and the plan file still says {status}."
+        events = sources["plan_blocked_events"].get(pid, [])
+        newest_event = events[-1] if events else None
+        if newest_event is not None and newest_event.get("form") == _HOLD_EVENT_MERGED_FORM \
+                and newest_event.get("reason") == "partial":
+            detail += f" Left to do: {newest_event.get('detail')}"
+        return result("not_closed", "merged", settled_pr.get("merged_at"), detail,
+                      settled_pr["number"])
+
+    # 5. draft
+    if status == "draft":
+        return result("draft", "approved", merge_ts,
+                      "The plan is a draft, so the fleet does not dispatch it.", pr)
+
+    # 6. failed: closed without merge
+    if open_pr is None and settled_pr is not None and settled_pr["state"] == "closed":
+        detail = (f"PR #{settled_pr['number']} was closed without merging. The plan "
+                 "dispatches again only after a redispatch on that pull request.")
+        return result("failed", "merged", settled_pr.get("closed_at"), detail,
+                      settled_pr["number"])
+
+    # 7. failed: a stopped dispatch. By this point rule 2 has already ruled
+    # out a live lease and a live lane, so `outcome is None` here really is
+    # "no terminal record and not live".
+    if newest is not None:
+        outcome = newest.get("outcome")
+        if outcome == "failed" or outcome is None or open_pr is not None:
+            stage, detail, since = _stopped_dispatch_wait(
+                newest, pr, phases, sources["review_rounds"], idx_row, pull_index_ok)
+            return result("failed", stage, since, detail, pr)
+
+    # 8. held
+    holds = sources["dependency_holds"].get(pid, [])
+    if holds:
+        first = holds[0]
+        detail = f"Waits on {first['dep']}: {first['detail']}"
+        if len(holds) > 1:
+            detail += f" (and {len(holds) - 1} more)"
+    else:
+        events = sources["plan_blocked_events"].get(pid, [])
+        if events:
+            detail = f"Last recorded hold: {events[-1].get('detail')}"
+        else:
+            detail = "No hold is recorded. It may be waiting for a free dispatch slot."
+    return result("held", "approved", merge_ts, detail, pr)
 
 
 def ledger(files, db: "Path | None" = None, repo: "str | None" = None,
            verdict: bool = False, cost: bool = False, pr_lookup=None, probe=None,
            repo_root: Path = REPO_ROOT, ref: str = "origin/main",
            with_filings: bool = False, filing_lookup=None, open_filings_lookup=None,
-           fleetlib_mod=None, orch_mod=None, now=None) -> dict:
+           fleetlib_mod=None, orch_mod=None, now=None, pulls_mod=None) -> dict:
     """One row per plan of `repo`, joined to its dispatches. Never raises for a
     missing database, never writes.
 
@@ -2682,6 +3474,8 @@ def ledger(files, db: "Path | None" = None, repo: "str | None" = None,
     forge_asked = verdict or with_filings
     if forge_asked and filing_lookup is None:
         filing_lookup, _filing_err = _filing_pr_lookup(repo_root, ref)
+    if forge_asked and pulls_mod is None:
+        pulls_mod = _load_pulls()
     if fleetlib_mod is None:
         fleetlib_mod = _fleetlib_module()
     if orch_mod is None:
@@ -2689,18 +3483,30 @@ def ledger(files, db: "Path | None" = None, repo: "str | None" = None,
     if now is None:
         import datetime as _dt
         now = _dt.datetime.now(_dt.timezone.utc)
-    approved_ts = _approved_timestamps(
+    # plan 0224 D1: the checkout `repo_root`/`ref` land in, diagnosed ONCE —
+    # never per plan, and never a fallback to `REPO_ROOT`, this process's own
+    # directory, or `HEAD` when it fails.
+    checkout_error = _checkout_diagnosis(repo_root, ref)
+    approved_ts = {} if checkout_error else _approved_timestamps(
         repo_root, ref, {f"plans/{path.name}" for path, _fm in index.values()})
     for row in rows:
         pid = row["id"]
         path, fm = index[pid]
         plan_runs = None if runs_by_plan is None else runs_by_plan.get(pid, [])
-        stages, submitted_by = _plan_stages(
+        stages, submitted_by, submitted_by_user, submitted_by_name = _plan_stages(
             pid, fm, path, row, plan_runs, sources, repo, repo_root, ref,
             fleetlib_mod, orch_mod, now, forge_asked, filing_lookup, approved_ts,
-            forge_merged_at.get(pid))
+            forge_merged_at.get(pid), checkout_error, pulls_mod)
         row["stages"] = stages
         row["submitted_by"] = submitted_by
+        row["submitted_by_user"] = submitted_by_user
+        row["submitted_by_name"] = submitted_by_name
+        row["total_seconds"] = _dt_diff(stages["approved"]["completed_at"],
+                                        stages["merged"]["completed_at"])
+        row["tokens_total"] = _tokens_total(stages)
+        entry = approved_ts.get(f"plans/{path.name}")
+        row["waits_on"] = _waits_on(pid, fm, row, plan_runs or [], sources, repo,
+                                    fleetlib_mod, entry["ts"] if entry else None, now)
 
     # Same-repo dispatches whose plan is not among these files: named, so a
     # plan that was renamed or removed does not vanish from the join.
@@ -2725,12 +3531,12 @@ def ledger(files, db: "Path | None" = None, repo: "str | None" = None,
                                       "--with-filings")
         else:
             for item in found:
-                filings.append(_in_review_row(item["id"], item["pr"], now))
+                filings.append(_in_review_row(item["id"], item["pr"], now, pulls_mod))
     rows = rows + filings
     cost_status = {"asked": cost, "state": "unavailable" if costs is None else costs["state"],
                    "detail": "no dispatch data" if costs is None else costs["detail"]}
     return {"scope": repo, "db": db_status, "verdict": verdict, "cost": cost_status,
-            "forge": forge,
+            "forge": forge, "pull_index": sources["pull_index"],
             "rows": rows, "counts": counts, "unmatched": unmatched,
             "unattributed": unattributed, "out_of_scope": out_of_scope,
             "errors": errors, "notes": list(LEDGER_NOTES)}
@@ -2849,8 +3655,24 @@ def cmd_ledger(files, fmt: str, db: "str | None", repo: "str | None",
               "owner/name. A ledger over every repository's plan ids would list other "
               "repositories' plans as this one's.", file=sys.stderr)
         return 2
+    # plan 0224 D1: `approved` (and now `submitted`) are read from the git
+    # history of the checkout the PLAN FILES are in, never from this
+    # process's own directory or `REPO_ROOT` — every repository but this
+    # one's own read eunomia's history before this (measured on opshost,
+    # 2026-11-15: 367 of 567 plans).
+    repo_root = REPO_ROOT
+    if files:
+        roots = {Path(top.strip()).resolve()
+                for top in (_run_git(f.parent, "rev-parse", "--show-toplevel") for f in files)
+                if top}
+        if len(roots) > 1:
+            a, b = sorted(str(r) for r in roots)[:2]
+            print(f"ledger: plan files are in two different checkouts: {a} and {b}",
+                  file=sys.stderr)
+            return 2
+        repo_root = next(iter(roots)) if roots else files[0].parent
     data = ledger(files, db=db, repo=scope, verdict=verdict, cost=cost,
-                  with_filings=with_filings)
+                  repo_root=repo_root, with_filings=with_filings)
     sys.stdout.write(json.dumps(data, indent=2) + "\n" if fmt == "json"
                      else _ledger_table(data))
     return 0                    # a missing database is not a finding about plans

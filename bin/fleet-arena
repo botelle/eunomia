@@ -204,14 +204,24 @@ def _refuse_unspawnable(runner):
     read by calling that same function here — never a constant that drifts
     when the orchestrator's rule changes (plan 0116 moved it from `local_cli`
     to `oauth_token`). Either failure makes the orchestrator Stop at once, so
-    the cell would be recorded `running` for a run that never began."""
+    the cell would be recorded `running` for a run that never began.
+
+    The kind is what `route_implementer` compares, which is NOT
+    `resolve_credential()` alone: it first passes the credential through
+    `serving_credential(cred, runner)`, which serves another vendor's writer
+    (codex, antigravity, muse) from the operator's own login for that vendor.
+    Until 2026-11-13 this guard skipped that step, so it refused every
+    non-Claude writer the orchestrator would have run: `--assign
+    implementer=sub-antigravity` answered "needs a 'local_cli' credential and
+    a cell dispatched from here resolves 'oauth_token'". No arena cell had ever
+    run a coder from another vendor."""
     orch = models._load_orchestrator()
     r = orch.RUNNERS[runner]
     if r.unwired:
         raise Refused(f"--assign implementer={runner} is refused: the runner "
                       f"is declared but not wired ({r.unwired})")
     try:
-        have = orch.resolve_credential().kind
+        have = orch.serving_credential(orch.resolve_credential(), r).kind
     except orch.Stop as e:
         raise Refused(f"--assign implementer={runner} is refused: a cell "
                       f"dispatched from here would Stop at once ({e})") from None

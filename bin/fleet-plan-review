@@ -387,21 +387,38 @@ def _fenced(con, job, holder, state, action, reason, bump_attempt=False):
 # Source: operator/talos `dispatch-review.py`, functions `_is_prose_path` and
 # `reviewer_position` (the classifier), and `changed_files_for_position` (the
 # rename-pairing rule the classifier is fed). Read from ~/agent, a pinned
-# checkout of that repository's `main`, at commit 2db65f5 (2026-11-04,
-# "0040-subscription-reviewers-can-inspect-the-pr-checkout" merged). Ported
-# rather than imported: talos is a different repository with no installed
-# package this one may depend on, and ADR-0013's reviewer-position contract
-# is exactly the four-way split (plan-only / mixed / renamed / unreadable)
-# `tests/test_plan_review_queue.py` proves this port agrees with, verbatim
-# against the cited source's own behaviour.
+# checkout of that repository's `main`, at commit 2ded220 (2026-11-19,
+# "reviewer_position: screenshots under docs/screenshots/ count as prose"
+# merged, talos plan 0062). Ported rather than imported: talos is a different
+# repository with no installed package this one may depend on, and
+# ADR-0013's reviewer-position contract is exactly the four-way split
+# (plan-only / mixed / renamed / unreadable) `tests/test_plan_review_queue.py`
+# proves this port agrees with, verbatim against the cited source's own
+# behaviour.
 # --------------------------------------------------------------------------
 
 _PROSE_PREFIXES = ("plans/", "docs/")
 _PROMPT_BASENAMES = ("skill.md", "agents.md")
+_SCREENSHOT_PREFIX = "docs/screenshots/"
+_SCREENSHOT_SUFFIXES = (".png", ".jpg", ".jpeg")
+
+
+def _is_screenshot_path(path):
+    """Verbatim port of talos `_is_screenshot_path` (see module header):
+    plan 0062, a raster screenshot under the literal `docs/screenshots/`,
+    with no `.claude` component (case-insensitive, as for Markdown)."""
+    return (path.startswith(_SCREENSHOT_PREFIX)
+            and path.lower().endswith(_SCREENSHOT_SUFFIXES)
+            and not any(p.lower() == ".claude" for p in path.split("/")))
 
 
 def _is_prose_path(path):
-    """Verbatim port of talos `_is_prose_path` (see module header)."""
+    """Verbatim port of talos `_is_prose_path` (see module header), including
+    talos plan 0062's screenshot shape: a PNG or JPEG under
+    `docs/screenshots/` is prose too, so a plan's mark-done PR with its
+    live-check screenshots resolves `plan_reviewer`."""
+    if _is_screenshot_path(path):
+        return True
     if not path.startswith(_PROSE_PREFIXES):
         return False
     if not path.lower().endswith(".md"):
@@ -742,7 +759,7 @@ def _dispatch_one(con, job, holder):
         # A call into operator/talos: `dispatch-review.py <repo> <pr> --post
         # --no-followups`, via `orchestrator.dispatch_review()` (same argv, same
         # call `bin/orchestrator`'s own first-attempt review loop makes). Read
-        # at `~/agent`, commit 2db65f5 (the same pin as the classifier port
+        # at `~/agent`, commit 2ded220 (the same pin as the classifier port
         # above), to confirm what this call site relies on:
         #  - the argv is accepted for a PR the orchestrator holds no lease on:
         #    `main()` never checks one (grepped: no `lease`/`orchestrator`

@@ -149,6 +149,20 @@ in the most confusing direction, so the scope is `--repo` or the checkout's
 refuses (exit 2) rather than guess. A dispatch of *this* repo whose plan has no
 file here (renamed, removed) is named under `unmatched`, not dropped.
 
+**`approved` is read from the plan files' own checkout (plan 0224 D1), not
+this process's own directory.** Given plan paths, `ledger` finds their git
+checkout with `git rev-parse --show-toplevel` on the first file and reads
+`origin/main`'s history there; plan files from two different checkouts are
+refused outright (exit 2, no rows), named by both their roots. When that
+checkout cannot be used — the files are not in a checkout at all,
+`origin/main` does not resolve in it, or it is a shallow clone — `approved`
+(and `submitted`, when it would have named a pull request from the landing
+commit) reads `state: "unknown"` with that reason, rather than falling back
+to `REPO_ROOT`, the process's current directory, or `HEAD`: a shared
+checkout sits on whatever branch its last session left, and every
+repository but this one's own used to read eunomia's own history this way
+(367 of 567 plans, measured on opshost, 2026-11-15).
+
 ## A missing database is not a finding
 
 `fleet.db` is derived, can be mid-rebuild, and `fleet-plan` runs on hosts that
@@ -189,17 +203,20 @@ Opt-in, because it costs forge reads. It does two things:
    limits `docs/plan-triage.md` lists — six of six paths present for both `0025`
    and `0021`, one fully done and one not started.
 
-## The stage timeline (plan 0196)
+## The stage timeline (plans 0196, 0225)
 
 Every row of `--format json` also carries `submitted_by` and `stages`, a
-timeline of who filed the plan and how each of its six stages went — the
+timeline of who filed the plan and how each of its seven stages went — the
 columns above answer "what is the newest state", this answers "what happened
-at each stage, and when". The table format is unchanged; this is JSON-only.
+at each stage, and when, and how long it took". The table format is
+unchanged; this is JSON-only.
 
-`stages` is an object keyed `submitted`, `approved`, `implementation`,
-`review`, `test`, `merged` (always this order and this set), each
-`{name, started_at, completed_at, failed_at, state, reason, attempts,
-attempt_started_at, budget_seconds, over_budget, seconds, tokens}`.
+`stages` is an object keyed `submitted`, `approved`, `test`,
+`implementation`, `ci`, `review`, `merged` (always this order and this
+set), each `{name, started_at, completed_at, failed_at, state, reason,
+attempts, attempt_started_at, budget_seconds, over_budget, seconds, tokens,
+failures, pr, note}`. Two more keys sit on the row itself, beside `stages`:
+`total_seconds` and `tokens_total` (D5, below).
 
 - **`state`** is `empty` (never attempted), `running`, `completed`, `failed`,
   or `unknown` (the stage's source could not be read — `reason` says which;
@@ -209,35 +226,102 @@ attempt_started_at, budget_seconds, over_budget, seconds, tokens}`.
   rounds, a rerun test lane) reads by one rule: state and reason come from the
   **newest** attempt — an earlier failure followed by a later success is
   `completed`; the reverse is `failed`. `started_at` is the first attempt's
-  start; `completed_at`/`failed_at` is the newest attempt's own end. `seconds`
-  and `tokens` **sum the finished attempts only** — a still-running attempt
-  contributes nothing, so a first attempt still in flight has `seconds: null`
-  and `tokens` all `null`, never `0`. `attempts` is the count collected
-  (`0` for an empty stage), so a first-try success reads differently from a
-  retried one.
+  start; `completed_at`/`failed_at` is the newest attempt's own end.
+  `attempts` is the count collected (`0` for an empty stage), so a first-try
+  success reads differently from a retried one. **A stage reads `failed`
+  only when nothing live is still working the plan** — an unresolved `ci`
+  wait reads `running` instead, because a fix pass in flight is not the same
+  fact as a red build that nobody is touching. The same holds for a fix
+  session that exited non-zero but still pushed: `review_loop` goes on to
+  the next CI wait and review round rather than stopping there, so that
+  session alone does not get the last word — the stage reads `running`
+  while its dispatch's lease is still live, and `completed` once the
+  dispatch reaches a pull request that was not itself abandoned.
+- **`seconds`** is the time spent IN the stage — never estimated, and
+  `null`, not `0`, for anything that was never logged. What it means differs
+  by stage (D3):
+  - `submitted`: the filing pull request opened to merged.
+  - `approved`: the plan's landing on `main` to the start of its first
+    dispatch; `null` if it was never dispatched.
+  - `test`: unchanged from plan 0196 — every `lane_run`'s own span, combined
+    per lane then across lanes.
+  - `implementation`: the sum of every implementer SESSION's own exit
+    `seconds` (not the dispatch's), so `attempts` counts sessions, not
+    dispatches — a dispatch with five fix passes reads `attempts: 5`, where
+    it used to read `1`.
+  - `ci`: the sum of every finished CI wait's own `waited`.
+  - `review`: the sum, over the plan's dispatches, of each
+    `review-dispatch` phase to the next `review-round` phase on the SAME
+    lease — a round still awaiting its verdict adds nothing, and when that
+    next round is `ci-failure` (no reviewer ran), this `review-dispatch`
+    adds nothing either: it does NOT fall through to a later, unrelated
+    round, which would count a fix pass and a CI wait as review time.
+  - `merged`: the newest `review-approved` phase at or before the merge, to
+    the merge.
+  - `tokens` **sum the finished attempts only** — a still-running attempt
+    contributes nothing, so a first attempt still in flight has
+    `tokens` all `null`, never `0`.
 - **`budget_seconds`** is the bound ONE attempt gets (never a stage total, so
   a retried stage does not read as over budget for time already spent and
   done): the repo's `config/impl-bounds.conf` minutes for `implementation`,
   the per-round review dispatch timeout for `review`, `bin/fleet-meet`'s
-  `MEET_TIMEOUT_SECONDS` (900) per lane run for `test`, and `null` for
+  `MEET_TIMEOUT_SECONDS` (900) per lane run for `test`, the wait Forgejo's own
+  CI history bounds for `ci` (only while a wait is actually running — a fix
+  pass that outlasts a PRIOR wait's bound is not a slow build, so
+  `over_budget` on `ci` stays `null` outside that one case), and `null` for
   `submitted`/`approved`/`merged`, which have none. `over_budget` is `true`
   only while `state` is `running` and `now - attempt_started_at` exceeds it,
   `false` while running within it, `null` otherwise — so a reader never has
   to pick a basis itself.
-- **`approved`** and **`merged`** are point stages (no duration): `approved`
-  is when the plan file reached `main` (`seconds: null`, not `0`); `merged`
-  is the marked pull request's own merge time.
+- **`approved`** and **`merged`** are still point stages (no duration of
+  their OWN start-to-end): `approved` is when the plan file reached `main`;
+  `merged` is the marked pull request's own merge time. Neither becomes a
+  `running` stage — their waits are `seconds` here and plan 0226's
+  `waits_on`, never a state change that would move an approved plan on a
+  reader that only polls six fixed names.
+- **`failures`, `pr` and `note`** (plan 0225 D4), on every stage:
+
+  | stage | `failures` | `pr` | `note` |
+  |---|---|---|---|
+  | `submitted` | failed filing attempts (only when a forge search ran) | the filing pull request | always `null` |
+  | `approved` | always `0` | always `null` | always `null` |
+  | `test` | failed lane runs | the lane's own pull request (`lane_run.pr`) | `"test lane, PR #N"`, or `null` |
+  | `implementation` | failed sessions | the marked pull request | `"PR #N opened"`, `"PR #N opened, then K fix passes"`, or `null` without a pull request |
+  | `ci` | failed CI waits | the marked pull request | `"failed K times"`, or `null` |
+  | `review` | reviewer rounds that did not approve (never a `ci-failure` round — no reviewer ran it) | the marked pull request | see below |
+  | `merged` | always `0` | the marked pull request | always `null` |
+
+  The `review` note lists the rounds that did not approve, oldest first, as
+  `"round R: B blocking"` (`B` is that round's own `findings_high`), joined
+  by `"; "`, at most the last four, ending with `"; approved in round R"`
+  when the newest reviewer round approved. `null` with nothing to list.
+  A note is always a plain sentence — never a clock time, which the app
+  reads as written and would show in UTC on a reader who is not.
 - **A dead dispatch is not `running`.** A lease with no terminal record is
   called `running` only when its own heartbeat liveness verdict says so
   (`fleetlib.is_orphaned`), never from the dispatch's own `state` field — the
   gap that let a lease read as running for 14 hours after its orchestrator
   died (plan 0179, 2026-11-03).
-- **`review`** merges three sources in time order, newest wins: the `review`
+- **`review`**'s `state`/`reason`/`attempts`/`tokens` are unchanged from plan
+  0196: it merges three sources in time order, newest wins — the `review`
   table's own round verdicts, talos's `review_attempt` stops (a usage limit, a
   no-verdict round, a budget stop), and the orchestrator's own
   `review-stopped` phase (its fix-round bound exhausted). It is `completed`
   once the newest of these approved the head; `failed` when the newest is a
-  stop with no later approval.
+  stop with no later approval. Only `seconds`/`failures`/`pr`/`note` are new.
+- **`ci`** is built from the phase log of the plan's dispatches: each
+  `ci-resolved` entry is a finished attempt (`ok` when its own `state` is
+  `success`), each `ci-timeout` is a finished, failed one, and `ci-none` is
+  not an attempt at all. A live wait reads `running` with the current
+  `ci-bound` as its budget; a failed wait with no live dispatch behind it
+  reads `failed`. A wait that is still `ci-waiting` on the newest dispatch,
+  whose lease has since died without ever resolving it, reads `failed`
+  too, reason "the CI wait never resolved and the lease died" — never
+  `empty` (as if CI had not been attempted) and never an earlier, now-stale
+  success. A plan with a dispatch that logged no phases at all (the
+  pre-2026-09-09 shape) reads `unknown`, even when a LATER dispatch of the
+  same plan has a full phase log — never `empty`, which means phases were
+  logged and none of them were CI.
 - **`test`** combines every `lane_run` row of the plan, grouped by `runner`
   (one group per lane) and combined per lane first, then across lanes: any
   lane whose newest run failed makes the stage `failed`, naming that lane;
@@ -251,18 +335,149 @@ attempt_started_at, budget_seconds, over_budget, seconds, tokens}`.
   tokens are `null`, `source: "not recorded"`), `"partial"` (some finished
   attempts carried usage and others did not — the fields sum what was
   recorded), or `"not recorded"` (none did; the three numeric fields are
-  `null`, never `0`).
+  `null`, never `0`). `ci`'s own tokens are always the `"not recorded"`
+  object — nothing CI does is a Claude session.
+
+### Two row totals (D5)
+
+- **`total_seconds`** is `merged.completed_at` minus `approved.completed_at`
+  — the whole span from landing to merge — `null` when either is missing.
+- **`tokens_total`** is the input plus output tokens of the
+  `implementation` and `review` stages, leaving out a stage whose `source`
+  is `"not recorded"`; `null` when both are. Cache reads are left out, the
+  same way Lynceus leaves them out of its own total.
+
+### A worked example: eunomia 0220 (open, PR #1502, not yet merged)
+
+One dispatch, five implementer sessions (four failed, the fifth opened the
+pull request), five CI waits (three of them failed) and two reviewer
+rounds, neither approving:
+
+```
+implementation: seconds 3298, attempts 5, note "PR #1502 opened, then 4 fix passes"
+ci:             seconds 9660, failures 3, note "failed 3 times"
+review:         seconds 1387, failures 2, note "round 4: 10 blocking; round 5: 14 blocking"
+test:           pr 1501 (its own lane run, a different pull request from implementation's)
+approved:       seconds 197 (landing to the first dispatch)
+```
+
+devicerepo 0019 (merged, PR #84) shows the other two point-adjacent numbers:
+`merged.seconds` 10,393 (the newest `review-approved` phase to the merge)
+and `total_seconds` 39,911 (landing all the way to merge).
 
 **`submitted_by`** is `"intakeapp"` when the plan's filing pull request body
 starts with intakebot's marker (`Filed by intakebot from an accepted business plan`),
 `"cli"` otherwise, and `null` when no filing pull request could be found.
+`submitted_by_user` and `submitted_by_name` (plan 0224 D4/D5) carry the
+filer's forge user id and display name when intakebot's own filed-by comment
+named one, `null` otherwise — JSON-only, like `submitted_by`.
 
-**Bounded, optional, and off by default.** Finding a plan's filing pull
-request needs a forge read with no cheap index to search by changed file, so
-it runs only under `--verdict` or `--with-filings`; without either, `stages`
-still answers fully from git and `fleet.db` alone, except `submitted`, which
-reads `state: "unknown", reason: "forge not read"` and `submitted_by: null`.
-Every other stage never needs the forge.
+**No forge request by default (plan 0224).** With neither `--verdict` nor
+`--with-filings`, `submitted` and the two filer keys are read from
+`bin/fleet-pulls`' own pull-request index in `fleet.db`, never the forge:
+the landing commit `approved` already read (below) names the pull request
+that landed it, and that pull request's indexed row, when one merge-time
+check confirms it is the right one, answers `submitted` directly. One of
+six reasons explains `state: "unknown"` otherwise — `no pull-request index
+in this fleet.db` (the tables don't exist), `the pull-request index has not
+finished its first read` (they do, but no sweep has completed one yet),
+`the landing commit names no pull request` (the commit that added the
+plan file is not an ordinary merge, or was never found at all),
+`the pull-request index has not read this far yet` / `pull request #N is
+not in the pull-request index` (the two ways a named pull request can be
+missing from the index, told apart by whether the index's own
+`complete_through` is before or after the landing), and `pull request #N
+does not match the landing commit` (the indexed row is not `merged`, or its
+`merged_at` is more than 60 seconds from the landing commit's own time — a
+wrong join would show another pull request's wait and another person's
+name under this plan, so it reads `unknown` instead). The top-level
+`pull_index` object in `--format json` names the index's own state —
+`absent`, `unread`, or `ok` — and when it last succeeded and how far a full
+walk has read, the same three facts `fleet-pulls status` reports.
+
+**`--verdict` and `--with-filings` still cost a forge read for `submitted`.**
+Finding a plan's filing pull request by a forge SEARCH (rather than reading
+the one the landing commit already names) has no cheap index to search by
+changed file, so it only runs under one of those two flags; `submitted` and
+the two filer keys then come from that search instead of the index, with
+`parse_body` (`bin/fleet-pulls`) run on the chosen pull request's body
+directly, same as the index would have stored. Every other stage never
+needs the forge, flags or no flags.
+
+## What a plan is waiting on (plan 0226)
+
+Every row of `--format json` also carries `waits_on`. Lynceus (plan 0054)
+puts a plan on its Active table when it is not `null`, and draws the kind.
+
+**The key.** `null` exactly when the plan file's own `status` on `main` is
+`done` or `abandoned` — Lynceus puts a plan on its Completed table on that
+alone, so a plan whose work merged while its file still says `ready` must
+stay visible. For every other plan, `{kind, stage, since, detail, pr}`:
+`kind` is one of `merge`, `running`, `question`, `not_closed`, `draft`,
+`failed`, `held`; `stage` is the name of the stage (one of the seven
+`stages` names, above) the wait is shown under; `since` is when this state
+began, or `null` when that time was not recorded — never a guess; `detail`
+is one or two plain sentences, never a clock time, and never a question's
+or a finding's own text (both can quote source, and Lynceus is published);
+`pr` is a pull-request number or `null`.
+
+**The plan's marked pull requests.** Every `pull_request` row of this
+repository whose `plan_marker` is the plan's id (`bin/fleet-pulls`' own
+index, already loaded for `submitted`), plus the dispatch record's own `pr`
+when the index has no row for it and the dispatch itself saw a merge or a
+close — never when it did not, which is why a pull request is called
+`open` only from an index row. The **open** one is the lowest-numbered row
+whose state is `open`; the **settled** one is the highest-numbered row
+that is not open — the same pull request `fleet-watch`'s own
+`newest_closed_marked_pr` would pick, because usagebar 0001 has one pull
+request that merged and a later one that was closed, and the dispatcher
+calls that plan rejected, waiting on a redispatch, not merged.
+
+**The seven kinds, checked in this order — the first that applies wins:**
+
+1. **`merge`**: the newest dispatch logged `review-approved` after its last
+   `review-round`, logged no `steward-end`, and its pull request is not
+   merged or closed in the index. Waits for the owner's own merge.
+2. **`running`**: the newest dispatch's lease is live, or a lane lease of
+   the plan is live — never a dispatch's own `state` field or the lack of a
+   terminal record, the same heartbeat liveness verdict every stage above
+   already uses (the gap that read a lease as running for 14 hours after
+   its orchestrator died, plan 0179).
+3. **`question`**: the newest dispatch logged a `plan-question` phase with
+   no `answered` phase after it.
+4. **`not_closed`**: no open marked pull request, and the settled one is
+   merged — whether the plan file says `ready` or `draft`, because a merged
+   pull request is a fact about the code and a status is a word in a file.
+5. **`draft`**: the status is `draft` (checked after `not_closed`, so work
+   that merged under a draft is never read as merely "not dispatched yet").
+6. **`failed`, closed without merge**: no open marked pull request, and the
+   settled one is closed and not merged. The plan dispatches again only
+   after a fresh redispatch comment on that pull request.
+7. **`failed`, a stopped dispatch**: the newest dispatch's outcome is
+   `failed`; or it has no terminal record and nothing is live; or an open
+   marked pull request exists and nothing is live. The stage and the
+   sentence follow whichever of a review stop, an unresolved CI timeout, or
+   the dispatch's own last phase is the newest signal; a known pull request
+   adds whether the index shows it open, never a guess.
+8. **`held`**: everything else — a `dependency_hold` row (`fleet-depsd`'s
+   own table, refreshed every cycle), else the plan's newest `plan-blocked`
+   event (the only record of an OVERLAP hold, which never reaches
+   `dependency_hold` at all), else "no hold is recorded".
+
+**Why `blocked.json` is never one of these sources.** It is written only by
+a dispatcher cycle that scanned plans, so it has no entry at all for a
+repository that cycle skipped (every eunomia plan, on a cycle that saw a
+red `main`) and no entry for a `draft` plan ever. The same facts live in
+`fleet.db` instead: a pull request's own state in the index, a hold in
+`dependency_hold`, or the newest `plan-blocked` event — read on the
+ledger's one connection, never a second one and never `blocked.json`.
+
+**Without a working pull-request index** (`pull_index.state` other than
+`ok`), every kind is read from the dispatch record alone: a dispatch
+outcome of `merged` gives `not_closed`, `closed` gives the
+closed-without-merge `failed`, and a marked pull request that no dispatch
+names is not seen at all — no sentence here claims a state that was not
+actually read.
 
 ## `--with-filings`
 
@@ -282,9 +497,11 @@ tell "none" apart from "could not tell."
 
 ## `--format json`
 
-The shape a service serves: `scope`, `db` (state, path, detail), `rows` (one
-object per table row, keys equal to the column names, plus `probe` under
-`--verdict`, plus `stages`/`submitted_by`, see above), `counts`, `unmatched`,
+The shape a service serves: `scope`, `db` (state, path, detail), `pull_index`
+(plan 0224: `bin/fleet-pulls`' own index state, never a forge read of its
+own), `rows` (one object per table row, keys equal to the column names, plus
+`probe` under `--verdict`, plus `stages`/`submitted_by`/`submitted_by_user`/
+`submitted_by_name`/`waits_on`, see above), `counts`, `unmatched`,
 `unattributed`, `out_of_scope`, `errors` and `notes`. `plan-graph` (0047)
 already publishes the node set; this adds the outcome per node rather than a
 second graph. `tests/test_plan_ledger.py` parses both formats and asserts

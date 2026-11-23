@@ -184,9 +184,20 @@ class _ForgejoBackend:
         return ("GET", f"/repos/{owner}/{name}/branches",
                 {"page": page, "limit": limit}, None)
 
-    def list_commits(self, owner, name, sha, path, page, limit):
-        return ("GET", f"/repos/{owner}/{name}/commits",
-                {"sha": sha, "path": path, "limit": limit, "page": page}, None)
+    def list_commits(self, owner, name, sha, path, page, limit,
+                     stat, verification, files):
+        """`stat`, `verification` and `files` are Forgejo's own switches for
+        the three optional parts of each listed commit — its diff stats, its
+        signature check and the list of files it changed. Forgejo sends all
+        three unless told otherwise, so `None` (every caller before
+        `bin/fleet-orphans` asked for them) puts nothing on the wire and
+        changes nothing; `True`/`False` is sent as `true`/`false`."""
+        query = {"sha": sha, "path": path, "limit": limit, "page": page}
+        for key, value in (("stat", stat), ("verification", verification),
+                           ("files", files)):
+            if value is not None:
+                query[key] = "true" if value else "false"
+        return "GET", f"/repos/{owner}/{name}/commits", query, None
 
     def get_repo(self, owner, name):
         return "GET", f"/repos/{owner}/{name}", None, None
@@ -331,7 +342,18 @@ class _GithubBackend:
         return ("GET", f"/repos/{owner}/{name}/branches",
                 {"page": page, "per_page": limit}, None)
 
-    def list_commits(self, owner, name, sha, path, page, limit):
+    def list_commits(self, owner, name, sha, path, page, limit,
+                     stat, verification, files):
+        """GitHub's commit list never carries diff stats or file lists and
+        has no switch for either, so `stat`, `verification` and `files` put
+        nothing on the wire here. Leaving a part out is what it already does.
+        Asking for one (`files=True`) is asking for what this listing cannot
+        give, so that is unsupported — `None`, which `Forge` turns into
+        `(0, None)` without a request — never a body whose commits have no
+        `files`, which a caller would read as "this commit changed nothing".
+        Nothing on this fleet runs against the `github` backend today."""
+        if files:
+            return None
         return ("GET", f"/repos/{owner}/{name}/commits",
                 {"sha": sha, "path": path, "per_page": limit, "page": page}, None)
 
@@ -670,19 +692,35 @@ class Forge:
         return self._dispatch(self._backend.list_branches(
             _quote(owner), _quote(name), page, limit))
 
-    def list_commits(self, repo, sha=None, path=None, page=1, limit=50):
+    def list_commits(self, repo, sha=None, path=None, page=1, limit=50,
+                     stat=None, verification=None, files=None):
         """Commits reachable from `sha` (default: the repository's default
         branch, chosen server-side), optionally filtered to those touching
         `path`. `sha` and `path` are query values, not URL path segments —
         `_request`'s own `urlencode` percent-encodes them; no `_quote` here
         (a `path` containing `/`, e.g. `plans/0001-foo.md`, must reach the
-        query intact, the same as `get_contents`'s `ref`)."""
+        query intact, the same as `get_contents`'s `ref`).
+
+        `stat`, `verification` and `files` switch the three optional parts of
+        each commit: its diff stats, its signature check and the list of
+        files it changed. `None`, the default, leaves the choice to the forge,
+        and Forgejo then computes all three. A caller that reads only a
+        commit's sha, parents and date should pass `False` for each: one
+        50-commit page of operator/eunomia's `main` took 11.5 s with all three
+        and 0.8 s with none (measured 2026-11-18, eunomia issue 1618; the
+        stats and the file lists are about half of that each). A `files`
+        that was switched off comes back as `null`, and one that was asked
+        for is a list even when the commit changed no file, so a caller can
+        tell "not sent" from "nothing changed". The `github` backend has no
+        such parts to switch; see `_GithubBackend.list_commits` for what
+        `files=True` means there."""
         ow = _split_repo(repo)
         if ow is None:
             return 0, None
         owner, name = ow
         return self._dispatch(self._backend.list_commits(
-            _quote(owner), _quote(name), sha, path, page, limit))
+            _quote(owner), _quote(name), sha, path, page, limit,
+            stat, verification, files))
 
     def get_repo(self, repo):
         ow = _split_repo(repo)

@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""fleet-sessions — which Claude Code session is on which pull request, and
+whether it is waiting on the owner (plan 0238).
+
+  fleet-sessions list [--hours N] [--json]        recent sessions, read-only
+  fleet-sessions stamp --repo R --pr N --kind K   the one writer
+  fleet-sessions backfill [--json]                 one-time catch-up from
+                                                     forgejo-open-pr.sh output
+
+THE DATA. `list` scans `~/.claude/projects/<slug>/<uuid>.jsonl` (the same tree
+`bin/fleet-collect` reads) plus the reviewer transcript root fleet-collect
+also reads (`DEFAULT_REVIEWER_TRANSCRIPTS`), for every top-level session
+transcript (never a `subagents/` one) that changed within the window. It is a
+second reader of that tree, not a second writer of `fleet.db`'s DERIVED
+tables: `session_link`, the one table this file owns, is written only by
+`stamp` (and, with a weaker kind, by `backfill`).
+
+THE TRANSCRIPT FORMAT, in one place (`_state_from_tail`, `_title_of`,
+`_cwds_of`): a transcript's `type` is one of (among others) `assistant`,
+`user`, `custom-title`, `ai-title`, each with a `cwd` field on records that
+carry one. An assistant record's `message.stop_reason` is `tool_use` while a
+turn is still working a tool call, and `end_turn` or `stop_sequence` once it
+has stopped. A turn that ends on a question carries it as the `ask` input of
+a `mcp__ccd_turn__wrap_up` tool call made earlier in that same turn — this is
+the Claude Code CLI's own shape, not this fleet's, and a future release is
+free to change it. Anything this file does not recognise reads as `unknown`,
+never a guessed state (plan 0238 Boundaries).
+
+SESSION IDENTITY. `session_uuid` is the transcript's filename stem — verified
+live against `CLAUDE_CODE_SESSION_ID` on this host, and the same fallback
+`bin/fleet-collect`'s own `scan_file` uses when a transcript's `sessionId`
+field is absent. `host_session_id` (`CLAUDE_CODE_HOST_SESSION_ID`, the desktop
+app's `local_…` id) is never read out of a transcript — it has no field for
+it — and comes only from a `stamp`-written `session_link` row.
+
+WHAT NEVER REACHES STDOUT. Only one piece of transcript text is ever printed:
+the `wrap_up` `ask`, capped at 300 characters and passed through
+`bin/fleet-collect`'s own `_redact` first (plan 0238 Boundaries) — the same
+credential-shaped patterns `bin/orchestrator`'s redaction uses. Titles are
+short, operator-chosen labels, not conversation text, and are not redacted.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+_BIN = Path(__file__).resolve().parent
+
+
+def _load(filename, modname):
+    loader = importlib.machinery.SourceFileLoader(modname, str(_BIN / filename))
+    spec = importlib.util.spec_from_loader(modname, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# fleet-collect, by path — the one source of `_redact` (plan 0238 Boundaries:
+# the SAME patterns bin/orchestrator's redaction uses, not a second copy) and
+# of `fleet_slug`/`register_functions`/the `dispatch`/`dispatch_session` views
+# this file reads but never writes (Boundaries: "change nothing in
+# bin/fleet-collect").
+fleet_collect = _load("fleet-collect", "fleet_collect_for_sessions")
+
+_forge_loader = importlib.machinery.SourceFileLoader(
+    "fleetforge", str(_BIN / "fleetforge.py"))
+_forge_spec = importlib.util.spec_from_loader("fleetforge", _forge_loader)
+fleetforge = importlib.util.module_from_spec(_forge_spec)
+_forge_loader.exec_module(fleetforge)
+
+# bin/fleet-ci, by path — the one place the implbot-only token helper lives
+# (its own `_token()`), shared rather than a second copy (the same precedent
+# bin/fleet-pulls' `_load_ci()` sets).
+fleet_ci = _load("fleet-ci", "fleet_ci_for_sessions")
+
+PROJECTS = Path.home() / ".claude" / "projects"
+DEFAULT_REVIEWER_TRANSCRIPTS = "/Users/Shared/dispatch-review/transcripts"
+SKIP_NAMES = {"journal.jsonl"}
+
+DB = os.path.expanduser(os.environ.get("FLEET_DB", "~/dev/.fleet/fleet.db"))
+FORGEJO_URL = (os.environ.get("FLEET_FORGEJO_URL", "").strip().rstrip("/")
+               or "http://forge.example:3000")
+
+PR_CACHE_PATH = os.path.expanduser(
+    os.environ.get("FLEET_SESSIONS_PR_CACHE", "~/dev/.fleet/fleet-sessions-pr-cache.json"))
+PR_CACHE_TTL = 60  # seconds — D2: "at most one forge read per PR per cache window"
+
+# D2: "working ... and the transcript changed in the last 10 minutes".
+WORKING_WINDOW_SECONDS = 600
+
+# Bounded reads (Boundaries: "read the tail, not the whole file, for state").
+# Title and cwd collection ride the same two bounded windows rather than a
+# third full-file pass; a title or cwd set strictly between them is missed —
+# an accepted cost of staying bounded on a transcript that can be tens of MB.
+TAIL_BYTES = 200_000
+HEAD_BYTES = 200_000
+
+WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
+ASK_MAX = 300
+
+# The result line bin/forgejo-open-pr.sh itself prints on success (plan 0238
+# D3): "<owner/repo>#<n> by implbot — <url>".
+_PR_LINE_RE = re.compile(r"(?P<repo>[^\s#]+/[^\s#]+)#(?P<num>\d+) by implbot — (?P<url>\S+)")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS session_link (
+  session_uuid TEXT NOT NULL,
+  host_session_id TEXT,
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (session_uuid, repo, pr)
+);
+"""
+
+# D1: "raises kind from pushed to opened but never back down" — generalised to
+# a three-way rank so a `backfill` row (the weakest claim: inferred from a
+# printed line, not from the session's own environment) is likewise never
+# allowed to overwrite a `pushed` or `opened` row a real stamp already wrote.
+_KIND_RANK = {"backfill": 0, "pushed": 1, "opened": 2}
+
+
+def _now_iso(ts=None):
+    t = ts if ts is not None else time.time()
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------- the database
+def _connect_rw(db):
+    path = Path(db)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path), timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL").fetchone()
+    except sqlite3.OperationalError:
+        pass
+    con.executescript(SCHEMA)
+    return con
+
+
+def _connect_ro(db):
+    """Read-only, and tolerant of an absent database: `list` must still
+    report sessions when `fleet.db` has never been created on this host —
+    every db-derived field (`host_session_id`, dispatch repo/plan, prior
+    `session_link` rows) then simply reads as unset, never a crash."""
+    path = Path(db)
+    if not path.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con.execute("SELECT 1")
+        return con
+    except sqlite3.Error:
+        return None
+
+
+# ---------------------------------------------------------- transcript format
+def _parse_jsonl_window(path, nbytes, from_start):
+    """Every complete JSON line within the last (or first) `nbytes` bytes of
+    `path`. `None` only when the file itself could not be opened — a line
+    that fails to parse (a torn line at the tail of a live file, or a
+    fixture built to be unreadable) is skipped, not fatal."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    try:
+        with path.open("rb") as fh:
+            if from_start:
+                data = fh.read(nbytes)
+            else:
+                if size > nbytes:
+                    fh.seek(size - nbytes)
+                    fh.readline()          # drop the partial first line
+                data = fh.read()
+    except OSError:
+        return None
+    records = []
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(o, dict):
+            records.append(o)
+    return records
+
+
+def _last_assistant(records):
+    last = None
+    for o in records:
+        if o.get("type") == "assistant":
+            last = o
+    return last
+
+
+def _is_tool_result_only(content):
+    return isinstance(content, list) and bool(content) and all(
+        isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
+
+
+def _wrap_up_ask_of_final_turn(records):
+    """The `ask` of the most recent `mcp__ccd_turn__wrap_up` call, scanning
+    backward only to the nearest record that is a REAL user turn (not a tool
+    result) — a wrap_up from an earlier, already-answered turn must never be
+    read as the session's current question."""
+    for o in reversed(records):
+        t = o.get("type")
+        if t == "user":
+            content = (o.get("message") or {}).get("content")
+            if not _is_tool_result_only(content):
+                return None
+            continue
+        if t != "assistant":
+            continue
+        for c in (o.get("message") or {}).get("content") or []:
+            if (isinstance(c, dict) and c.get("type") == "tool_use"
+                    and c.get("name") == WRAP_UP_TOOL):
+                ask = (c.get("input") or {}).get("ask")
+                if isinstance(ask, str) and ask.strip():
+                    return ask
+    return None
+
+
+def _state_from_tail(tail_records, mtime, now):
+    """(state, ask) — see the module docstring for the format this reads.
+    `tail_records` is `None` when the file itself was unreadable."""
+    if not tail_records:
+        return "unknown", None
+    last = _last_assistant(tail_records)
+    if last is None:
+        return "unknown", None
+    stop_reason = (last.get("message") or {}).get("stop_reason")
+    if stop_reason == "tool_use":
+        if now - mtime <= WORKING_WINDOW_SECONDS:
+            return "working", None
+        return "idle", None
+    if stop_reason in ("end_turn", "stop_sequence"):
+        ask = _wrap_up_ask_of_final_turn(tail_records)
+        if ask:
+            return "waiting", fleet_collect._redact(ask)[:ASK_MAX]
+        return "idle", None
+    return "unknown", None
+
+
+def _title_of(records):
+    title = None
+    for o in records:
+        t = o.get("type")
+        if t == "custom-title":
+            title = o.get("customTitle") or title
+        elif t == "ai-title" and title is None:
+            title = o.get("aiTitle")
+    return title
+
+
+def _cwds_of(records):
+    """Distinct worktree-shaped `cwd`s: `.../dev/wt/<name>` or `.../dev/<repo
+    checkout>`. `.../dev/.fleet/...` (the fleet's own work root) is excluded —
+    that is reported through `kind`/`repo`/`plan`, not this generic list — and
+    the home directory alone (no `dev` segment reached) yields nothing, which
+    is what every desktop session's own project directory otherwise is."""
+    found = set()
+    for o in records:
+        cwd = o.get("cwd")
+        if not isinstance(cwd, str) or not cwd:
+            continue
+        parts = cwd.split("/")
+        try:
+            idx = parts.index("dev")
+        except ValueError:
+            continue
+        if idx + 1 >= len(parts):
+            continue
+        seg = parts[idx + 1]
+        if seg == ".fleet":
+            continue
+        if seg == "wt":
+            if idx + 2 < len(parts):
+                found.add("/".join(parts[:idx + 3]))
+        else:
+            found.add("/".join(parts[:idx + 2]))
+    return found
+
+
+def _repo_from_remote_url(url):
+    u = url.strip()
+    u = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]+/", "", u)   # scheme://host[:port]/
+    u = re.sub(r"^[^@/]+@[^:/]+[:/]", "", u)                  # user@host: or user@host/
+    u = u.rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    parts = [p for p in u.split("/") if p]
+    if len(parts) < 2:
+        return None
+    return "/".join(parts[-2:])
+
+
+def _repo_for_cwd(path, cache):
+    """`owner/name` of `path`'s `origin` remote, or `None` — read once per
+    path per `list` invocation (D2), never re-run for a `cwd` already seen."""
+    if path in cache:
+        return cache[path]
+    repo = None
+    try:
+        r = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            repo = _repo_from_remote_url(r.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        repo = None
+    cache[path] = repo
+    return repo
+
+
+def _kind_for_project(slug):
+    """fleet-orchestrator / lane / desktop, from the project directory slug
+    alone (plan 0238 D2) — `fleet_slug()` folds `.`, `/` and `_` all to `-`,
+    so a worktree under `~/dev/.fleet/work/<repo>/branch--<branch>--<seq>`
+    reads as `...-fleet-work-...-branch--...`, and a lane reader worktree
+    under `~/dev/.fleet/work/<repo>/lane-read-<plan>-<runner>` (bin/fleet-lane's
+    own `read_key`) reads as `...-fleet-work-...-lane-read-...`."""
+    if "-fleet-work-" not in slug:
+        return "desktop"
+    if "-lane-read-" in slug:
+        return "lane"
+    if "-branch--" in slug:
+        return "fleet-orchestrator"
+    return "desktop"
+
+
+def _dispatch_for_session(con, session_uuid):
+    """(repo, plan_id, pr) from the `dispatch`/`dispatch_session` views this
+    file only ever READS (Boundaries), or (None, None, None) when there is no
+    db, no views (an older or never-run collector), or no match."""
+    if con is None:
+        return None, None, None
+    try:
+        fleet_collect.register_functions(con)
+        row = con.execute(
+            "SELECT d.repo, d.plan_id, d.pr FROM dispatch_session ds "
+            "JOIN dispatch d ON d.lease = ds.lease WHERE ds.session_uuid = ?",
+            (session_uuid,)).fetchone()
+    except sqlite3.Error:
+        return None, None, None
+    if row is None:
+        return None, None, None
+    return row[0], row[1], row[2]
+
+
+def _links_for_session(con, session_uuid):
+    if con is None:
+        return []
+    try:
+        rows = con.execute(
+            "SELECT repo, pr, kind FROM session_link WHERE session_uuid=? "
+            "ORDER BY repo, pr", (session_uuid,)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"repo": r[0], "pr": r[1], "kind": r[2]} for r in rows]
+
+
+def _host_session_id_of(con, session_uuid):
+    if con is None:
+        return None
+    try:
+        row = con.execute(
+            "SELECT host_session_id FROM session_link WHERE session_uuid=? "
+            "AND host_session_id IS NOT NULL LIMIT 1", (session_uuid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+# -------------------------------------------------------------------- the PR
+# cache: a small json file, not a fleet.db table — it holds nothing durable,
+# only a 60s-old echo of a forge read, so losing it costs one extra read,
+# never a wrong fact.
+def _load_pr_cache(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_pr_cache(path, cache):
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(cache, fh)
+    except OSError:
+        pass
+
+
+def _fetch_pr_info(forge, repo, pr):
+    status, body = forge.get_pull(repo, pr)
+    if status != 200 or not isinstance(body, dict):
+        return {"state": "unknown", "title": None}
+    merged = bool(body.get("merged"))
+    state = "merged" if merged else str(body.get("state") or "unknown")
+    data = {"state": state, "title": body.get("title")}
+    if state != "open":
+        return data
+    reviews_latest = {}
+    rv_status, reviews = forge.list_reviews(repo, pr)
+    if rv_status == 200 and isinstance(reviews, list):
+        for rv in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
+            login = (rv.get("user") or {}).get("login")
+            if login:
+                reviews_latest[login] = rv.get("state")
+    data["reviews"] = reviews_latest
+    combined_status = None
+    sha = (body.get("head") or {}).get("sha")
+    if sha:
+        cs_status, cs_body = forge.get_commit_status(repo, sha)
+        if cs_status == 200 and isinstance(cs_body, dict):
+            combined_status = cs_body.get("state")
+    data["combined_status"] = combined_status
+    return data
+
+
+def _pr_info(forge, cache, repo, pr, now, ttl=PR_CACHE_TTL):
+    key = f"{repo}#{pr}"
+    hit = cache.get(key)
+    if isinstance(hit, dict) and now - hit.get("fetched_at", 0) < ttl:
+        return hit["data"]
+    data = _fetch_pr_info(forge, repo, pr)
+    cache[key] = {"fetched_at": now, "data": data}
+    return data
+
+
+def _build_forge(timeout=10):
+    token = fleet_ci._token()
+    return fleetforge.Forge(FORGEJO_URL, token, timeout=timeout)
+
+
+# --------------------------------------------------------------- D2: `list`
+def _candidate_paths(hours):
+    """(path, is_reviewer) for every top-level session transcript (never a
+    `subagents/` one) whose own mtime falls inside the window."""
+    cutoff = time.time() - hours * 3600
+    out = []
+    if PROJECTS.is_dir():
+        for proj_dir in sorted(PROJECTS.iterdir()):
+            if not proj_dir.is_dir():
+                continue
+            for f in proj_dir.glob("*.jsonl"):
+                if f.name in SKIP_NAMES:
+                    continue
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        continue
+                except OSError:
+                    continue
+                out.append((f, False))
+    reviewer_root = Path(
+        os.environ.get("FLEET_REVIEWER_TRANSCRIPTS") or DEFAULT_REVIEWER_TRANSCRIPTS)
+    if reviewer_root.is_dir():
+        for f in sorted(reviewer_root.glob("*.jsonl")):
+            if f.name in SKIP_NAMES:
+                continue
+            try:
+                if f.stat().st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
+            out.append((f, True))
+    return out
+
+
+def _build_session_record(path, is_reviewer, con, now, remote_cache):
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    head = _parse_jsonl_window(path, HEAD_BYTES, from_start=True)
+    tail = _parse_jsonl_window(path, TAIL_BYTES, from_start=False)
+    state, ask = _state_from_tail(tail, mtime, now)
+    combined = (head or []) + (tail or [])
+
+    session_uuid = path.stem
+    if is_reviewer:
+        kind, repo, plan_id = "review", None, None
+    else:
+        kind = _kind_for_project(path.parent.name)
+        repo = plan_id = None
+        dispatch_pr = None
+        if kind == "fleet-orchestrator":
+            repo, plan_id, dispatch_pr = _dispatch_for_session(con, session_uuid)
+
+    worktrees = sorted(_cwds_of(combined))
+    repos = sorted({r for r in (_repo_for_cwd(w, remote_cache) for w in worktrees) if r})
+
+    links = _links_for_session(con, session_uuid)
+    if not is_reviewer and kind == "fleet-orchestrator" and repo and dispatch_pr:
+        if not any(l["repo"] == repo and l["pr"] == dispatch_pr for l in links):
+            links.append({"repo": repo, "pr": dispatch_pr, "kind": "opened"})
+
+    host_session_id = _host_session_id_of(con, session_uuid)
+    link = f"claude://claude.ai/epitaxy/{host_session_id}" if host_session_id else None
+
+    return {
+        "session_uuid": session_uuid,
+        "host_session_id": host_session_id,
+        "title": _title_of(combined),
+        "last_activity": _now_iso(mtime),
+        "link": link,
+        "kind": kind,
+        "repo": repo,
+        "plan": plan_id,
+        "state": state,
+        "ask": ask,
+        "worktrees": worktrees,
+        "repos": repos,
+        "prs": links,
+    }
+
+
+def cmd_list(args):
+    now = time.time()
+    con = _connect_ro(args.db)
+    remote_cache = {}
+    sessions = []
+    for path, is_reviewer in _candidate_paths(args.hours):
+        rec = _build_session_record(path, is_reviewer, con, now, remote_cache)
+        if rec is not None:
+            sessions.append(rec)
+
+    pr_cache = _load_pr_cache(args.pr_cache)
+    forge = None
+    if any(s["prs"] for s in sessions):
+        try:
+            forge = _build_forge()
+        except fleet_ci.TokenError:
+            forge = None
+    for s in sessions:
+        resolved = []
+        for link in s["prs"]:
+            data = dict(link)
+            if forge is not None:
+                data.update(_pr_info(forge, pr_cache, link["repo"], link["pr"], now))
+            else:
+                data.setdefault("state", "unknown")
+                data.setdefault("title", None)
+            resolved.append(data)
+        s["prs"] = resolved
+        s["finished"] = bool(resolved) and all(
+            r.get("state") in ("merged", "closed") for r in resolved)
+    _save_pr_cache(args.pr_cache, pr_cache)
+
+    sessions.sort(key=lambda s: s["last_activity"], reverse=True)
+    if args.json:
+        print(json.dumps(sessions, sort_keys=True))
+        return 0
+    for s in sessions:
+        print(f"{s['session_uuid']}  {s['kind']:<16} {s['state']:<8} "
+              f"{s.get('title') or ''}")
+    return 0
+
+
+# -------------------------------------------------------------- D1: `stamp`
+def stamp(con, session_uuid, host_session_id, repo, pr, kind, now_iso):
+    row = con.execute(
+        "SELECT host_session_id, kind FROM session_link "
+        "WHERE session_uuid=? AND repo=? AND pr=?", (session_uuid, repo, pr)).fetchone()
+    if row is None:
+        con.execute(
+            "INSERT INTO session_link (session_uuid, host_session_id, repo, pr, "
+            "kind, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (session_uuid, host_session_id, repo, pr, kind, now_iso, now_iso))
+        return
+    existing_host, existing_kind = row
+    new_kind = kind if _KIND_RANK[kind] > _KIND_RANK.get(existing_kind, -1) else existing_kind
+    new_host = host_session_id or existing_host
+    con.execute(
+        "UPDATE session_link SET host_session_id=?, kind=?, updated_at=? "
+        "WHERE session_uuid=? AND repo=? AND pr=?",
+        (new_host, new_kind, now_iso, session_uuid, repo, pr))
+
+
+def cmd_stamp(args):
+    session_uuid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    if not session_uuid:
+        print("fleet-sessions: stamp needs CLAUDE_CODE_SESSION_ID", file=sys.stderr)
+        return 2
+    host_session_id = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "").strip() or None
+    try:
+        fleetforge.fleetlib.validate_repo(args.repo)
+    except SystemExit:
+        print(f"fleet-sessions: {args.repo!r} is not an owner/name repo", file=sys.stderr)
+        return 1
+    try:
+        con = _connect_rw(args.db)
+        stamp(con, session_uuid, host_session_id, args.repo, args.pr, args.kind, _now_iso())
+        con.commit()
+    except sqlite3.Error as e:
+        print(f"fleet-sessions: could not write the stamp ({e.__class__.__name__}: {e})",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+# ----------------------------------------------------------- D3: `backfill`
+def _tool_result_texts(record):
+    if record.get("type") != "user":
+        return
+    content = (record.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return
+    for c in content:
+        if not (isinstance(c, dict) and c.get("type") == "tool_result"):
+            continue
+        body = c.get("content")
+        if isinstance(body, str):
+            yield body
+        elif isinstance(body, list):
+            yield " ".join(
+                x.get("text", "") for x in body
+                if isinstance(x, dict) and x.get("type") == "text")
+
+
+def _prs_opened_in(path):
+    """Every distinct `(repo, pr)` the forgejo-open-pr.sh result line names in
+    `path`, or `None` if the file could not be read at all.
+
+    A transcript can run to tens of MB (plan 0238's own measurement) and a
+    backfill reads every one of them whole, so a raw substring check on the
+    undecoded line — cheap, and the marker text this hunts for is always
+    present when a match is possible — skips `json.loads` on every line that
+    cannot possibly hold the marker, before paying for a parse."""
+    found = set()
+    marker = b"by implbot"
+    try:
+        with path.open("rb") as fh:
+            for raw in fh:
+                if marker not in raw:
+                    continue
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                for text in _tool_result_texts(o):
+                    for m in _PR_LINE_RE.finditer(text):
+                        found.add((m.group("repo"), int(m.group("num"))))
+    except OSError:
+        return None
+    return found
+
+
+def cmd_backfill(args):
+    con = _connect_rw(args.db)
+    now_iso = _now_iso()
+    scanned = matched = skipped = rows = 0
+    for path, is_reviewer in _candidate_paths(hours=10 ** 9):
+        if is_reviewer:
+            continue      # a reviewer never opens a pull request
+        scanned += 1
+        prs = _prs_opened_in(path)
+        if prs is None:
+            skipped += 1
+            continue
+        if not prs:
+            continue
+        matched += 1
+        session_uuid = path.stem
+        for repo, pr in sorted(prs):
+            stamp(con, session_uuid, None, repo, pr, "backfill", now_iso)
+            rows += 1
+    con.commit()
+    report = {"scanned": scanned, "matched": matched, "skipped": skipped, "rows": rows}
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(f"scanned {scanned} transcript(s): {matched} matched, "
+              f"{skipped} unreadable, {rows} row(s) written")
+    return 0
+
+
+# ------------------------------------------------------------------- the CLI
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-sessions", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=DB, help="fleet.db (default $FLEET_DB or ~/dev/.fleet/fleet.db)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list", help="recent sessions, read-only")
+    p.add_argument("--hours", type=float, default=24)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--pr-cache", default=PR_CACHE_PATH)
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("stamp", help="record a session's link to a pull request")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--pr", required=True, type=int)
+    p.add_argument("--kind", required=True, choices=("opened", "pushed"))
+    p.set_defaults(fn=cmd_stamp)
+
+    p = sub.add_parser("backfill", help="catch up session_link from past PR-opens")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_backfill)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

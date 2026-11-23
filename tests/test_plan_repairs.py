@@ -320,8 +320,16 @@ def test_ledger_json_only_grows(tmp_path):
     p.write_text(PLAN.format(id="0100-a", status="ready", repairs=""))
     data = mod.ledger([p], db=tmp_path / "no-such.db", repo="operator/eunomia")
     # plan 0196: `stages` and `submitted_by` are the newest growth, on top of
-    # plan 0089's own `repaired_by`.
-    assert set(data["rows"][0]) == _OLD_ROW_KEYS | {"repaired_by", "stages", "submitted_by"}
+    # plan 0089's own `repaired_by`. Plan 0224 adds `submitted_by_user` and
+    # `submitted_by_name`, carrying the pull-request index's filer identity
+    # alongside `submitted_by`'s `intakeapp`/`cli` classification. Plan 0225
+    # adds `total_seconds` and `tokens_total`, the two row-level totals over
+    # the new seven-stage `stages`. Plan 0226 adds `waits_on`, `null` for a
+    # `done` or `abandoned` plan and otherwise the kind, stage, time, detail
+    # and pull request a plan is waiting on.
+    assert set(data["rows"][0]) == (_OLD_ROW_KEYS | {"repaired_by", "stages", "submitted_by",
+                                                     "submitted_by_user", "submitted_by_name",
+                                                     "total_seconds", "tokens_total", "waits_on"})
     assert set(data["counts"]) == _OLD_COUNTS_KEYS | {"repaired"}
 
 

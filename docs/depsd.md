@@ -27,10 +27,21 @@ A recompute runs on:
 - a poll backstop, every `FLEET_DEPSD_POLL` seconds (default 600, accepted
   60..3600) — this alone is enough to clear every hold eventually, with no
   webhook installed at all;
+- `fleet-pin-advance` having just advanced a pin (plan 0250, below);
 - start-up.
 
 A trigger only sets a dirty flag; one worker loop runs `recompute()` while
 the flag is set, so a burst of triggers costs one pass.
+
+Plan 0250: that same loop also compares `<fleet dir>/pin-advanced`'s
+modification time and size with what it last saw, at least every five
+seconds. `fleet-pin-advance` writes that file only when it has just
+fast-forwarded at least one pin (never on a `--dry-run`, and never when
+nothing advanced), so a change there means a `pin:<owner/repo>:<path>`
+dependency (plan 0167) may have just been satisfied — this process never
+reads the file's content, only whether it changed. A file already present
+at start-up is recorded, not treated as a change, because start-up already
+recomputes; a missing file is never a change either.
 
 When a repository's `plans/` cannot be read, its previous `dependency_hold`
 rows are kept — never deleted on a read failure — and its `dependency_scan`
@@ -48,10 +59,19 @@ no secret loaded, is answered without reading the payload. At most 1 MiB of
 body is read; a larger declared or actual body is refused.
 
 A verified delivery that is not a `push` to `refs/heads/main` of a
-`dispatch` repository is acknowledged and changes nothing. Otherwise the
-dirty flag is set — **the payload is a trigger, never a fact**: `recompute()`
-re-reads `main` from the forge itself, never from the webhook body (SPEC
-Principle 3).
+repository listed in `config/repos.conf` — ANY entry, the full registry
+`bin/fleet-plan-review`'s own `_enrolled()` reads, not only a `dispatch`
+one — is acknowledged and changes nothing. Otherwise `<fleet dir>/pin-wake/
+advance` is written (plan 0250), naming the repository and the time —
+**a trigger, never a fact**, the same as the dirty flag below: it names no
+commit, and `fleet-pin-advance` fetches and decides for itself. A listed
+`dispatch` repository additionally sets the dirty flag, as before;
+`recompute()` re-reads `main` from the forge itself, never from the webhook
+body (SPEC Principle 3). If the wake cannot be written (an unwritable
+directory, a full disk), one `WARN` is logged and the delivery is still
+answered as if it had succeeded — a lost pin wake costs at most the 1800s
+fallback timer `launchd/org.eunomia.fleet-pin-advance.plist` keeps, never a
+failed delivery.
 
 | condition | status |
 |---|---|
@@ -59,7 +79,8 @@ Principle 3).
 | no secret loaded | 503 |
 | missing or wrong signature | 401 |
 | not a push to a watched `main`, and not a recognised `pull_request` action for an enrolled repo | 204 |
-| push accepted; dirty flag set | 202 |
+| push to `main` of a listed, non-`dispatch` repository; pin wake written, dirty flag untouched | 202 |
+| push to `main` of a `dispatch` repository; pin wake written, dirty flag set | 202 |
 | `pull_request` accepted; a `plan_review_job` row is persisted | 202 |
 | `pull_request` action matched an enrolled repo, but the pull request is currently draft, closed, or merged, or its change is not plan-only | 204 |
 | `pull_request` action matched, but the pull request, its changed-file list, or the queue database could not be read | 503 |
@@ -301,6 +322,52 @@ Every response is JSON.
   "last_scan"}` — booleans only, never a secret value.
 - Anything else: `404`. A recognised path with the wrong method: `405`.
 
+### The follow-up routes (plan 0241)
+
+Three routes, each owned by `bin/fleet-followups` (loaded by path, the same
+way `bin/fleet-watch`/`bin/fleet-plan-review` are) — this file restates none
+of their storage, only the HTTP shapes. All three sit behind the SAME two
+checks "How a write authenticates" describes (the peer-address check, then
+the attest token) — a decision from Lynceus is the same kind of owner action
+as an attestation, so it reuses that token rather than minting a second one.
+
+- `GET /api/v1/followups` → `{"followups": [<issue>, ...]}`. Every OPEN
+  follow-up issue with `current` triage items, from the database alone (no
+  forge read), ordered by highest current severity then latest `triaged_at`.
+  An `<issue>` is `{"repo", "issue", "reviewed_pr", "reviewed_pr_url"
+  (a `minospr.app/pr/…` link, or null), "triaged_at", "items":
+  [{"severity", "verdict", "text", "evidence"}, ...], "decision"}`.
+  `"decision"` is `{"decision", "source", "decided_at", "acted_at",
+  "act_attempts"}`, or `null` if the issue has never been decided.
+- `GET /api/v1/followups/agreement[?repo=<owner/repo>]` → the same object
+  `fleet-followups agreement --json` prints: `{"decisions", "agreements",
+  "rate"}`. Read-only — a missing database or table is `503`, never created.
+- `POST /api/v1/followup-decisions` `{"repo", "issue", "decision",
+  "request_id"}` (`decision` is `close`/`keep`/`fix`) → `201` with
+  `{"followup": <issue>}` for a newly-recorded event, `200` with the same
+  body for a `request_id` already recorded with the same `(repo, issue,
+  decision)` (a retried POST), or an error as `{"error": "<reason>"}`:
+  `400` with no `request_id`; `422` for a bad `decision`/`repo`/`issue`;
+  `409` if the SAME `request_id` was already used for a DIFFERENT `(repo,
+  issue, decision)`, or if the issue has no current triage ("not triaged");
+  `404` if `(repo, issue)` is not an open issue, in a repository this
+  program has ENABLED (`config/followups.conf`, not `OFF` — a repo merely
+  listed in `config/repos.conf` is not enough, since `fleet-followups
+  triage` never visits a repo it is off for, and a decision recorded for one
+  would never be acted on), titled `Follow-ups from review of #N`, authored
+  by the implementer account — checked fresh against the forge, with one
+  issue read, every time (a mistyped number must never close an unrelated
+  issue or pull request); `503` if the forge itself could not be read. The request
+  body is read to exactly its `Content-Length`, capped at 64 KiB — a body
+  over the cap, or with no usable `Content-Length`, is `413` and the
+  connection is closed (Boundaries: the attestation routes' own body read
+  leaves an over-cap body unread; this one does not, so no unread bytes are
+  left to be parsed as the next request on that connection).
+
+Recording a decision never acts on it — `fleet-followups triage`'s own next
+run does, for every repository it has enabled, whether or not that
+repository's own triage timer happens to be due (`docs/followups.md`).
+
 ### How a write authenticates
 
 The POST and DELETE routes are the only code that ever writes
@@ -377,6 +444,22 @@ on. `fleet-watch`'s own cycle summary line carries each top-level phase's
 seconds (`phases: question=…s orphan=…s lane=…s meeting=…s
 main-health=…s dispatch=…s`), so the worst-case wake latency — the longest
 phase between two checkpoints — can be read straight off the log.
+
+## The pin wake (plan 0250)
+
+A SEPARATE spool from the one above, `<fleet dir>/pin-wake/advance`, for a
+SEPARATE reader: `launchd/org.eunomia.fleet-pin-advance.plist`'s
+`WatchPaths`, not `fleet-watch`. The two are different directories on
+purpose — `fleet-watch` creates and removes files in `wake/` all day, and a
+`WatchPaths` entry on that directory would start the pin mover on every one
+of them. `fleet-depsd` is the only writer; `fleet-pin-advance` only creates
+the directory if it is missing (so the path exists for launchd to watch even
+before this service has ever written to it) and never reads or removes what
+is inside it — launchd starting the program on a change IS the signal, the
+same "payload is a trigger, never a fact" shape the push handling above
+uses. Always the same file name (`advance`), so a burst of merges to
+different repositories coalesces into one wake holding the latest one, and
+two deliveries in a row leave exactly one file on disk.
 
 ## Install order
 

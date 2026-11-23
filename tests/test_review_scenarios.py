@@ -125,6 +125,9 @@ def _write_lease(fleet):
         "id": LEASE, "state": "assigned", "holder": SESSION,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "resource": {"type": "branch", "repo": REPO, "branch": BRANCH},
+        # what fleet-watch's `spawn` writes on a dispatch lease, and how
+        # `dispatch_leases()` finds a plan's lease (mopsus reads it, ADR-0033)
+        "note": f"plan:{PLAN_ID}",
     }))
 
 

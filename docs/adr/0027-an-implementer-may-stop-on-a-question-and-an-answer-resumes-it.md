@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-10-26
 - **Deciders:** the operator (owner/merger)
+- **Amended 2026-11-12 by the owner** — §3: a session the owner approved may relay
+  his answer through intakebot, recorded as relayed
 - **Amends:** [ADR-0016](0016-a-review-stopped-by-a-usage-limit-may-be-retried-by-mopsus.md) — its "What is still not permitted" forbids any retry of the implementer's work; a resume on an answered question is now excepted
 - **Relates:** [ADR-0012](0012-a-transient-failure-may-release-its-own-lease.md)
   (its "what is still not permitted" says a new case needs its own record; this
@@ -48,6 +50,15 @@ the owner, and records who really answered). It binds to the id, never a login.
 The intakebot uid's comment is not a `respawn`, an approval or a merge. It is
 consumed by the one question it names. With `FLEET_INTAKEBOT_UID` unset, only the
 owner can answer.
+
+*(Amended by the owner, 2026-11-12. Before this, intakebot relayed an answer from a
+plan's author, from an agent, or from the owner himself. All of that stands.
+What is added is a fourth way in.)* A session may relay the owner's answer
+through intakebot when the owner has approved that session in his own intakebot
+account. Intakebot records the answer as relayed and names the session, and the
+comment it posts says so. A relayed answer is one of intakebot's answers: it is
+counted by §5, and the owner's own answer outranks it as §4 says. A session
+never posts as the owner, and never holds his forge credential.
 
 **4. An answer settles a question inside the plan, and never outranks it.**
 Where an answer conflicts with the plan, its ADRs or its flow spec, those win,

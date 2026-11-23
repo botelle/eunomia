@@ -1,5 +1,5 @@
-"""docs/declared-behaviour.md — the half of ADR-0006 §2 that cannot be
-generated (plan 0019).
+"""The declared-behaviour document — the half of ADR-0006 §2 that cannot be
+generated (plan 0019), one file or a directory of files (plan 0221).
 
 Three things are pinned here, all against the LIVE source rather than a
 retyped copy, because a fourth copy is a fourth thing to drift:
@@ -18,8 +18,14 @@ retyped copy, because a fourth copy is a fourth thing to drift:
 
 When (1) or (2) fails, the fix is a decision about which side is wrong
 (SPEC.md and the live code are always the authority), never a regeneration
-of the document — see docs/declared-behaviour.md's own Boundaries, and
-plan 0019 Boundaries, "When the pin fails, do not regenerate the document."
+of the document — see docs/declared-behaviour/README.md's own Boundaries,
+and plan 0019 Boundaries, "When the pin fails, do not regenerate the
+document."
+
+The text itself is read through `fleet-bundle`'s own `_declared_behaviour`
+function, never from a path directly: which layout — the single file or
+the directory (plan 0221) — holds the document on any given day is not
+this test's concern.
 """
 import importlib.machinery
 import importlib.util
@@ -31,7 +37,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
-DOC_PATH = ROOT / "docs" / "declared-behaviour.md"
 
 
 def _load(name, path):
@@ -47,8 +52,10 @@ def fb():
 
 
 @pytest.fixture(scope="module")
-def doc_text():
-    return DOC_PATH.read_text(encoding="utf-8")
+def doc_text(fb):
+    text, gap = fb._declared_behaviour(ROOT)
+    assert gap is None, f"declared-behaviour document unreadable: {gap}"
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -265,3 +272,78 @@ def test_egress_gate_catches_a_content_rule():
     findings = _egress_findings(
         "a stray example: ghp_ABCDEFGHIJ0123456789KLMNOPQRSTUV0000\n")
     assert any(rule.startswith("secret-pattern:github-pat") for rule, _, _ in findings)
+
+
+# ---------------------------------------------------------------- the layout
+#
+# Plan 0221 D3: the directory layout's own shape. A program file holds one
+# entry; its name is the entry's; no two entries collide; README.md is not an
+# entry. `records.md` holds the Records section, which has several `###`
+# headings of its own, so it is not a program file.
+
+DECLARED_DIR = ROOT / "docs" / "declared-behaviour"
+NOT_PROGRAM_FILES = {"README.md", "records.md"}
+
+
+def layout_problems(directory):
+    """Every way `directory` breaks plan 0221 D3's four rules, as strings."""
+    problems = []
+    seen = {}
+    for path in sorted(directory.glob("*.md")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        headings = [i for i, line in enumerate(lines) if line.startswith("### ")]
+        if path.name == "README.md":
+            if headings:
+                problems.append("README.md holds a ### heading")
+            continue
+        if path.name in NOT_PROGRAM_FILES:
+            continue
+        if len(headings) != 1 or headings[0] != 0:
+            problems.append(f"{path.name}: needs exactly one ### heading, on its first line")
+            continue
+        name = lines[0][4:].strip().rstrip("/").split("/")[-1]
+        if f"{name}.md" != path.name:
+            problems.append(f"{path.name}: heading names {name!r}, so the file must be {name}.md")
+        if name in seen:
+            problems.append(f"{path.name}: entry {name!r} also in {seen[name]}")
+        seen.setdefault(name, path.name)
+    return problems
+
+
+def test_the_directory_layout_keeps_its_four_rules():
+    if not DECLARED_DIR.is_dir():
+        pytest.skip("single-file layout: the directory rules do not apply")
+    assert layout_problems(DECLARED_DIR) == []
+
+
+def _layout(tmp_path, files):
+    d = tmp_path / "declared-behaviour"
+    d.mkdir(parents=True)
+    for name, text in files.items():
+        (d / name).write_text(text, encoding="utf-8")
+    return d
+
+
+def test_layout_rule_one_heading_on_the_first_line(tmp_path):
+    d = _layout(tmp_path, {"README.md": "# x\n", "fleet-a.md": "intro\n### bin/fleet-a\n"})
+    assert any("exactly one ### heading" in p for p in layout_problems(d))
+    d2 = _layout(tmp_path / "two", {"fleet-a.md": "### bin/fleet-a\n### bin/fleet-b\n"})
+    assert any("exactly one ### heading" in p for p in layout_problems(d2))
+
+
+def test_layout_rule_the_file_is_named_for_its_entry(tmp_path):
+    d = _layout(tmp_path, {"fleet-a.md": "### bin/fleet-b\n"})
+    assert any("must be fleet-b.md" in p for p in layout_problems(d))
+
+
+def test_layout_rule_two_entries_never_share_a_name(tmp_path):
+    # Two headings whose last path component is the same name: one of the two
+    # files is necessarily misnamed, and the name collision is reported too.
+    d = _layout(tmp_path, {"x.md": "### bin/x\n", "y.md": "### tools/x\n"})
+    problems = layout_problems(d)
+    assert any("also in x.md" in p for p in problems)
+
+
+def test_layout_rule_readme_holds_no_entry(tmp_path):
+    d = _layout(tmp_path, {"README.md": "# eunomia\n### bin/fleet-a\n"})
+    assert "README.md holds a ### heading" in layout_problems(d)

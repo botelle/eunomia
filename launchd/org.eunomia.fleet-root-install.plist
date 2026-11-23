@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  fleet-root-install — a root LaunchDaemon that reinstalls the root-owned
+  copies config/installed-copies.conf names, from root's own clones, with no
+  password (plan 0254, ADR-0034).
+
+  THE SYSTEM DOMAIN, not gui/$(id -u) — every other unit in this directory
+  is a LaunchAgent run as the owner; this one is a LaunchDaemon, loaded with
+  `launchctl bootstrap system` and running as root. Install (opshost only, and
+  only as root; see docs/root-install.md and operator/hosttools plan 0035 for
+  the one script that also writes /usr/local/etc/fleet/root-install.conf, the
+  deploy key, and the known_hosts file this unit's program reads):
+    cp launchd/org.eunomia.fleet-root-install.plist /Library/LaunchDaemons/
+    launchctl bootstrap system /Library/LaunchDaemons/org.eunomia.fleet-root-install.plist
+  Reload after editing (WatchPaths is read only at load time):
+    launchctl bootout system/org.eunomia.fleet-root-install
+    launchctl bootstrap system /Library/LaunchDaemons/org.eunomia.fleet-root-install.plist
+
+  WatchPaths below is a NUDGE only (ADR-0034 §6): it is the same pin-advanced
+  file plan 0250's fleet-pin-advance writes when a merge moves a pin, and this
+  unit never reads its content, only wakes on it. StartInterval 900 is the
+  fallback the nudge can miss: fleet-pin-advance's own write can be lost the
+  same way a webhook delivery can, so nothing here waits longer than fifteen
+  minutes for a root reinstall to catch up with an advanced pin.
+
+  No EnvironmentVariables and no sudoers line: `run` takes no argument and
+  reads no environment variable (every path it needs is a module constant in
+  the program itself), and nothing starts it with arguments of its own
+  choosing. ThrottleInterval 30 bounds a crash loop; there is no KeepAlive,
+  because a failed run is retried by the next nudge or the next tick, never
+  by launchd restarting it immediately.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.eunomia.fleet-root-install</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/Developer/CommandLineTools/usr/bin/python3</string>
+    <string>/usr/local/libexec/fleet/sbin/fleet-root-install</string>
+    <string>run</string>
+  </array>
+
+  <key>WatchPaths</key>
+  <array>
+    <string>/Users/operator/dev/.fleet/pin-advanced</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>900</integer>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>/var/log/fleet-root-install.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/fleet-root-install.log</string>
+</dict>
+</plist>

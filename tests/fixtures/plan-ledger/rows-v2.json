@@ -1,0 +1,107 @@
+{
+  "a dependency hold": {
+    "detail": "Waits on plan:0050-some-other-plan: 0050-some-other-plan is status='ready', not done",
+    "kind": "held",
+    "pr": null,
+    "since": "2026-03-14T00:00:00Z",
+    "stage": "approved"
+  },
+  "a dispatch that died": {
+    "detail": "The dispatch stopped without a result and nothing is running.",
+    "kind": "failed",
+    "pr": null,
+    "since": "2026-03-13T01:05:00Z",
+    "stage": "implementation"
+  },
+  "a draft with no pull request": {
+    "detail": "The plan is a draft, so the fleet does not dispatch it.",
+    "kind": "draft",
+    "pr": null,
+    "since": "2026-03-08T00:00:00Z",
+    "stage": "approved"
+  },
+  "a live CI wait": {
+    "detail": "CI is running.",
+    "kind": "running",
+    "pr": 702,
+    "since": "2026-03-03T01:13:00Z",
+    "stage": "ci"
+  },
+  "a live implementer session": {
+    "detail": "The implementer is working.",
+    "kind": "running",
+    "pr": null,
+    "since": "2026-03-02T01:05:00Z",
+    "stage": "implementation"
+  },
+  "an overlap hold": {
+    "detail": "Last recorded hold: 0099-other (PR #88) is in flight and shares 'bin/x' \u2014 waits for it to merge or close",
+    "kind": "held",
+    "pr": null,
+    "since": "2026-03-15T00:00:00Z",
+    "stage": "approved"
+  },
+  "an unanswered question": {
+    "detail": "The implementer asked a question and no answer is recorded. It is on issue #213.",
+    "kind": "question",
+    "pr": null,
+    "since": "2026-03-04T01:05:00Z",
+    "stage": "implementation"
+  },
+  "approved, unmerged": {
+    "detail": "PR #700 is approved and waits for your merge.",
+    "kind": "merge",
+    "pr": 700,
+    "since": "2026-03-01T01:21:00Z",
+    "stage": "merged"
+  },
+  "merged outside the dispatch record": {
+    "detail": "PR #705 merged and the plan file still says ready.",
+    "kind": "not_closed",
+    "pr": 705,
+    "since": "2026-03-06T02:00:00Z",
+    "stage": "merged"
+  },
+  "merged, file still draft": {
+    "detail": "PR #706 merged and the plan file still says draft.",
+    "kind": "not_closed",
+    "pr": 706,
+    "since": "2026-09-10T11:00:00Z",
+    "stage": "merged"
+  },
+  "merged, file still ready": {
+    "detail": "PR #704 merged and the plan file still says ready.",
+    "kind": "not_closed",
+    "pr": 704,
+    "since": "2026-09-10T11:00:00Z",
+    "stage": "merged"
+  },
+  "merged, then a later one closed": {
+    "detail": "PR #29 was closed without merging. The plan dispatches again only after a redispatch on that pull request.",
+    "kind": "failed",
+    "pr": 29,
+    "since": "2026-03-10T01:00:00Z",
+    "stage": "merged"
+  },
+  "no verified marked PR": {
+    "detail": "no verified marked PR: session exited 0",
+    "kind": "failed",
+    "pr": null,
+    "since": "2026-09-10T10:00:00Z",
+    "stage": "implementation"
+  },
+  "nothing recorded": {
+    "detail": "No hold is recorded. It may be waiting for a free dispatch slot.",
+    "kind": "held",
+    "pr": null,
+    "since": "2026-03-16T00:00:00Z",
+    "stage": "approved"
+  },
+  "review bound used up": {
+    "detail": "Round 4 of 5 ended with 10 blocking findings. No merge or close of PR #709 is recorded.",
+    "kind": "failed",
+    "pr": 709,
+    "since": "2026-03-11T01:20:00Z",
+    "stage": "review"
+  }
+}

@@ -145,11 +145,13 @@ options".
 
 | class | matches (`failure_reason`) | shortlist, in order |
 |---|---|---|
-| `work-exists-unverified` | `no verified marked PR: …` (including *could not read … pull requests*, which is the verification read failing after a session that exited 0), `fix session left the head … nothing was pushed` | `check-branch`, `retry` |
+| `work-exists-unverified` | `no verified marked PR: …` (including *could not read … pull requests*, which is the verification read failing after a session that exited 0), `fix session left the head … nothing was pushed` (a fix session that exited non-zero adds `(session exit N).` after it, whatever the code means) | `check-branch`, `retry` |
 | `transport` | `ssh: connect to host`, `Could not resolve host`, `Connection refused/timed out/reset` — the forge was never reached | `retry`, `check-forge` |
 | `backend-before-work` | `session ended on a backend error before any work: API <status> …`, unless the status is 429 or the message names a spend or usage limit | `retry` |
 | `quota` | the same form with status 429, or a message naming a spend or usage limit | `wait-for-reset`, `retry` |
-| `backend-after-work` | `session ended on a backend error after work began: API <status> …` (also what a failed branch check yields — "could not tell" counts as work) | `check-branch`, `retry` |
+| `quota-after-work` | `session ended on a backend error after work began: API 429 …`, or that form with a message naming a spend or usage limit; a fix round's `round N: fix session ended on a backend error after work began: …` included | `wait-for-reset`, `check-branch` |
+| `backend-after-work` | the same form with any other status (also what a failed branch check yields — "could not tell" counts as work), first run or fix round | `check-branch`, `retry` |
+| `review-held` | `round N: held: <scope> closed until …` — the orchestrator found a reviewer seat's gate already closed and dispatched no review (ADR-0030) | `wait-for-reset`, `move-the-seat` |
 | `timeout` | `timed out after N min` | `retry-longer-bound`, `split-plan` |
 | `plan-text-refused` | `plan text carries credential shapes` | `edit-plan` |
 | `branch-collision` | `could not create branch … already exists` | `clear-stale-branch`, `retry` |
@@ -269,6 +271,68 @@ that handle's own brief (never re-fetched from `fleet.db`, which may have
 moved on by the time someone runs `list`) — so a page that only named a count
 still leaves every one of those 18 failures one command away. A handle whose
 brief has gone missing is listed as such, never silently skipped.
+
+## Resuming an interrupted dispatch (ADR-0033)
+
+A requeue releases a lease, so it is only for a failure that left no work
+(ADR-0012). A dispatch that stopped **with its pull request open** is never
+requeued. Until 2026-11-13 every such stop waited for the owner's `respawn`,
+apart from the two ADR-0016 and ADR-0018 cover. Under `mechanical`, mopsus now
+resumes the ones that were interruptions.
+
+**An interruption** is read from the reason, as a class is:
+
+| cause | the reason | waits on |
+|---|---|---|
+| `fix-round-backend-error` | `round N: fix session ended on a backend error after work began: …`, not a limit | nothing |
+| `quota-after-work` | the same, with status 429 or a usage limit | the stopped account's gate, which mopsus closes |
+| `fix-session-killed` | `round N: fix session left the head … nothing was pushed (session exit <code>).`, where the code is a signal's: negative, or 128 and above | nothing |
+| `review-did-not-run` | `round N: review dispatch failed: …`, unless the text reads as a usage limit, and unless `review-quota` or `review-path` already claimed it | nothing |
+| `forge-unreadable` | `no verified marked PR: could not read … pull request…`, `round N: could not re-read #<pr>'s head` | nothing |
+| `author-token` | `token_for(role='authoring') via …` | nothing |
+| `review-held` | `round N: held: <scope> closed until …` | that scope |
+| `credential` | `implementer credential rejected: …` | the credential gate, which only the owner opens |
+
+**Not an interruption, and never resumed:** a fix session that ran to the end
+and pushed nothing (the same sentence with no exit code), one that exited
+non-zero without a signal (a local writer exits 3 for "no edits" and 4 for
+"edits rejected"; a plain exit 1 names no cause), a plan left `ready`,
+an exhausted review bound, a session the fleet timed out. A review dispatch
+that failed on what reads as a usage limit is left too: only a Claude reviewer
+records a `quota` attempt, so for any other reviewer there is no gate to wait
+on and a resume would run straight back into the limit.
+
+**The checks, in order.** An open marked pull request, read from the forge
+(when the stop came before the wrapper verified it, mopsus finds it with the
+same scan dedupe uses; with none, this section does not apply). The failed
+lease is still the plan's dispatch lease, and reads as orphaned. The repo's
+review path is not held. No request already waits for the lease. The
+review-retry slot is free. Both limits. Then `review-requeued` is recorded,
+and only then the `resume_request` row is written. `fleet-watch`'s orphan
+sweep respawns the orchestrator with `--resume` on the same branch and pull
+request, and retires the dead lease. mopsus releases nothing.
+
+**The bounds.** Two per repository, pull request and head; six per pull
+request. They are constants in `bin/mopsus` (`INTERRUPTED_RESUME_LIMIT`,
+`INTERRUPTED_RESUME_PR_LIMIT`), counted from `review-requeued` events whose
+`reason` is `interrupted`. Those events also count on `review_retry_limit`'s
+shared counter. At a limit the brief says `resumed:    2 of 2 at this head —
+limit reached`.
+
+**What is paged.** A resume pages nobody; the orchestrator's own "stopped"
+page has already gone out. A stop held behind a closed gate is paged once
+with the hold on its brief, as a `quota` hold is, and resumed with no second
+page when the gate opens. A check that cannot be made yet (the lease has not
+orphaned, which takes a few minutes; the forge did not answer; the slot is
+taken) is waited on silently and paged once after 60 minutes, with what it
+waited on. A request `fleet-watch` has not picked up in 60 minutes is paged
+once too: it needs the plan still `ready`, a free slot and the implementer's
+gate open.
+
+**In the state file** an entry is `{"pending": <cause>, "since": …}` while a
+check is waited on, `{"resumed": true, "cause": …, "requested_at": …}` once
+the request is written, and `{"handle": …, "held": <scope>}` while a gate is
+closed.
 
 ## A usage limit (plan 0094, `docs/quota-gate.md`)
 

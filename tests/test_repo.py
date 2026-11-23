@@ -78,6 +78,78 @@ def test_roundtrip_and_comments(repo_mod, tmp_path):
     assert errs2 == [] and again == repos, "write->read is not lossless"
 
 
+def test_no_orphan_scan_is_a_flag_the_file_round_trips(repo_mod, tmp_path):
+    """`fleet-orphans` reads it; every other reader of this file uses this
+    same parser, so a row that carries it must not be a row they reject."""
+    conf = tmp_path / "repos.conf"
+    conf.write_text("repo: operator/legacy dispatch no-orphan-scan\n")
+    repos, errs, kept = repo_mod.read_conf(conf)
+    assert errs == [] and kept == []
+    assert repos == {"operator/legacy": {"dispatch": True, "no-orphan-scan": True}}
+    repo_mod.write_conf(repos, conf)
+    assert "repo: operator/legacy dispatch no-orphan-scan\n" in conf.read_text()
+    assert repo_mod.read_conf(conf)[0] == repos
+
+
+def test_no_orphan_scan_is_set_and_cleared_from_the_command_line(repo_mod, tmp_path):
+    conf = tmp_path / "repos.conf"
+    conf.write_text("repo: operator/legacy dispatch\n")
+    assert repo_mod.main(["--conf", str(conf), "enable", "operator/legacy",
+                          "--no-orphan-scan"]) == repo_mod.EXIT_OK
+    assert repo_mod.read_conf(conf)[0]["operator/legacy"] == {
+        "dispatch": True, "no-orphan-scan": True}
+    assert repo_mod.main(["--conf", str(conf), "disable", "operator/legacy",
+                          "--no-orphan-scan"]) == repo_mod.EXIT_OK
+    assert repo_mod.read_conf(conf)[0]["operator/legacy"] == {"dispatch": True}
+
+
+def test_no_orphan_scan_alone_does_not_enrol_a_repository(repo_mod, tmp_path, capsys):
+    """A row is enrolment for every other reader of this file. Marking a
+    repository as left out of one scan must not be how it joins the fleet."""
+    conf = tmp_path / "repos.conf"
+    conf.write_text("repo: operator/sniff dispatch\n")
+    rc = repo_mod.main(["--conf", str(conf), "enable", "operator/unlisted",
+                        "--no-orphan-scan"])
+    assert rc == repo_mod.EXIT_REFUSED
+    assert repo_mod.read_conf(conf)[0] == {"operator/sniff": {"dispatch": True}}
+    assert "operator/unlisted carries no other flag" in capsys.readouterr().err
+
+
+def test_a_row_that_carries_only_no_orphan_scan_is_refused_by_the_reader(repo_mod, tmp_path):
+    """Every reader of the file goes through `read_conf`, so this is the one
+    place that keeps a hand-edited row from enrolling a repository."""
+    conf = tmp_path / "repos.conf"
+    conf.write_text("repo: operator/sniff dispatch\nrepo: operator/legacy no-orphan-scan\n")
+    repos, errs, kept = repo_mod.read_conf(conf)
+    assert repos == {"operator/sniff": {"dispatch": True}}
+    assert len(errs) == 1 and "`no-orphan-scan` alone on operator/legacy" in errs[0]
+    assert kept == ["repo: operator/legacy no-orphan-scan"]
+
+
+def test_disabling_the_last_other_flag_takes_no_orphan_scan_with_it(repo_mod, tmp_path, capsys):
+    """`disable --dispatch` on `dispatch no-orphan-scan` must not leave a row
+    that says only "leave it out": the repository would stay listed."""
+    conf = tmp_path / "repos.conf"
+    conf.write_text("repo: operator/legacy dispatch no-orphan-scan\n")
+    assert repo_mod.main(["--conf", str(conf), "disable", "operator/legacy",
+                          "--dispatch"]) == repo_mod.EXIT_OK
+    repos, errs, kept = repo_mod.read_conf(conf)
+    assert (repos, errs, kept) == ({}, [], [])
+    assert "no-orphan-scan: cleared too" in capsys.readouterr().out
+
+
+def test_no_orphan_scan_does_not_ride_in_on_an_enforce_that_failed(
+        repo_mod, tmp_path, monkeypatch):
+    """`enable --enforce --no-orphan-scan` on an unlisted repository whose
+    hook install fails: enforce is not recorded, so nothing else is either."""
+    conf = tmp_path / "repos.conf"
+    monkeypatch.setattr(repo_mod, "_checkout", lambda repo: tmp_path / "no-such-checkout")
+    rc = repo_mod.main(["--conf", str(conf), "enable", "operator/unlisted",
+                        "--enforce", "--no-orphan-scan"])
+    assert rc == repo_mod.EXIT_REFUSED
+    assert repo_mod.read_conf(conf) == ({}, [], [])
+
+
 def test_a_malformed_line_is_reported_not_guessed_at(repo_mod, tmp_path):
     conf = tmp_path / "repos.conf"
     conf.write_text("repo: operator/sniff enfrce\nnonsense\nrepo:\n")

@@ -120,6 +120,9 @@ def test_a_red_prs_briefing_carries_its_stored_excerpt_and_the_authority_line(
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     mod.run_implementer = lambda wt, prompt, *a, **k: (seen.append(prompt), S())[1]
     fake_log = FakeLog()
     mod.review_loop(REPO, "0069-a", "plans/p.md", "PLAN", 7, "br", tmp_path,
@@ -242,6 +245,9 @@ def test_a_ci_fix_round_that_pushes_nothing_names_the_tests_and_the_task(tmp_pat
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     mod.run_implementer = lambda wt, prompt, *a, **k: S()
     ok, why, rows = mod.review_loop(REPO, "0069-a", "plans/p.md", "PLAN", 7, "br",
                                     tmp_path, None, None, "lease-1")
@@ -267,6 +273,9 @@ def test_a_review_triggered_nothing_pushed_reason_is_unchanged(tmp_path):
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     ok, why, rows = _loop(mod, tmp_path, forge, "default = 3\n", lambda *a, **k: S())
     assert not ok
     assert why == f"round 1: fix session left the head at {SHA1[:8]} — nothing was pushed"

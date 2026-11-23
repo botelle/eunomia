@@ -40,38 +40,11 @@ python3 docs/diagrams/gen-dispatch-dataflow.py
 python3 docs/diagrams/check-svg-layout.py docs/diagrams/dispatch-dataflow.svg
 ```
 
-## Two cuts, two audiences
+## The reference figure
 
-`plan-dispatch-flow.svg` is the reference figure. It is 1900x2150, it carries
-every lane and the legend column, and it is the one to argue with.
-
-`plan-dispatch-light.svg` is the cut for readers outside the project — a social
-feed, a slide, anywhere the reader is holding a phone. Same generator discipline,
-separate script:
-
-```
-python3 docs/diagrams/gen-plan-dispatch-light.py
-python3 docs/diagrams/check-svg-layout.py docs/diagrams/plan-dispatch-light.svg
-```
-
-It keeps the eight-step spine and drops the test lanes, the mediator, the
-follow-up loop and the legend column. Three rules make it a different artefact
-rather than a smaller one:
-
-- **Plain English, deliberately.** `worktree`, `lease`, `bakeoff arm` and
-  `could-not-tell` do not appear. A reader who has never seen this repo has to be
-  able to follow it, and a term of art stops them dead.
-- **One colour axis.** Colour encodes who acts — agent, mechanical, human — and
-  nothing else. The badge repeats it in text, so the figure survives greyscale.
-  The reference figure encodes build status too; this one carries that as a
-  dashed border on the single box that needs it.
-- **4:5 at 1080x1350.** The shape a feed renders without cropping. Verified by
-  rasterising to 430px — actual mobile feed width — and reading it, not by
-  trusting the checker. The reference figure at that width is a grey rectangle;
-  that is why this is a redraw and not a resize.
-
-Shrinking the reference figure is not a substitute for either one. If the spine
-changes, both scripts change.
+`plan-dispatch-flow.svg` is 1900x2150. It carries every lane and the legend
+column, and it is the one to argue with. For a reader outside the project, start
+with the system view below.
 
 ## What the current diagram shows, and what it does not
 
@@ -165,3 +138,29 @@ that a gate nobody has seen fail is not known to work.
 The decisions behind it are in `docs/adr/0006-blackbox-test-lanes.md` and
 `plans/0015-ignition-gate.md`. Where the diagram and an ADR disagree, the ADR
 wins and the diagram is stale — say so rather than working around it.
+
+## The system view
+
+`system-view.svg` (v1.1 DRAFT, 2026-11-20) is the figure for a reader who has never
+seen the repo and needs to know what kind of thing it is. The plan-dispatch
+figures follow one plan, and one plan through a pipeline looks like any
+single-agent workflow. This one shows many plans in flight: where plans come
+from, the plan gate, the scheduler, parallel lanes, review and merge, and what
+runs underneath all of it. It is the README's figure.
+
+```
+python3 docs/diagrams/gen-system-view.py
+python3 docs/diagrams/check-svg-layout.py docs/diagrams/system-view.svg
+```
+
+It follows three rules the reference figure does not:
+
+- **Plain English.** `worktree`, `lease`, `seat` and `bakeoff arm` do not appear.
+  A reader who has never seen this repo has to be able to follow it, and a term
+  of art stops them dead.
+- **One colour axis.** Colour encodes who acts (agent, mechanical, human) and
+  nothing else. A badge repeats it in text, so the figure survives greyscale.
+- **No third-party or client names**, as for every figure here. A stacked card means
+many of these run at once. Box heights are computed from their text, so a
+longer label grows its box instead of overflowing it. Checked by eye rasterised
+at 880px, the width the README shows it.

@@ -26,6 +26,7 @@ import importlib.util
 import json
 import socket
 import threading
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -424,6 +425,52 @@ def test_list_action_runs_diverges_by_design():
 
     assert _forge("http://example.invalid", "forgejo").list_action_runs(
         "not-a-repo") == (0, None)
+
+
+# ------------------------------------------- list_commits' optional parts
+def test_list_commits_optional_parts_are_switched_on_forgejo_only():
+    """Forgejo computes three optional parts for every listed commit — diff
+    stats, a signature check, the files it changed — unless told not to
+    (eunomia issue 1618: 11.5 s against 0.8 s for one page). `stat`,
+    `verification` and `files` reach its wire as `true`/`false`, and a call
+    that does not name them sends none, so every earlier caller's request is
+    what it was. GitHub's commit list has no such parts: switching one off
+    sends nothing, and asking for a file list is `(0, None)` without a
+    request, never a body whose commits would read as touching no file."""
+    seen = []
+
+    def route(method, path, body):
+        seen.append(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query))
+        return 200, RECORDED["list_commits"]["forgejo"]
+
+    with _stub_server(route) as (_, base):
+        forge = _forge(base, "forgejo")
+        forge.list_commits("owner/repo", sha="main")
+        forge.list_commits("owner/repo", sha="main", stat=False,
+                           verification=False, files=False)
+        forge.list_commits("owner/repo", sha="abc123", limit=1, stat=False,
+                           verification=False, files=True)
+    unnamed, lean, one_with_files = seen
+    assert not {"stat", "verification", "files"} & set(unnamed)
+    assert [lean[k] for k in ("stat", "verification", "files")] == [
+        ["false"], ["false"], ["false"]]
+    assert [one_with_files[k] for k in ("stat", "verification", "files", "limit")] == [
+        ["false"], ["false"], ["true"], ["1"]]
+
+    seen.clear()
+
+    def route_gh(method, path, body):
+        seen.append(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query))
+        return 200, RECORDED["list_commits"]["github"]
+
+    with _stub_server(route_gh) as (_, base):
+        forge = _forge(base, "github")
+        status, _body = forge.list_commits("owner/repo", sha="main", stat=False,
+                                           verification=False, files=False)
+        assert status == 200
+        assert forge.list_commits("owner/repo", sha="main", files=True) == (0, None)
+    assert len(seen) == 1, "files=True must never hit GitHub's wire"
+    assert not {"stat", "verification", "files"} & set(seen[0])
 
 
 # ----------------------------------------------- get_pull_by_branch diverges

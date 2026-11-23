@@ -37,12 +37,19 @@
   `FLEET_TOKEN_CMD` or FLEET_FORGEJO_URL. The broker connection is the same
   ssh forward org.eunomia.fleet-broker-tunnel provides for fleet-watch.
 
-  Cadence: 1800s, matching fleet-pin-watch's report side — advancing faster
-  than the report that motivates it would not close the gap any sooner, only
-  spend more fetches doing it. Overlap is safe: fleet-pin-advance takes its
-  own non-blocking flock (locks/fleet-pin-advance.lock, distinct from
-  fleet-watch's dispatch-cycle lock), so a slow run degrades to fewer runs,
-  never to two racing one pin.
+  Cadence (plan 0250): StartInterval 1800s is now the FALLBACK, not the
+  primary trigger. WatchPaths below starts this unit within the latency of a
+  directory watch whenever bin/fleet-depsd's resident `serve` writes
+  pin-wake/advance — on a verified push to main of any repository
+  config/repos.conf lists — so a merge ordinarily moves the pin within a
+  minute rather than waiting out this timer. The timer still runs on its own
+  1800s cadence regardless: fleet-depsd's webhook route answers 503 while its
+  secret is unavailable, a delivery can be lost, and WatchPaths is read only
+  at load time (see "Reload after editing" above), so the fallback is what
+  makes a missed wake a delay, never a stuck pin. Overlap is safe either way:
+  fleet-pin-advance takes its own non-blocking flock
+  (locks/fleet-pin-advance.lock, distinct from fleet-watch's dispatch-cycle
+  lock), so a slow run degrades to fewer runs, never to two racing one pin.
 -->
 <plist version="1.0">
 <dict>
@@ -51,6 +58,10 @@
   <array>
     <string>/usr/bin/python3</string>
     <string>/Users/operator/.local/share/pins/eunomia/bin/fleet-pin-advance</string>
+  </array>
+  <key>WatchPaths</key>
+  <array>
+    <string>/Users/operator/dev/.fleet/pin-wake</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

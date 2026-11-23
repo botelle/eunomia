@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""fleet-root-install — a root launchd job that reinstalls the root-owned
+copies plan 0246/0251 already watch and reinstall by hand (plan 0254,
+ADR-0034).
+
+STANDALONE ON PURPOSE. This file is copied to a root-owned path and run from
+there (`run`), so it imports nothing from this repository -- not `fleetlib`,
+not another `bin/` file -- and nothing it reads is ever executed: it copies
+git blobs, it never runs one. See ADR-0034 for the six rules this file is
+built from; each function below names the rule it implements.
+
+WHAT IT NEVER DOES. Reads nothing from the owner's account except a pin's
+HEAD commit id, read as bytes from a file (ADR-0034 §2/§3) -- never the
+owner's git config, a ref resolved by running git, or any environment
+variable. Never runs a program from a clone or from a pin, and never runs
+git with a pin as its own working directory (the pin's own configuration can
+name a program for git to run). Never installs a commit older than the one
+it last installed for a pin (ADR-0034 §4). Never creates a file, and never
+writes outside `/usr/local/libexec/fleet/` (ADR-0034 §5). Never installs
+itself, its own unit, its own configuration, or the secret guard, even if
+root's own configuration lists one of those paths. Sends no page and holds
+no token.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# Every path below is a module constant (the plan's own instruction): no
+# environment variable and no row anywhere in root's own configuration can
+# move one of these, because a path that could be reconfigured here would be
+# a second allowlist standing next to the one root's config already is.
+CONFIG_PATH = "/usr/local/etc/fleet/root-install.conf"
+DEPLOY_KEY_PATH = "/usr/local/etc/fleet/root-install-key"
+KNOWN_HOSTS_PATH = "/usr/local/etc/fleet/known_hosts"
+INSTALL_ROOT = "/usr/local/libexec/fleet/"
+OWN_PROGRAM_PATH = "/usr/local/libexec/fleet/sbin/fleet-root-install"
+STATE_DIR = "/usr/local/var/fleet"
+STATE_PATH = STATE_DIR + "/root-install-state.json"
+RESULT_PATH = STATE_DIR + "/root-install-result.json"
+LOCK_PATH = STATE_DIR + "/root-install.lock"
+MANIFEST_REL = "config/installed-copies.conf"
+
+# The CommandLineTools git, by absolute path -- never `/usr/bin/git`, which
+# follows `xcode-select` and so can be repointed by anyone who can run that
+# command.
+GIT_BIN = "/Library/Developer/CommandLineTools/usr/bin/git"
+SSH_BIN = "/usr/bin/ssh"
+INSTALL_BIN = "/usr/bin/install"
+GIT_PATH_ENV = "/usr/bin:/bin"
+GIT_TIMEOUT = 60
+FETCH_TIMEOUT = 120
+
+# Never installed by this job, listed or not (ADR-0034 §5) -- checked before
+# root's own `allow` list, so a merged change to that list can never make
+# one of these live.
+_NEVER_INSTALL_EXACT = frozenset({
+    "/usr/local/libexec/fleet/bin/fleet-secret-guard",
+    "/usr/local/libexec/fleet/INSTALLED",
+    OWN_PROGRAM_PATH,
+})
+_NEVER_INSTALL_PREFIXES = (
+    "/usr/local/libexec/fleet/config/",
+    "/usr/local/libexec/fleet/sbin/",
+)
+
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def warn(msg):
+    print(f"fleet-root-install: WARN {msg}", file=sys.stderr)
+
+
+class RootConfigError(Exception):
+    pass
+
+
+class ManifestError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# D1 step 1: root's own configuration
+
+def parse_root_config(text, name="root-install.conf"):
+    """(manifest clone path, {pin path: clone path}, {allow path, ...}).
+
+    Refuses the whole file, named by line number, on any row that is not
+    `manifest <path>`, `pin <pin> <clone>` or `allow <path>`, a relative
+    path in any of those, a pin path or an allow path listed twice, or a
+    missing (or duplicated) `manifest` row -- the same whole-file-refusal
+    contract `load_installed_copies` keeps for the manifest it names (D1
+    step 1 and step 3 are deliberately two separate parsers; see
+    `parse_manifest` below)."""
+    manifest = None
+    pins = {}
+    allow = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        where = f"{name}:{lineno}"
+        parts = line.split()
+        kw = parts[0]
+        if kw == "manifest" and len(parts) == 2:
+            if manifest is not None:
+                raise RootConfigError(f"{where}: duplicate manifest row")
+            if not parts[1].startswith("/"):
+                raise RootConfigError(f"{where}: manifest path must be absolute")
+            manifest = parts[1]
+        elif kw == "pin" and len(parts) == 3:
+            pin_path, clone_path = parts[1], parts[2]
+            if not pin_path.startswith("/") or not clone_path.startswith("/"):
+                raise RootConfigError(f"{where}: pin and clone paths must be absolute")
+            if pin_path in pins:
+                raise RootConfigError(f"{where}: duplicate pin path {pin_path}")
+            pins[pin_path] = clone_path
+        elif kw == "allow" and len(parts) == 2:
+            installed = parts[1]
+            if not installed.startswith("/"):
+                raise RootConfigError(f"{where}: allow path must be absolute")
+            if installed in allow:
+                raise RootConfigError(f"{where}: duplicate allow path {installed}")
+            allow.add(installed)
+        else:
+            raise RootConfigError(f"{where}: unrecognised row")
+    if manifest is None:
+        raise RootConfigError(f"{name}: missing manifest row")
+    return manifest, pins, allow
+
+
+def _owned_and_locked_down(path, require_uid):
+    """Every parent directory up to `/`, and the path itself, is owned by
+    `require_uid` and not writable by group or other -- `lstat`, never
+    following a symlink, on each (D1 step 1)."""
+    p = os.path.abspath(path)
+    while True:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if st.st_uid != require_uid or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return False
+        if p == "/":
+            return True
+        parent = os.path.dirname(p)
+        if parent == p:
+            return True
+        p = parent
+
+
+# --------------------------------------------------------------------------
+# D1 step 2: git, run only against root's own clones, never against a pin
+
+def _git_env(extra=None):
+    env = {
+        "PATH": GIT_PATH_ENV,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_git(clone_path, args, timeout=GIT_TIMEOUT, extra_env=None):
+    """(ok, stdout). The one choke point every git call in this file goes
+    through -- `clone_path` is always one of root's OWN clones, never a
+    pin, and the environment is always the scrubbed one above."""
+    cmd = [GIT_BIN, "-C", clone_path, "-c", "core.hooksPath=/dev/null"] + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=_git_env(extra_env))
+        return r.returncode == 0, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+
+
+def fetch_clone(clone_path, deploy_key=DEPLOY_KEY_PATH, known_hosts=KNOWN_HOSTS_PATH,
+                 timeout=FETCH_TIMEOUT):
+    """True on a successful fetch of `origin/main` by the EXPLICIT refspec,
+    so a clone's own configured fetch refspec is never what decides what
+    `origin/main` means here."""
+    ssh_cmd = (f"{SSH_BIN} -i {deploy_key} -o IdentitiesOnly=yes "
+               f"-o BatchMode=yes -o StrictHostKeyChecking=yes "
+               f"-o UserKnownHostsFile={known_hosts}")
+    ok, _ = run_git(clone_path,
+                    ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+                    timeout=timeout, extra_env={"GIT_SSH_COMMAND": ssh_cmd})
+    return ok
+
+
+def _commit_exists_and_is_on_main(clone_path, commit):
+    ok, _ = run_git(clone_path, ["merge-base", "--is-ancestor", commit,
+                                 "refs/remotes/origin/main"])
+    return ok
+
+
+def _is_descendant_or_equal(clone_path, older, newer):
+    ok, _ = run_git(clone_path, ["merge-base", "--is-ancestor", older, newer])
+    return ok
+
+
+def _resolve_ref(clone_path, ref):
+    ok, out = run_git(clone_path, ["rev-parse", ref])
+    return out.strip() if ok else None
+
+
+def git_cat_file_blob(clone_path, ref, rel):
+    ok, out = run_git(clone_path, ["cat-file", "-p", f"{ref}:{rel}"])
+    return (True, out) if ok else (False, out)
+
+
+def git_ls_tree_mode(clone_path, commit, rel):
+    """The blob's git mode string ('100644'/'100755'/...), or None when
+    `rel` is not a blob of that commit at all."""
+    ok, out = run_git(clone_path, ["ls-tree", commit, "--", rel])
+    if not ok or not out.strip():
+        return None
+    mode = out.split()[0]
+    return mode
+
+
+# --------------------------------------------------------------------------
+# D1 step 3: the manifest -- a SECOND parser, on purpose (see module docstring)
+
+def parse_manifest(text, name="installed-copies.conf"):
+    """[{"pin", "rel", "installed"}], refusing the same faults
+    `fleet-pin-advance`'s `load_installed_copies` refuses, with the line
+    number -- a second, independent implementation of that contract, never
+    an import of it (this file imports nothing from the repository)."""
+    rows = []
+    seen = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        where = f"{name}:{lineno}"
+        parts = line.split()
+        if len(parts) != 3:
+            raise ManifestError(f"{where}: want '<pin path> <file> <installed path>'")
+        pin, rel, installed = parts
+        if not pin.startswith("/"):
+            raise ManifestError(f"{where}: pin path must be absolute")
+        if not installed.startswith("/"):
+            raise ManifestError(f"{where}: installed path must be absolute")
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            raise ManifestError(f"{where}: file must be relative to the pin, without ..")
+        if installed in seen:
+            raise ManifestError(f"{where}: duplicate installed path {installed}")
+        seen.add(installed)
+        rows.append({"pin": pin, "rel": rel, "installed": installed})
+    return rows
+
+
+def _by_pin(rows):
+    out = {}
+    for r in rows:
+        out.setdefault(r["pin"], []).append(r)
+    return out
+
+
+# --------------------------------------------------------------------------
+# D1 step 4: the pin's own HEAD, read as bytes -- never by running git there
+
+def _open_small_regular_or_dir(path, allow_dir, max_bytes=4096):
+    """(ok, kind, data). Opens `path` with O_NOFOLLOW | O_NONBLOCK -- the
+    nonblocking open is what stops a FIFO with no writer from blocking this
+    job -- then `fstat`s the descriptor and only reads a REGULAR file of at
+    most `max_bytes`, or accepts a directory when `allow_dir`. Anything
+    else (a symlink, a FIFO, a device, an oversized file) is `(False, None,
+    None)`."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False, None, None
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            if allow_dir:
+                return True, "dir", None
+            return False, None, None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return False, None, None
+        data = os.read(fd, max_bytes + 1)
+        return True, "file", data
+    finally:
+        os.close(fd)
+
+
+def read_pin_head(pin_path):
+    """(commit, None) or (None, reason). Never runs git with `pin_path` as
+    its directory -- the pin's own configuration can name a program for git
+    to run, so this reads `.git` and `HEAD` as plain files instead,
+    following a `gitdir:` redirection exactly one hop."""
+    ok, kind, data = _open_small_regular_or_dir(os.path.join(pin_path, ".git"), allow_dir=True)
+    if not ok:
+        return None, "pin HEAD is not a commit id"
+    if kind == "dir":
+        git_dir = os.path.join(pin_path, ".git")
+    else:
+        text = data.decode("utf-8", "replace").strip()
+        if not text.startswith("gitdir: ") or not text[len("gitdir: "):].startswith("/"):
+            return None, "pin HEAD is not a commit id"
+        git_dir = text[len("gitdir: "):]
+    ok2, kind2, data2 = _open_small_regular_or_dir(os.path.join(git_dir, "HEAD"), allow_dir=False)
+    if not ok2 or kind2 != "file":
+        return None, "pin HEAD is not a commit id"
+    head = data2.decode("utf-8", "replace").strip()
+    if _COMMIT_RE.match(head):
+        return head, None
+    return None, "pin HEAD is not a commit id"
+
+
+def decide_pin_commit(pin_path, pins, state):
+    """(commit, None) or (None, reason) -- the target commit for one pin's
+    rows, or why there isn't one (D1 step 4)."""
+    head, reason = read_pin_head(pin_path)
+    if head is None:
+        return None, reason
+    clone = pins.get(pin_path)
+    if clone is None:
+        return None, "no root clone for this pin"
+    if not _commit_exists_and_is_on_main(clone, head):
+        return None, "commit is not on main"
+    recorded = state.get(pin_path)
+    if recorded is None:
+        origin_main = _resolve_ref(clone, "refs/remotes/origin/main")
+        if head != origin_main:
+            return None, "no install recorded yet and the pin is not at main"
+    elif head != recorded and not _is_descendant_or_equal(clone, recorded, head):
+        return None, "commit is older than the last install"
+    return head, None
+
+
+# --------------------------------------------------------------------------
+# D1 step 5: one row
+
+def _resolve_dir(path):
+    """`path` with its DIRECTORY resolved through symlinks -- the final
+    component is never resolved, because a regular, non-symlink file is
+    checked for separately."""
+    d = os.path.dirname(path)
+    return os.path.join(os.path.realpath(d), os.path.basename(path))
+
+
+def _never_installed(path):
+    resolved = _resolve_dir(path)
+    if path in _NEVER_INSTALL_EXACT or resolved in _NEVER_INSTALL_EXACT:
+        return True
+    for prefix in _NEVER_INSTALL_PREFIXES:
+        if path.startswith(prefix) or resolved.startswith(prefix):
+            return True
+    return False
+
+
+def _under_install_root(path):
+    return _resolve_dir(path).startswith(INSTALL_ROOT)
+
+
+def _allowed(path, allow):
+    return path in allow or _resolve_dir(path) in allow
+
+
+def _check_installed_file(path, require_uid=0):
+    """(reason, lstat-of-file-or-None). `reason` is `None` when the file
+    and its directory are both exactly what this job may replace."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "missing", None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return "not a regular file", None
+    if st.st_uid != require_uid or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        return "not root-owned", None
+    try:
+        dst = os.lstat(os.path.dirname(path))
+    except OSError:
+        return "missing", None
+    if dst.st_uid != require_uid or (dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        return "not root-owned", None
+    return None, st
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _default_run_install(args):
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=GIT_TIMEOUT)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def process_row(row, clone, commit, allow, require_uid=0, run_install=_default_run_install,
+                 tmp_parent=STATE_DIR):
+    """One word: `current`, `installed`, `failed`, or a skip reason (D1
+    step 5)."""
+    installed = row["installed"]
+    if _never_installed(installed):
+        return "never installed by this job"
+    if not _allowed(installed, allow):
+        return "not on root's list"
+    if not _under_install_root(installed):
+        return "outside the install root"
+    reason, st = _check_installed_file(installed, require_uid=require_uid)
+    if reason is not None:
+        return reason
+    mode = git_ls_tree_mode(clone, commit, row["rel"])
+    if mode not in ("100644", "100755"):
+        return "not a file at this commit"
+    ok, blob = git_cat_file_blob(clone, commit, row["rel"])
+    if not ok:
+        return "not a file at this commit"
+    blob_bytes = blob.encode("utf-8") if isinstance(blob, str) else blob
+    blob_digest = hashlib.sha256(blob_bytes).hexdigest()
+    try:
+        installed_digest = sha256_file(installed)
+    except OSError:
+        return "missing"
+    if blob_digest == installed_digest:
+        return "current"
+
+    tmp_dir = tempfile.mkdtemp(dir=tmp_parent, prefix=".fleet-root-install-")
+    try:
+        os.chmod(tmp_dir, 0o700)
+        copy_path = os.path.join(tmp_dir, os.path.basename(installed))
+        with open(copy_path, "wb") as fh:
+            fh.write(blob_bytes)
+        gid = st.st_gid
+        file_mode = format(stat.S_IMODE(st.st_mode), "o")
+        ok = run_install([INSTALL_BIN, "-o", "root", "-g", str(gid), "-m", file_mode,
+                          copy_path, installed])
+        if not ok:
+            return "failed"
+        try:
+            after_digest = sha256_file(installed)
+        except OSError:
+            return "failed"
+        if after_digest != blob_digest:
+            return "failed"
+        return "installed"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# state and result files
+
+def load_state(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        if isinstance(data, dict) and isinstance(data.get("pins"), dict):
+            return dict(data["pins"])
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _atomic_write(path, text, mode):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".tmp-{path.name}-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_state(path, pins):
+    _atomic_write(path, json.dumps({"pins": pins}, sort_keys=True) + "\n", 0o600)
+
+
+def save_result(path, result):
+    _atomic_write(path, json.dumps(result, sort_keys=True, indent=1) + "\n", 0o644)
+
+
+def format_result_lines(result):
+    lines = [f"at {result.get('at')}"]
+    for pin in sorted(result.get("pins", {})):
+        p = result["pins"][pin]
+        if p.get("skip"):
+            lines.append(f"{pin}: skipped ({p['skip']})")
+            continue
+        lines.append(f"{pin} {p.get('commit')}")
+        for installed in sorted(p.get("rows", {})):
+            lines.append(f"  {installed}: {p['rows'][installed]}")
+    return lines
+
+
+# --------------------------------------------------------------------------
+# the lock
+
+def _take_lock(lock_path):
+    Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# --------------------------------------------------------------------------
+# `run`
+
+def do_run(*, config_path=CONFIG_PATH, state_path=STATE_PATH, result_path=RESULT_PATH,
+           lock_path=LOCK_PATH, require_uid=0, deploy_key=DEPLOY_KEY_PATH,
+           known_hosts=KNOWN_HOSTS_PATH, run_install=_default_run_install,
+           tmp_parent=STATE_DIR, clock=time.time):
+    if os.geteuid() != require_uid:
+        print(f"fleet-root-install: must run as uid {require_uid}", file=sys.stderr)
+        return 2
+
+    fd = _take_lock(lock_path)
+    if fd is None:
+        print("fleet-root-install: another instance is running -- exiting")
+        return 0
+    try:
+        try:
+            text = Path(config_path).read_text()
+        except OSError as e:
+            print(f"fleet-root-install: cannot read {config_path} "
+                 f"({e.__class__.__name__})", file=sys.stderr)
+            return 2
+        try:
+            manifest_clone, pins, allow = parse_root_config(text, name=os.path.basename(config_path))
+        except RootConfigError as e:
+            print(f"fleet-root-install: {e}", file=sys.stderr)
+            return 2
+
+        to_check = [config_path, manifest_clone] + list(pins.values()) + \
+            [deploy_key, known_hosts]
+        for p in to_check:
+            if not _owned_and_locked_down(p, require_uid):
+                print(f"fleet-root-install: {p}: not owned by uid {require_uid} and "
+                     "locked down against group/other write", file=sys.stderr)
+                return 2
+
+        clones = {manifest_clone} | set(pins.values())
+        fetch_failed = set()
+        for clone in sorted(clones):
+            if not fetch_clone(clone, deploy_key=deploy_key, known_hosts=known_hosts):
+                fetch_failed.add(clone)
+                warn(f"{clone}: fetch failed -- used as it stands")
+
+        ok, manifest_text = git_cat_file_blob(manifest_clone, "refs/remotes/origin/main",
+                                              MANIFEST_REL)
+        if not ok:
+            print(f"fleet-root-install: cannot read {MANIFEST_REL} from "
+                 f"{manifest_clone}'s origin/main", file=sys.stderr)
+            return 2
+        try:
+            rows = parse_manifest(manifest_text)
+        except ManifestError as e:
+            print(f"fleet-root-install: manifest refused: {e}", file=sys.stderr)
+            return 2
+
+        state = load_state(state_path)
+        pins_result = {}
+        any_bad = False
+        for pin_path, pin_rows in sorted(_by_pin(rows).items()):
+            commit, reason = decide_pin_commit(pin_path, pins, state)
+            if commit is None:
+                pins_result[pin_path] = {"skip": reason}
+                any_bad = True
+                continue
+            clone = pins[pin_path]
+            row_results = {}
+            pin_failed = False
+            for row in pin_rows:
+                word = process_row(row, clone, commit, allow, require_uid=require_uid,
+                                   run_install=run_install, tmp_parent=tmp_parent)
+                row_results[row["installed"]] = word
+                if word == "failed":
+                    pin_failed = True
+                    any_bad = True
+                elif word not in ("current", "installed"):
+                    any_bad = True
+            pins_result[pin_path] = {
+                "commit": commit, "clone_fetch_failed": clone in fetch_failed,
+                "rows": row_results,
+            }
+            if not pin_failed:
+                state[pin_path] = commit
+
+        result = {"at": clock(), "pins": pins_result}
+        try:
+            save_state(state_path, state)
+            save_result(result_path, result)
+        except OSError as e:
+            warn(f"could not write state/result ({e.__class__.__name__})")
+
+        for line in format_result_lines(result):
+            print(line)
+        return 1 if any_bad else 0
+    finally:
+        os.close(fd)
+
+
+# --------------------------------------------------------------------------
+# `status`
+
+def do_status(result_path=RESULT_PATH):
+    try:
+        data = json.loads(Path(result_path).read_text())
+    except OSError:
+        print("fleet-root-install: no result file yet")
+        return 1
+    except ValueError:
+        print("fleet-root-install: result file is not valid JSON")
+        return 1
+    for line in format_result_lines(data):
+        print(line)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="fleet-root-install",
+        description="A root launchd job that reinstalls the root-owned "
+                    "copies listed in config/installed-copies.conf, from "
+                    "root's own clones (plan 0254, ADR-0034).")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    sub.add_parser("run", help="refuses unless running as root; see ADR-0034")
+    sub.add_parser("status", help="prints the last run's result file")
+    args = ap.parse_args(argv)
+
+    if args.verb == "run":
+        return do_run()
+    return do_status()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

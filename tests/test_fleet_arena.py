@@ -186,7 +186,11 @@ def test_unwired_and_wrong_credential_runners_are_refused_before_any_row(tmp_pat
     mod = _arena(tmp_path, monkeypatch, ssh)
     orch, _log = _stub_orchestrator(tmp_path)
     monkeypatch.setenv("FLEET_ORCHESTRATOR", orch)
-    for runner in ("sub-codex", "api-sonnet"):
+    # `api-sonnet` needs an API key, which the operator's run never resolves.
+    # `sub-codex` was listed here too: it was unwired when this was written and
+    # is now a wired writer the operator's run serves, so the arena admits it
+    # (see test_another_vendors_writer_is_a_cell_the_operator_can_run).
+    for runner in ("api-sonnet",):
         before = _counts(mod)
         rc = mod.main(["cell", "--repo", "operator/scratch", "--plan", "plans/0001-smoke.md",
                        "--base", base, "--assign", f"implementer={runner}"])
@@ -195,10 +199,16 @@ def test_unwired_and_wrong_credential_runners_are_refused_before_any_row(tmp_pat
 
 
 def test_unspawnable_verdict_tracks_orchestrator_resolve_credential(tmp_path, monkeypatch):
-    """_refuse_unspawnable must agree with bin/orchestrator's resolve_credential
-    for every runner and every initiator, so a change to the orchestrator's rule
-    (plan 0116: local_cli -> oauth_token) cannot leave the arena refusing cells
-    the orchestrator would run. Fails if the two disagree."""
+    """_refuse_unspawnable must agree with what bin/orchestrator does for every
+    runner and every initiator, so a change to the orchestrator's rule (plan
+    0116: local_cli -> oauth_token) cannot leave the arena refusing cells the
+    orchestrator would run. Fails if the two disagree.
+
+    "What the orchestrator does" is `route_implementer`'s own comparison:
+    `serving_credential(resolve_credential(), runner).kind` against
+    `runner.needs`. This test used to restate the guard's formula without
+    `serving_credential`, so the two agreed with each other and both
+    disagreed with the orchestrator."""
     ssh, _base, _src = _forge(tmp_path)
     mod = _arena(tmp_path, monkeypatch, ssh)
     orch = mod.models._load_orchestrator()
@@ -209,7 +219,7 @@ def test_unspawnable_verdict_tracks_orchestrator_resolve_credential(tmp_path, mo
             monkeypatch.setenv("EUNOMIA_INITIATOR", initiator)
         for name, r in orch.RUNNERS.items():
             try:
-                have = orch.resolve_credential().kind
+                have = orch.serving_credential(orch.resolve_credential(), r).kind
             except orch.Stop:
                 have = None
             should_refuse = bool(r.unwired) or have is None or bool(r.needs and r.needs != have)
@@ -223,6 +233,29 @@ def test_unspawnable_verdict_tracks_orchestrator_resolve_credential(tmp_path, mo
     # runner must not be refused for lacking local_cli.
     monkeypatch.delenv("EUNOMIA_INITIATOR", raising=False)
     mod._refuse_unspawnable("sub-sonnet")
+
+
+def test_another_vendors_writer_is_a_cell_the_operator_can_run(tmp_path, monkeypatch):
+    """Named, not derived, so this cannot pass by sharing a wrong formula with
+    the guard. The operator's run serves a codex, antigravity or muse WRITER
+    from his own login for that vendor (`serving_credential`), so the arena
+    must admit it. A run filed by someone else is not served that way."""
+    ssh, _base, _src = _forge(tmp_path)
+    mod = _arena(tmp_path, monkeypatch, ssh)
+    orch = mod.models._load_orchestrator()
+    monkeypatch.delenv("EUNOMIA_INITIATOR", raising=False)
+    writers = [name for name, r in orch.RUNNERS.items()
+               if r.needs == "local_cli" and r.writer_argv and not r.unwired]
+    assert "sub-antigravity" in writers, writers
+    for name in writers:
+        mod._refuse_unspawnable(name)            # raises Refused if the guard drifts again
+    # A runner that needs a credential the operator's run does not resolve, and
+    # that is not such a writer, is still refused.
+    still = [name for name, r in orch.RUNNERS.items()
+             if not r.unwired and r.needs and r.needs not in ("local_cli", "oauth_token")]
+    for name in still:
+        with pytest.raises(mod.Refused):
+            mod._refuse_unspawnable(name)
 
 
 def test_base_shape_and_mismatch_are_refused_before_any_row_is_written(tmp_path, monkeypatch):

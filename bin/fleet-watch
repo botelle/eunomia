@@ -5574,7 +5574,18 @@ def _sweep_markers():
 # is read from the newest commit that actually ran the tests.
 MAIN_WALK = 50                      # first-parent commits looked at, at most
 MAIN_UNKNOWN_PAGE_SECS = 6 * 3600
+# A tip recorded in one of these states is not walked again while it stays the
+# tip. `red` is still read: one status read of its red commit each cycle
+# (`_red_commit_still_red`).
 _MAIN_SETTLED = frozenset({"green", "red", "none"})
+# Plan 0230: how long an inherited result (a `green` or `red` decided on an
+# ancestor, not the tip itself) stays `provisional` and is walked again each
+# cycle, measured from `tip_seen_at` — when this tip was first recorded —
+# never from the commit's own date (a rebase or fast-forward can put an old
+# date on a young tip). About seventeen times the slowest `CI / tests` status
+# seen on a push (3 to 17 seconds after the commit lands, median 7 — the last
+# 30 code commits on operator/eunomia as of 2026-11-15).
+PROVISIONAL_WINDOW_SECS = 5 * 60
 
 
 def main_health_path(repo):
@@ -5588,6 +5599,34 @@ def main_tests_prefix():
     value, _src, _at = fleetconfig.resolve_setting(
         "main_tests_context_prefix", "CI / tests", "default")
     return value
+
+
+def repo_tests_prefixes(repo):
+    """(prefixes, has_own_value) for this repository (plan 0227 D2): its own
+    `main_tests_contexts` row, replacing — never joining — the fleet-wide
+    `main_tests_context_prefix` for it, or that one fleet-wide prefix alone
+    with no row of its own. Raises `fleetconfig.ReadFailed` when the settings
+    table could not be read; the caller (`main_health`) decides the
+    fallback, because it must never silently resume the fleet-wide prefix
+    for a repository whose record names other prefixes."""
+    value, _layer, _source, _changed_at = fleetconfig.resolve_repo_setting(
+        "main_tests_contexts", repo)
+    if value is None:
+        return [main_tests_prefix()], False
+    return fleetconfig.parse_main_tests_contexts(value), True
+
+
+# A cancelled run (plan 0227 D4) posts `failure`/`error` with this
+# description, stripped and compared without regard to case. It is not a
+# test failure — a re-run still decides the commit — and not a success
+# either, so a commit that carries only cancellations and successes reads
+# `running`, never `red` and never `green`.
+_CANCELLED_DESCRIPTION = "has been cancelled"
+
+
+def _is_cancelled_status(status, description):
+    return status in ("failure", "error") and (
+        (description or "").strip().lower() == _CANCELLED_DESCRIPTION)
 
 
 def _read_main_health(repo):
@@ -5660,32 +5699,76 @@ def _main_first_parent(forge, repo, tip):
     return line
 
 
-def _tests_state(forge, repo, sha, prefix):
-    """(state, failing contexts) of the tests contexts on one commit, or
-    (None, []) when it carries none, or ("unknown", []) when unreadable."""
+def _tests_state(forge, repo, sha, prefixes):
+    """(state, failing contexts, ends_red) of the tests contexts on one
+    commit, across every prefix in `prefixes`, or (None, [], False) when it
+    carries none of them, or ("unknown", [], False) when unreadable (plan
+    0227 D2/D4).
+
+    A cancelled run (`_is_cancelled_status`) counts as neither a failure nor
+    a success: it alone never reads `red`, and never `green` either. Green
+    needs every prefix matched by at least one context on this commit, and
+    every one of those contexts a success — a prefix with no context here,
+    and no failure, reads `running` instead, so it is read again and never
+    settles green on a partial result.
+
+    `ends_red` is True when every context this commit DOES carry succeeded,
+    whether or not every prefix is covered — the walk back for `red_since`
+    in `read_main_health` stops there even though such a commit (missing a
+    prefix's job entirely, e.g. from before that job existed) reads
+    `running` rather than `green` for the purpose of deciding the newest
+    commit (plan 0227 D2, review round 2: a commit from before a job
+    existed must still end a red run, exactly as it did before prefixes
+    could number more than one)."""
     st, body = forge.get_commit_status(repo, sha)
     if st != 200 or not isinstance(body, dict):
-        return "unknown", []
-    ctx = [(s.get("context") or "", (s.get("status") or s.get("state") or "").lower())
-           for s in (body.get("statuses") or []) if isinstance(s, dict)]
-    ctx = [(c, v) for c, v in ctx if c.startswith(prefix)]
-    if not ctx:
-        return None, []
-    failing = sorted({c for c, v in ctx if v in ("failure", "error")})
+        return "unknown", [], False
+    statuses = [s for s in (body.get("statuses") or []) if isinstance(s, dict)]
+    matched_any = False
+    all_prefixes_matched = True
+    all_matched_success = True
+    failing = set()
+    for prefix in prefixes:
+        matched = [s for s in statuses if (s.get("context") or "").startswith(prefix)]
+        if not matched:
+            all_prefixes_matched = False
+            continue
+        matched_any = True
+        for s in matched:
+            context = s.get("context") or ""
+            status = (s.get("status") or s.get("state") or "").lower()
+            if status in ("failure", "error"):
+                if _is_cancelled_status(status, s.get("description")):
+                    all_matched_success = False
+                else:
+                    failing.add(context)
+            elif status != "success":
+                all_matched_success = False
+    if not matched_any:
+        return None, [], False
     if failing:
-        return "red", failing
-    if all(v == "success" for _c, v in ctx):
-        return "green", []
-    return "running", []
+        return "red", sorted(failing), False
+    if all_prefixes_matched and all_matched_success:
+        return "green", [], True
+    return "running", [], all_matched_success
 
 
-def read_main_health(forge, repo, prefix):
+def read_main_health(forge, repo, prefixes):
     """D1: {tip, state, sha, failing, red_since} for one repository.
 
     Walks main's first-parent line from the tip to the newest commit that
     carries a tests context. A plan-only commit carries none and is skipped,
     never read as green. When that commit is red the walk goes on to the last
-    green tests commit, so `red_since` is the oldest commit of THIS red run."""
+    green tests commit, so `red_since` is the oldest commit of THIS red run.
+
+    `prefixes` (plan 0227 D2) is this repository's own list, or the one
+    fleet-wide prefix when it has none — see `_tests_state` for what counts
+    as green, red or running across more than one. The red-run walk-back
+    stops at `_tests_state`'s `ends_red` (every context the commit DOES
+    carry succeeded), not at `state == "green"` alone: a commit from before
+    a job existed carries fewer than every prefix and so reads `running`,
+    not `green`, but still ends the red run under it, exactly as it did
+    before a repository could name more than one prefix."""
     st, body = forge.get_branch(repo, "main")
     tip = (((body or {}).get("commit") or {}).get("id")
            if st == 200 and isinstance(body, dict) else None)
@@ -5699,7 +5782,7 @@ def read_main_health(forge, repo, prefix):
     first = None
     red_since = None
     for sha in line:
-        state, failing = _tests_state(forge, repo, sha, prefix)
+        state, failing, ends_red = _tests_state(forge, repo, sha, prefixes)
         if state == "unknown":
             return {"tip": tip, "state": "unknown", "sha": None, "failing": [],
                     "red_since": None}
@@ -5711,7 +5794,7 @@ def read_main_health(forge, repo, prefix):
                 break
         if state == "red":
             red_since = sha
-        elif state == "green":
+        elif ends_red:
             break
     if first is None:
         return {"tip": tip, "state": "none", "sha": None, "failing": [],
@@ -5721,32 +5804,163 @@ def read_main_health(forge, repo, prefix):
             "red_since": red_since if state == "red" else None}
 
 
-def main_health(repo, token, dry_run=False):
+def _red_commit_still_red(forge, repo, rec, prefixes):
+    """Is the commit an unchanged tip was recorded red at still red?
+
+    A commit's status changes with no push to main: the forge's Re-run button
+    re-runs a failed job on the same commit, and docs/rebase.md and the
+    orchestrator's `re-run its CI` stop both send the owner there. A red tip
+    that was never read again kept its dispatch hold until some later merge
+    moved the tip (operator/agent-guardrails: re-run green 2026-11-07T04:41Z,
+    still held 2026-11-15T01:34Z). This is one status read per red repository
+    per cycle, where a walk is up to MAIN_WALK of them, which is the cost the
+    cache by tip exists to avoid.
+
+    True leaves the record red, with its failing contexts as just read. A read
+    that fails is True as well: an unreadable status is no evidence that the
+    red is over, and `unknown` does not hold dispatch, so recording it would
+    open a red main to dispatch for as long as one read failed. False (the
+    re-run is pending or passed, or the commit no longer carries a tests
+    context) sends the caller to walk main again, as it does for a moved tip,
+    so the record is the one a first read would write."""
+    sha = rec.get("sha")
+    if not isinstance(sha, str) or not sha:
+        return False                      # a red record with no commit: walk
+    state, failing, _ends_red = _tests_state(forge, repo, sha, prefixes)
+    if state == "red":
+        rec["failing"] = failing
+        return True
+    return state == "unknown"
+
+
+def _unfinished_detail(forge, repo, sha, prefixes):
+    """D5's page text: the contexts on `sha` that are pending or cancelled,
+    and the prefixes with no context on it at all — read fresh, once, only
+    when a page is about to go out."""
+    if forge is None or not isinstance(sha, str) or not sha:
+        return "unfinished"
+    try:
+        st, body = forge.get_commit_status(repo, sha)
+    except Exception:                                      # noqa: BLE001
+        return "unfinished"
+    statuses = [s for s in (body.get("statuses") or []) if isinstance(s, dict)] \
+        if st == 200 and isinstance(body, dict) else []
+    pending, missing = [], []
+    for prefix in prefixes:
+        matched = [s for s in statuses if (s.get("context") or "").startswith(prefix)]
+        if not matched:
+            missing.append(prefix)
+            continue
+        for s in matched:
+            status = (s.get("status") or s.get("state") or "").lower()
+            if status == "success" or (status in ("failure", "error")
+                                       and not _is_cancelled_status(
+                                           status, s.get("description"))):
+                continue
+            pending.append(s.get("context") or "")
+    parts = []
+    if pending:
+        parts.append("pending/cancelled: " + ", ".join(sorted(set(pending))))
+    if missing:
+        parts.append("no context for: " + ", ".join(missing))
+    return "; ".join(parts) or "unfinished"
+
+
+def main_health(repo, token, dry_run=False, _settings_warned=None):
     """One repository's record for this cycle, paged on a change of completed
-    state (D2). Never raises: a read that fails is `unknown`."""
+    state (D2), on a settings read that fails (D2), and on a `running` or
+    `none` state that never settles (D5). Never raises: a read that fails is
+    `unknown`, except the re-read of a red commit, which leaves the record
+    red.
+
+    Plan 0230 D1: a `green` or `red` inherited from an ancestor (its `sha` is
+    not its `tip`) is `provisional` while its tip is younger than
+    `PROVISIONAL_WINDOW_SECS`, and a provisional record is not settled — the
+    next call walks `main` again even though the tip is unchanged, in place
+    of the no-walk shortcut below and, for `red`, in place of
+    `_red_commit_still_red`'s single status read.
+
+    `_settings_warned`, given by `main_health_sweep`, is a one-element list
+    shared across the whole sweep: the first repository whose settings read
+    fails (with the database file present) prints the warning and sets it,
+    so the same failure across many repositories in one cycle prints once."""
     prior = _read_main_health(repo)
     now = time.time()
+    fleet_prefix = main_tests_prefix()
+    prior_prefixes = prior.get("prefixes")
+    prior_prefixes = prior_prefixes if prior_prefixes is not None else [fleet_prefix]
+    try:
+        prefixes, has_own_value = repo_tests_prefixes(repo)
+    except fleetconfig.ReadFailed as e:
+        prefixes = prior.get("prefixes") or [fleet_prefix]
+        has_own_value = prior.get("own_prefixes", False)
+        already_warned = bool(_settings_warned and _settings_warned[0])
+        if not already_warned and os.path.exists(fleetconfig.DB):
+            warn(f"{repo}: main_tests_contexts unreadable "
+                 f"({e.__class__.__name__}) — using last known prefixes")
+            if _settings_warned is not None:
+                _settings_warned[0] = True
+    prefixes_changed = prefixes != prior_prefixes
     settled_tip = (prior.get("tip") and prior.get("state") in _MAIN_SETTLED)
     rec = dict(prior)
+    forge = None
+    passthrough = False
     try:
         forge = _forge(token)
         tip = None
+        tip_known = False
         if settled_tip:
             st, body = forge.get_branch(repo, "main")
             tip = (((body or {}).get("commit") or {}).get("id")
                    if st == 200 and isinstance(body, dict) else None)
-        if settled_tip and tip == prior.get("tip"):
-            pass                              # settled for this tip: nothing re-read
+            tip_known = True
+        tip_unchanged = bool(settled_tip and tip_known and tip == prior.get("tip"))
+        settled = (tip_unchanged and not prefixes_changed
+                  and not prior.get("provisional"))
+        if settled and prior.get("state") == "red":
+            settled = _red_commit_still_red(forge, repo, rec, prefixes)
+        if settled:
+            pass                              # settled for this tip: no walk
         else:
-            read = read_main_health(forge, repo, main_tests_prefix())
+            read = read_main_health(forge, repo, prefixes)
             if read["state"] == "unknown":
-                # keep what was known: unknown changes nothing about it
-                rec.update(tip=read["tip"], state="unknown")
+                if tip_unchanged and prefixes_changed:
+                    # D3: the walk ran only because the prefixes changed —
+                    # leave the record exactly as it was, try again next cycle
+                    passthrough = True
+                else:
+                    # keep what was known: unknown changes nothing about it
+                    rec.update(tip=read["tip"], state="unknown")
             else:
                 rec.update(read)
     except Exception as e:                                # noqa: BLE001
         warn(f"{repo}: main health unreadable ({e.__class__.__name__})")
         rec.update(state="unknown")
+    if not passthrough:
+        # D3: a walk forced only by a changed prefix that read `unknown`
+        # leaves the record — prefixes included, and `tip_seen_at`/
+        # `provisional` below too — exactly as it was.
+        rec["prefixes"] = prefixes
+        rec["own_prefixes"] = has_own_value
+        # Plan 0230 D1: `tip_seen_at` is set when this read's tip differs from
+        # the prior one, kept while it is unchanged, and — for a record that
+        # predates this plan and so carries neither field — stamped as of
+        # this first read whenever the tip is known, even if unchanged. A
+        # read whose tip could not be determined at all (a branch read that
+        # failed) leaves it exactly as it was.
+        cur_tip = rec.get("tip")
+        tip_known_now = isinstance(cur_tip, str) and bool(cur_tip)
+        if tip_known_now and cur_tip != prior.get("tip"):
+            rec["tip_seen_at"] = now
+        elif "tip_seen_at" in prior:
+            rec["tip_seen_at"] = prior["tip_seen_at"]
+        elif tip_known_now:
+            rec["tip_seen_at"] = now
+        inherited = (rec.get("state") in ("green", "red")
+                    and isinstance(rec.get("sha"), str)
+                    and rec.get("sha") != cur_tip)
+        rec["provisional"] = bool(inherited and (
+            now - rec.get("tip_seen_at", now) < PROVISIONAL_WINDOW_SECS))
     rec["repo"] = repo
     state = rec.get("state")
     if state == "unknown":
@@ -5754,6 +5968,23 @@ def main_health(repo, token, dry_run=False):
     else:
         rec.pop("unknown_since", None)
         rec.pop("unknown_paged", None)
+    cur_tip = rec.get("tip")
+    if state == "running" and prior.get("state") == "running" and prior.get("tip") == cur_tip:
+        rec["running_since"] = prior.get("running_since") or now
+    else:
+        rec.pop("running_since", None)
+        rec.pop("running_paged", None)
+        if state == "running":
+            rec["running_since"] = now
+    if state == "none" and rec.get("own_prefixes"):
+        if prior.get("state") == "none" and prior.get("tip") == cur_tip:
+            rec["none_since"] = prior.get("none_since") or now
+        else:
+            rec["none_since"] = now
+            rec.pop("none_paged", None)
+    else:
+        rec.pop("none_since", None)
+        rec.pop("none_paged", None)
     completed = prior.get("completed")
     if state in ("green", "red") and state != completed:
         if state == "red" or completed == "red":
@@ -5777,6 +6008,17 @@ def main_health(repo, token, dry_run=False):
         if notify("Main health unreadable", f"main's test state for {repo} has "
                   "been unreadable for more than six hours"):
             rec["unknown_paged"] = True
+    if (state == "running" and not rec.get("running_paged")
+            and now - rec.get("running_since", now) > MAIN_UNKNOWN_PAGE_SECS):
+        detail = _unfinished_detail(forge, repo, rec.get("sha"), prefixes)
+        if notify("Main tests not finished", f"main tests not finished: {repo} "
+                  f"{(rec.get('sha') or '')[:8]}: {detail}"):
+            rec["running_paged"] = True
+    if (state == "none" and rec.get("own_prefixes") and not rec.get("none_paged")
+            and now - rec.get("none_since", now) > MAIN_UNKNOWN_PAGE_SECS):
+        if notify("Main tests not finished", f"main tests not finished: {repo}: "
+                  f"no context on main matches {'|'.join(prefixes)}"):
+            rec["none_paged"] = True
     _write_main_health(repo, rec)
     return rec
 
@@ -5790,11 +6032,17 @@ def main_hold(rec):
 
 def main_health_sweep(allow, token, dry_run=False):
     """{repo: record} for every repository, and the deferral logged once per
-    state change. A failure here never gates the cycle."""
+    state change. A failure here never gates the cycle.
+
+    `settings_warned` is shared across every repository in this one sweep, so
+    a `main_tests_contexts` read that fails for all of them (plan 0227 D2,
+    e.g. `fleet.db` itself unreadable) warns once, not once per repository."""
     held = {}
+    settings_warned = [False]
     for repo in allow:
         try:
-            rec = main_health(repo, token, dry_run=dry_run)
+            rec = main_health(repo, token, dry_run=dry_run,
+                              _settings_warned=settings_warned)
         except Exception as e:                            # noqa: BLE001
             warn(f"{repo}: main health failed ({e.__class__.__name__}) — "
                  "not holding dispatch")
@@ -6108,6 +6356,7 @@ def _service_wakes(dry_run=False, dry_lanes=None, dry_planned=None):
         _plans_memo = {}
     inflight = all_dispatch_leases()
     spawned = 0
+    settings_warned = [False]
     try:
         token, allow, cap = pre["token"], pre["allow"], pre["cap"]
         for repo, plan_id in wakes:
@@ -6120,7 +6369,8 @@ def _service_wakes(dry_run=False, dry_lanes=None, dry_planned=None):
             if code != PROT_OK:
                 continue
             try:
-                rec = main_health(repo, token, dry_run=dry_run)
+                rec = main_health(repo, token, dry_run=dry_run,
+                                   _settings_warned=settings_warned)
             except Exception as e:                       # noqa: BLE001
                 warn(f"{repo}: main health failed ({e.__class__.__name__}) "
                      "— not holding the wake dispatch")

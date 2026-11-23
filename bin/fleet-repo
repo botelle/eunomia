@@ -2,8 +2,8 @@
 """fleet-repo — enrolling a repo in the fleet is a command with a record.
 
   fleet-repo list [--check]
-  fleet-repo enable  <owner/repo> [--enforce] [--dispatch]
-  fleet-repo disable <owner/repo> [--enforce] [--dispatch]
+  fleet-repo enable  <owner/repo> [--enforce] [--dispatch] [--no-orphan-scan]
+  fleet-repo disable <owner/repo> [--enforce] [--dispatch] [--no-orphan-scan]
   fleet-repo check   <owner/repo>
 
 Enrolment used to be two unrelated gestures with no shared record:
@@ -55,7 +55,15 @@ _lib_loader.exec_module(lib)
 CONF = BIN.parent / "config" / "repos.conf"
 
 EXIT_OK, EXIT_REFUSED, EXIT_UNKNOWN = 0, 1, 2
-FLAGS = ("enforce", "dispatch")
+FLAGS = ("enforce", "dispatch", "no-orphan-scan")
+
+# `no-orphan-scan` (eunomia issue 1618): `bin/fleet-orphans` leaves the
+# repository out of its scan and says so on its report. For a repository whose
+# branches are not work waiting for a pull request: bakeoff-dlife-legacy's
+# default branch is one cell among 86 that share no history, so every other
+# branch was "not determinable" every day. Nothing else acts on this flag,
+# but a row is still a row, so the flag never stands alone: `read_conf`
+# refuses a row that carries only this, and `enable`/`disable` never write one.
 
 # Tokens an older copy of the file may carry. Read, never kept: ADR-0013 §1.
 RETIRED = ("extlane", "no-extlane")
@@ -140,6 +148,14 @@ def read_conf(path=None):
         if bad:
             _bad(f"unknown flag(s) {bad} on {name}")
             continue
+        if flags == ["no-orphan-scan"]:
+            # The one rule that keeps this flag from enrolling anything: a
+            # row is enrolment for every reader of this file, so a row that
+            # says only "leave it out of the orphan scan" is refused HERE,
+            # where all of them read. `enable` and `disable` never write one.
+            _bad(f"`no-orphan-scan` alone on {name}: it marks a repository "
+                 "that carries another flag, it does not list one")
+            continue
         repos[name] = {f: True for f in flags}
     return repos, errs, kept
 
@@ -161,6 +177,8 @@ def write_conf(repos, path=None, kept=()):
              "# enforce  — the pre-push lease hook is installed in the local checkout",
              "# dispatch — eligible for merge-ignite, IF main_is_protected() passes at",
              "#            cycle time. This file records intent; that check is authority.",
+             "# no-orphan-scan — fleet-orphans leaves the repository out of its scan and",
+             "#            names it as not scanned.",
              ""]
     for name in sorted(repos):
         flags = " ".join(flag_tokens(repos[name]))
@@ -271,10 +289,11 @@ def cmd_list(args):
 
 
 def _flags_from(args):
-    picked = [f for f in FLAGS if getattr(args, f)]
+    picked = [f for f in FLAGS if getattr(args, f.replace("-", "_"), False)]
     if not picked:
-        sys.exit("fleet-repo: name at least one of --enforce / --dispatch "
-                 "(they do not imply each other, and guessing is worse)")
+        sys.exit("fleet-repo: name at least one of --enforce / --dispatch / "
+                 "--no-orphan-scan (they do not imply each other, and "
+                 "guessing is worse)")
     return picked
 
 
@@ -315,6 +334,18 @@ def cmd_enable(args):
             print("  (recorded as intent; the repo will NOT dispatch until the "
                   "live check passes)", file=sys.stderr)
 
+    if "no-orphan-scan" in picked:
+        if any(entry.get(f) for f in FLAGS if f != "no-orphan-scan"):
+            entry["no-orphan-scan"] = True
+            print("no-orphan-scan: recorded — fleet-orphans will leave it out and say so")
+        else:
+            # Whatever else was asked for in this call did not take (or
+            # nothing else was): the row would say only this, and `read_conf`
+            # refuses that row. A row is enrolment for every reader.
+            print(f"no-orphan-scan: not recorded — {repo} carries no other flag, "
+                  "and this one does not list a repository", file=sys.stderr)
+            rc = EXIT_REFUSED
+
     if not entry:
         repos.pop(repo, None)
     write_conf(repos, args.conf, kept)
@@ -344,6 +375,12 @@ def cmd_disable(args):
         print(f"enforce: flag cleared — the pre-push hook is STILL INSTALLED in "
               f"{_checkout(repo)}\n  remove it with: rm "
               f"{_checkout(repo)}/.git/hooks/pre-push")
+    if flag_tokens(entry) == ["no-orphan-scan"]:
+        # The last other flag is gone, so the repository is no longer listed:
+        # the mark goes with it rather than keeping the row alive.
+        entry.pop("no-orphan-scan")
+        print("no-orphan-scan: cleared too — it was the only flag left, and "
+              "it does not list a repository")
     if not repos[repo]:
         repos.pop(repo)
     write_conf(repos, args.conf, kept)
@@ -373,6 +410,8 @@ def main(argv=None):
         p.add_argument("repo")
         p.add_argument("--enforce", action="store_true")
         p.add_argument("--dispatch", action="store_true")
+        p.add_argument("--no-orphan-scan", action="store_true",
+                       help="fleet-orphans leaves this repository out of its scan")
         p.set_defaults(fn=fn)
     p = sub.add_parser("check"); p.add_argument("repo"); p.set_defaults(fn=cmd_check)
 

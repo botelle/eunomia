@@ -527,8 +527,12 @@ CLAUDE_TESTER_ARGV = ("claude", "-p", "--output-format", "json", "--model", "opu
                       "--tools", "", "--strict-mcp-config", "--setting-sources", "",
                       "--disable-slash-commands", "--no-session-persistence")
 
-# What the `claude` process needs to find its own login, and no credential:
-# measured — with only PATH and HOME it answers "Not logged in".
+# What the `claude` process needs to find its own login: measured — with only
+# PATH and HOME it answers "Not logged in". Plan 0244: the process no longer
+# depends on finding that login (`run` below puts the fleet's own token,
+# `CLAUDE_CODE_OAUTH_TOKEN`, in the child's environment, which the CLI prefers
+# over a stored login), but these three names are kept anyway — harmless to
+# carry, and a login that is present is simply unused.
 CLAUDE_TESTER_ENV = ("USER", "LOGNAME", "TMPDIR")
 
 # Plan 0101: the codex tester's confinement profile (`sandbox-exec -f`), which
@@ -946,6 +950,21 @@ def build_adapters(orch_mod):
             model = m if isinstance(m, str) else None
         return last, model
 
+    # Plan 0243. `sub-antigravity-flash` is the SAME vendor CLI as
+    # `sub-antigravity` — only the `--model` flag the registry launches it
+    # with differs (bin/orchestrator's `RUNNERS[name].model`), and that
+    # identity never rides this table (D1: nothing in this entry may name a
+    # model). One dict, bound to both names below, so a fix to the
+    # antigravity CLI's quirks can never land on one and miss the other.
+    _antigravity_adapter = {
+        "stdin_bytes": lambda prompt: (orch_mod.antigravity_stdin_line(prompt) + "\n").encode("utf-8"),
+        "second_turn": _antigravity_second_turn,
+        "no_document": _antigravity_no_document,
+        "parse": _antigravity_parse,
+        "quota": _antigravity_quota,
+        "usage": _antigravity_usage,
+    }
+
     return {
         "sub-opus": {
             "stdin_bytes": lambda prompt: prompt.encode("utf-8"),
@@ -955,16 +974,14 @@ def build_adapters(orch_mod):
             "usage": _claude_usage,
             "argv": CLAUDE_TESTER_ARGV,
             "env": CLAUDE_TESTER_ENV,
+            # Plan 0244: the only adapter this key appears on. `run` below
+            # reads it to fetch the operator's Claude token once, as a gate,
+            # and puts it in this child's environment alone.
+            "claude_token": True,
             "scratch_cwd": True,
         },
-        "sub-antigravity": {
-            "stdin_bytes": lambda prompt: (orch_mod.antigravity_stdin_line(prompt) + "\n").encode("utf-8"),
-            "second_turn": _antigravity_second_turn,
-            "no_document": _antigravity_no_document,
-            "parse": _antigravity_parse,
-            "quota": _antigravity_quota,
-            "usage": _antigravity_usage,
-        },
+        "sub-antigravity": _antigravity_adapter,
+        "sub-antigravity-flash": _antigravity_adapter,
         "sub-codex": {
             "stdin_bytes": lambda prompt: prompt.encode("utf-8"),
             "parse": _codex_parse,
@@ -2316,6 +2333,17 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
 
         stdin_bytes = adapter["stdin_bytes"](prompt)
         (lane_dir / "stdin.bin").write_bytes(stdin_bytes)
+
+        # Plan 0244: fetched once, held here only until the spawn below, and
+        # placed in the child's environment alone — never argv, never
+        # os.environ, so no later spawn in this process could inherit it.
+        # The same handling bin/fleet-followups gives the triage seat's
+        # Claude token (plan 0219, bin/fleet-followups near line 606). A gate,
+        # not a fallback: raised BEFORE the cap reservation just below, so a
+        # missing or rejected token refuses the lane before any cap slot or
+        # `lane_run` row is spent, and `claude` is never spawned without it.
+        if adapter.get("claude_token"):
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = orch_mod.claude_token()
 
         # The cap fails closed (plan 0100 D3): no row, an unreadable database,
         # an invalid row, a runner the value does not name, or `0` all refuse.

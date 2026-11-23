@@ -113,22 +113,53 @@ _GLOBALS = (
 
 @pytest.fixture(autouse=True)
 def _no_process_global_leaks():
-    """Fail the test that leaks, not the twenty that follow it."""
+    """Fail the test that leaks, not the twenty that follow it.
+
+    Also catches a test that leaves the working directory changed (plan
+    0245 D3): a test that `os.chdir`s and does not return would otherwise
+    leave every later test on its worker running somewhere that is not the
+    repository, which reads exactly like the "database in the wrong place"
+    symptom this plan exists to make replayable. `_config_stand_ins` sets
+    this fixture up before `monkeypatch`, so a plain `monkeypatch.chdir` has
+    already been undone by the time the check below runs."""
     before = [(mod, attr, getattr(mod, attr)) for mod, attr in _GLOBALS]
+    before_cwd = os.getcwd()
     yield
     leaked = []
     for mod, attr, original in before:
         if getattr(mod, attr) is not original:
             setattr(mod, attr, original)      # repair FIRST — see the docstring
             leaked.append(f"{mod.__name__}.{attr}")
+
+    try:
+        after_cwd = os.getcwd()
+    except OSError:
+        after_cwd = None
+    cwd_message = None
+    if after_cwd != before_cwd:
+        os.chdir(before_cwd)                  # repair FIRST, same as above
+        where_now = repr(after_cwd) if after_cwd is not None else \
+            "a directory that no longer exists"
+        cwd_message = (
+            f"this test left the working directory changed: was {before_cwd!r}, "
+            f"now {where_now}. It has been changed back to {before_cwd!r} so the "
+            "rest of the run is not collateral. A test that changes directories "
+            "should use `monkeypatch.chdir(...)`, which restores it automatically."
+        )
+
+    messages = []
     if leaked:
-        pytest.fail(
+        messages.append(
             "this test left process-global state patched: " + ", ".join(leaked) +
             ". `mod.urllib.request.urlopen = x` patches the SHARED module, not a "
             "copy — use `monkeypatch.setattr(mod.urllib.request, 'urlopen', x)`, "
             "which restores. It has been repaired so the rest of the run is not "
             "collateral."
         )
+    if cwd_message:
+        messages.append(cwd_message)
+    if messages:
+        pytest.fail(" ".join(messages))
 
 
 @pytest.fixture(autouse=True)
@@ -173,8 +204,33 @@ def _no_host_review_path():
     os.environ["FLEET_REVIEW_PINS"] = "/nonexistent/pins/bin"
 
 
+# What the suite-wide token helper prints on stderr before it fails.
+NO_TOKEN_HELPER = "a test must set FLEET_CLAUDE_TOKEN_CMD to a stub of its own"
+
+
 @pytest.fixture(autouse=True)
-def _config_stand_ins(_no_process_global_leaks, tmp_path_factory, monkeypatch):
+def _no_host_claude_token(monkeypatch):
+    """Keep every test off the operator's real Claude token helper.
+
+    `orchestrator.claude_token()` runs `FLEET_CLAUDE_TOKEN_CMD`, and with the
+    variable unset it runs `~/bin/fetch-claude-oauth-token.sh`. On opshost that
+    helper exists and works, so a test that reaches a spawn without stubbing
+    it fetches the operator's real token and hands it to whatever the test
+    spawns. CI has no such helper, so the same test fails there and passes
+    here, quietly. Measured 2026-11-13: tests/test_fleet_triage.py fetched the
+    real token about 130 times in one local run, the first time its spawn path
+    asked for one. Nothing stored it, because that file's fake records the
+    names of its environment variables and never their values.
+
+    So the default for every test is a helper that fails and says why. A test
+    that needs a token sets a stub itself, and one that forgets fails on every
+    host instead of working on the one host that has a credential."""
+    monkeypatch.setenv("FLEET_CLAUDE_TOKEN_CMD", f"echo '{NO_TOKEN_HELPER}' >&2; exit 1")
+
+
+@pytest.fixture(autouse=True)
+def _config_stand_ins(_no_process_global_leaks, _no_env_leaks, tmp_path_factory,
+                      monkeypatch):
     """Plan 0132: the orchestrator reads the configured reviewers and the review
     bar from `fleet-models` / `fleet-config`, and a test fleet database lists none
     (`fleet-models reviewers` exits 3). Point it at one reviewer and bar `high`;
@@ -183,7 +239,19 @@ def _config_stand_ins(_no_process_global_leaks, tmp_path_factory, monkeypatch):
     It names `_no_process_global_leaks` first so that fixture is set up before
     `monkeypatch` and torn down after it; otherwise an autouse fixture sorting
     ahead of the guard pulls `monkeypatch` in first, the guard checks before
-    monkeypatch undoes, and every test that patches urlopen reads as a leak."""
+    monkeypatch undoes, and every test that patches urlopen reads as a leak.
+
+    `_no_env_leaks` is named before `monkeypatch` for the same reason, and its
+    failure is worse: a silent leak, not a false alarm. Autouse fixtures sort by
+    name, so this one pulled `monkeypatch` in ahead of the environment guard,
+    which then restored `os.environ` BEFORE monkeypatch undid. A test that
+    assigns `os.environ["X"] = a` and then calls `monkeypatch.setenv("X", b)`
+    (tests/test_orchestrator_ci.py: `_load(..., FLEET_DB=a)` then
+    `setenv("FLEET_DB", db)`) had the guard delete X, then monkeypatch put back
+    `a`, its idea of the value before. That `FLEET_DB` outlived the test, and on
+    CI worker gw6 (eunomia#1666, #1668, 2026-11-20) tests/test_flash_tester.py
+    then wrote its lane_run row into another test's database and found none in
+    its own."""
     d = tmp_path_factory.mktemp("cfgbin")
     (d / "fleet-models").write_text(
         '#!/bin/sh\necho \'[{"ordinal": 1, "runner": "r", "model": "m"}]\'\n')
@@ -252,3 +320,47 @@ def _test_timeout(request):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+# Plan 0245: make a red run replayable. These two hooks run in the pytest
+# CONTROLLER only — with xdist, a worker's own reports reach this process's
+# `pytest_runtest_logreport` via `DSession.worker_testreport`, which is also
+# where `report.node` (and so the worker id) gets set; without xdist there is
+# no `report.node` and the worker is "main". `pytest_terminal_summary` fires
+# once, in the controller, never in a worker (xdist's own summary hook is the
+# proof: it reads the same `terminalreporter` plugin, which workers do not
+# register). See docs/ci.md, "When a test run is red".
+_WORKER_ORDER: dict = {}
+_WORKER_FAILED: dict = {}
+
+
+def _workerid(report):
+    node = getattr(report, "node", None)
+    return node.workerinput["workerid"] if node is not None else "main"
+
+
+def pytest_runtest_logreport(report):
+    worker = _workerid(report)
+    order = _WORKER_ORDER.setdefault(worker, [])
+    if report.when == "setup":
+        order.append(report.nodeid)
+    if report.failed:
+        # A worker that crashed before sending a setup report
+        # (xdist's `handle_crashitem`) never appended this node id above.
+        if not order or order[-1] != report.nodeid:
+            order.append(report.nodeid)
+        _WORKER_FAILED.setdefault(worker, set()).add(report.nodeid)
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    if config.pluginmanager.hasplugin("randomly"):
+        terminalreporter.write_line(
+            f"RANDOMLY_SEED={config.getoption('randomly_seed')}")
+    for worker, failed in _WORKER_FAILED.items():
+        if not failed:
+            continue
+        order = _WORKER_ORDER[worker]
+        last = max(i for i, nodeid in enumerate(order) if nodeid in failed)
+        terminalreporter.write_line(f"ORDER {worker}")
+        for nodeid in order[:last + 1]:
+            terminalreporter.write_line(("FAILED " if nodeid in failed else "") + nodeid)

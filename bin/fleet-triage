@@ -110,8 +110,19 @@ TRIAGE_ARGV = ("claude", "-p", "--output-format", "json", "--model", "opus",
                "--tools", "Read,Grep,Glob", "--restricted", "--strict-mcp-config",
                "--setting-sources", "", "--disable-slash-commands",
                "--no-session-persistence")
-# fleet-lane's measured minimum for the CLI to find its own login, and nothing
-# that is a credential.
+# What the triager inherits from this process: fleet-lane's measured minimum
+# for the CLI to run, and nothing that is a credential.
+#
+# The CLI's sign-in is NOT inherited and is NOT the login stored under HOME.
+# Until 2026-11-13 it was: the triager ran on whatever `claude` was logged in
+# as on this host. That login expired, nothing reported it, and every triage
+# ended "Failed to authenticate: OAuth session expired" (the three meetings
+# re-run by hand that day, 0187, 0196 and 0214). `_run_triager` now fetches
+# the operator's token through `orch.claude_token()` for the one spawn and
+# puts it in the child's environment only, as `CLAUDE_CODE_OAUTH_TOKEN`: the
+# way bin/fleet-followups signs its own read-only session in (plan 0219 D1)
+# and the orchestrator its implementers (plan 0116). The triager holds Read,
+# Grep and Glob and no shell, so it has no tool that reads an environment.
 TRIAGE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR")
 
 # The adapter table. ONE entry. This step sends SOURCE: sub-opus goes to
@@ -1804,8 +1815,27 @@ def _write_json(path, obj):
     os.replace(tmp, path)
 
 
-def _spawn_env():
-    return {k: os.environ[k] for k in TRIAGE_ENV if k in os.environ}
+def _spawn_env(token):
+    """The triager's whole environment: the allowlist, and the one token it
+    signs in with. The token goes here and nowhere else: never argv, never this
+    process's own `os.environ`, never a log line."""
+    env = {k: os.environ[k] for k in TRIAGE_ENV if k in os.environ}
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    return env
+
+
+def _triager_token(orch):
+    """The operator's Claude token for this one spawn, or a refusal.
+
+    `orch.claude_token()` runs `FLEET_CLAUDE_TOKEN_CMD` (default
+    `~/bin/fetch-claude-oauth-token.sh`) and raises `Stop` on any miss, with a
+    reason that names the variable and the helper's path and never its output.
+    A miss refuses: nothing is spawned and nothing is posted. There is no
+    fallback to the login stored under HOME, which is what expired unnoticed."""
+    try:
+        return orch.claude_token()
+    except orch.Stop as e:
+        raise Refuse(f"the triager cannot sign in — {e.reason}")
 
 
 def _run_triager(orch, prompt, top, log):
@@ -1815,8 +1845,10 @@ def _run_triager(orch, prompt, top, log):
     if not exe:
         raise Refuse(f"{TRIAGE_ARGV[0]!r} is not on PATH on this host — refusing to spawn")
     argv = (exe,) + TRIAGE_ARGV[1:]
+    token = _triager_token(orch)
     log.note("spawn", argv=" ".join(argv), cwd=str(top))
-    rc, timed_out, stdout = lane.spawn_lane(argv, top, _spawn_env(), prompt.encode("utf-8"),
+    rc, timed_out, stdout = lane.spawn_lane(argv, top, _spawn_env(token),
+                                            prompt.encode("utf-8"),
                                             timeout=TRIAGE_TIMEOUT_SECONDS)
     clean, shapes = orch.redact_transcript(stdout)
     log.note("spawn-exit", rc=rc, timed_out=timed_out, shapes=",".join(shapes) or "-")

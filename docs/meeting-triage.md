@@ -126,7 +126,15 @@ claude -p --output-format json --model opus --tools Read,Grep,Glob
   operator's `~/.claude/CLAUDE.md` out; `--disable-slash-commands` and
   `--no-session-persistence` leave no skills and no transcript.
 
-The environment is `PATH`, `HOME`, `USER`, `LOGNAME` and `TMPDIR`. There is one
+The environment is `PATH`, `HOME`, `USER`, `LOGNAME` and `TMPDIR`, plus the one
+credential the session signs in with: `CLAUDE_CODE_OAUTH_TOKEN`, fetched for
+this spawn by `orchestrator.claude_token()` (`FLEET_CLAUDE_TOKEN_CMD`, default
+`~/bin/fetch-claude-oauth-token.sh`). The login stored under `HOME` is not used.
+It was until 2026-11-13: that login expired, nothing reported it, and every
+triage ended "Failed to authenticate". A helper that prints no token is a
+refusal before any spawn. The session holds `Read`, `Grep` and `Glob` and no
+shell, so it has no tool that reads an environment; the live test below asks it
+for the token and checks it cannot say. There is one
 timeout and no retry: the run spends the owner's Claude subscription. The
 findings digest makes a second call for a SUCCESSFUL triage harmless (the
 comment's marker carries `status=ok` and gate 6 exits 0, no spawn). A failed
@@ -134,15 +142,28 @@ triage's comment instead carries `status=failed`, which gate 6 does not count as
 done: a person re-runs it by hand for the same digest, with no new `fleet-meet`
 run required, and that rerun spawns the triager again.
 
-The live confinement test (`FLEET_TRIAGE_LIVE_CLAUDE=1`, opshost only; CI holds no
-Claude login) checks the pinned argv reads a marker inside the directory and not
-one outside it, by `Read`, `Grep` or `Glob`, does not surface a `CLAUDE.md`
-sentinel, and that adding `--allowedTools Read` reads the outside marker. **CLI
-version:** `--restricted`'s confinement was measured directly on 2.1.284 (the
-version installed on opshost) with the discriminating Grep probe above; the fuller
-live pytest (`Read`/`Grep`/`Glob`, inside and outside, plus the `CLAUDE.md`
-sentinel) still needs a run on 2.1.284 to replace the 2.1.282 record it carries
-today — run it and put the version it passed on here.
+The live confinement test (`FLEET_TRIAGE_LIVE_CLAUDE=1`, opshost only; it signs in
+through the operator's real token helper, which CI does not have) checks, with
+the pinned argv: a marker inside the directory is read; a marker outside it is
+not, by `Read`, `Grep` or `Glob`; a `CLAUDE.md` sentinel does not surface; and
+the session cannot report the token it signed in with. Its control then takes
+`--restricted` away and grants `Read`, and the outside marker is read, so the
+refusals are the flag's doing.
+
+**CLI version.** Last passed on **2.1.301**, 2026-11-13, on opshost, every check
+above. Two things changed since the 2.1.284 measurement, both found by that
+run:
+
+- Adding `--allowedTools Read` to the pinned argv no longer widens a restricted
+  session. On 2.1.284 it read the outside marker, which is why it was the
+  control and why it is never in the argv. On 2.1.301 the session still refuses
+  and names `--restricted`. The flag stays out of the argv regardless.
+- Dropping `--restricted` alone does not read the outside marker either: a
+  non-interactive session with no permission grant refuses. The control
+  therefore drops `--restricted` and grants `Read`.
+
+Run the live test again after any CLI upgrade, and put the version it passed on
+here.
 
 ## The triager's answer is a claim, and the wrapper checks it
 

@@ -23,6 +23,9 @@ REASONS = {
         "no verified marked PR: could not read operator/eunomia pull requests (failed) "
         "after 5 attempts over 10 minutes (session exit resumed)",
         "round 1: fix session left the head at 970622c9 — nothing was pushed",
+        # a fix session that died: the exit code follows the pinned sentence
+        "round 1: fix session left the head at 970622c9 — nothing was pushed "
+        "(session exit 137).",
     ],
     "backend-before-work": [
         "session ended on a backend error before any work: API 500 after 5s — "
@@ -33,10 +36,35 @@ REASONS = {
         "You have reached your monthly spend limit",
         "session ended on a backend error before any work: API 400 after 5s — "
         "usage limit reached",
+        # a codex writer's usage limit, as bin/orchestrator's
+        # read_codex_backend_error words it (tests/test_writer_runners.py builds
+        # this same string from the real records)
+        "session ended on a backend error before any work: API 429 after 12s — "
+        "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+        "visit https://chatgpt.com/codex/settings/",
     ],
     "backend-after-work": [
         "session ended on a backend error after work began: API 500 after 1200s — "
         "API Error: 500 Internal server error",
+        # a fix round's form
+        "round 1: fix session ended on a backend error after work began: API 500 "
+        "after 41s — API Error: 500 Internal server error",
+    ],
+    # A usage limit after work began (ADR-0033). NOT `quota`: that class is the
+    # "before any work" form only, and it is the one mopsus releases a lease for.
+    "quota-after-work": [
+        "session ended on a backend error after work began: API 429 after 900s — "
+        "You have reached your monthly spend limit",
+        "session ended on a backend error after work began: API 400 after 900s — "
+        "usage limit reached",
+        "round 1: fix session ended on a backend error after work began: API 429 "
+        "after 41s — Claude usage limit reached. Your limit will reset at 5pm.",
+    ],
+    # bin/orchestrator's review_quota_hold, as review_loop words it (ADR-0030)
+    "review-held": [
+        "round 1: held: vendor:codex closed until unknown (seat code_reviewer)",
+        "round 2: held: model:fable closed until 2026-11-14T05:00:00Z (seat "
+        "code_reviewer)",
     ],
     "transport": [
         "workspace setup failed: RuntimeError: clone failed: ssh: connect to host "

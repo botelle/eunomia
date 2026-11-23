@@ -305,8 +305,18 @@ CLASS_RULES = [
         r"(?:API 429\b|.*(?:spend(?:ing)?|usage) limit)", re.I)),
     ("backend-before-work", re.compile(
         r"session ended on a backend error before any work:")),
+    # A usage limit AFTER work began (ADR-0033). Before `backend-after-work`,
+    # which would otherwise claim it. Never requeued, because work exists; it
+    # is its own class so that the stopped account's gate closes and a resume
+    # waits for it instead of running straight back into the limit.
+    ("quota-after-work", re.compile(
+        r"session ended on a backend error after work began: "
+        r"(?:API 429\b|.*(?:spend(?:ing)?|usage) limit)", re.I)),
     ("backend-after-work", re.compile(
         r"session ended on a backend error after work began:")),
+    # bin/orchestrator's review_loop, when `review_quota_hold` finds a reviewer
+    # seat's gate already closed and dispatches nothing (ADR-0030).
+    ("review-held", re.compile(r"^round \d+: held: \S+ closed until ")),
     # the forge was never reached, so no work began — nothing to lose by retrying.
     # NOT "could not read <repo> pull requests": that is the verification read
     # failing AFTER a session ran to exit 0, so the work exists (see below).
@@ -346,6 +356,22 @@ CLASS_ACTIONS = {
                            "until it resets"),
         ("retry", "only after the limit has reset; before that it spends an "
                   "attempt on nothing"),
+    ],
+    "quota-after-work": [
+        ("wait-for-reset", "free — a spend or usage limit fails identically "
+                           "until it resets; with an open pull request mopsus "
+                           "resumes the dispatch itself once the gate opens"),
+        ("check-branch", "one look at the branch and its pull requests on the "
+                         "forge — the limit arrived after work began, and "
+                         "commits may already be pushed"),
+    ],
+    "review-held": [
+        ("wait-for-reset", "free — the reviewer's gate was already closed, so "
+                           "no review ran; mopsus resumes the dispatch itself "
+                           "once that gate opens"),
+        ("move-the-seat", "put another runner in the reviewer seat "
+                          "(`fleet-models set`), then comment `respawn` on the "
+                          "pull request — a different reviewer, at once"),
     ],
     "backend-after-work": [
         ("check-branch", "one look at the branch and its pull requests on the "
@@ -474,6 +500,11 @@ RETRYABLE_CLASSES = frozenset({"transport", "backend-before-work"})
 # (plan 0116) is the same: its gate, opened by the owner after a re-mint, decides
 # when it retries, not `retry_limit`.
 GATED_CLASSES = frozenset({"quota", "credential"})
+# A usage limit after work began closes the stopped account's gate exactly as
+# `quota` does, and is NOT in GATED_CLASSES: that set is what `try_requeue`
+# releases a lease for, and a lease with work behind it is never released
+# (ADR-0012). It waits for the gate and is then resumed (ADR-0033).
+CLOSES_A_GATE = GATED_CLASSES | {"quota-after-work"}
 
 
 def classify(failure_reason):
@@ -554,7 +585,7 @@ def _class_section(row):
 
 
 def compose_brief(row, requeued=None, release_error=None, requeue_skip=None,
-                  held=None):
+                  held=None, resumed=None, resume_skip=None):
     """The full brief `mopsus <handle>` opens a session holding (D2).
 
     `requeue_skip` is ADR-0012 §1's marked-PR condition or its "not recorded"
@@ -587,6 +618,11 @@ def compose_brief(row, requeued=None, release_error=None, requeue_skip=None,
         extra += f"requeue:    skipped — {requeue_skip}\n"
     if release_error is not None:
         extra += f"release:    fleet-release failed — {release_error}\n"
+    if resumed is not None:
+        n, limit, per = resumed
+        extra += f"resumed:    {n} of {limit} {per} — limit reached\n"
+    if resume_skip is not None:
+        extra += f"resume:     skipped — {resume_skip}\n"
     return (
         f"Dispatch failure: {row['repo']} {row['plan_id']}\n"
         f"lease:      {row['lease']}\n"
@@ -1206,6 +1242,283 @@ def _resume_review_path(row, entry, db=None):
     return "resumed", None
 
 
+# --- an interrupted dispatch with an open pull request (ADR-0033) ------------
+#
+# A dispatch that stopped on an INTERRUPTION, with its pull request open, is
+# resumed by the same `resume_request` ADR-0016's plan case and ADR-0018 write:
+# fleet-watch's orphan sweep respawns the orchestrator on the same branch and
+# pull request. The lease is never released (ADR-0012 stands), nothing is
+# rebuilt, and the request is written only after `review-requeued` is recorded.
+#
+# What counts as an interruption is read from the reason, which is all mopsus
+# reads (plan 0064). Each rule below names a stop the fleet recorded between
+# 2026-10-29 and 2026-11-12, and tests/test_stop_scenarios.py rehearses each
+# one end to end. A stop that is FAILED WORK is absent on purpose: a session
+# that ran to the end and pushed nothing, a plan left `ready`, a review bound
+# exhausted. Running those again spends a session on the same answer.
+
+INTERRUPTED = "interrupted"            # the `reason` these review-requeued events carry
+INTERRUPTED_RESUME_LIMIT = 2           # per repo, pull request and head (owner, 2026-11-13)
+INTERRUPTED_RESUME_PR_LIMIT = 6        # per pull request, whatever its head does
+INTERRUPTED_PENDING_MINUTES = 60       # how long a resume may wait on a check before it pages
+
+_LIMIT_WORDS_RE = re.compile(r"\b429\b|quota|usage limit|rate.?limit|spend(?:ing)? limit", re.I)
+
+# (cause, pattern). First match wins. `credential`, `quota-after-work` and
+# `review-held` are decided by class, above these, because each waits on a gate.
+_INTERRUPTION_RULES = [
+    ("fix-round-backend-error", re.compile(
+        r"^round \d+: fix session ended on a backend error after work began:")),
+    # Killed by a signal: a negative code, or 128 and above as a shell reports
+    # one. NOT any non-zero exit. The orchestrator appends the code whatever it
+    # is, and a local writer exits 3 for "no edits" and 4 for "edits rejected",
+    # which is failed work; a plain exit 1 names no cause at all (the review of
+    # eunomia#1515 pointed this out).
+    ("fix-session-killed", re.compile(
+        r"^round \d+: fix session left the head at \w+ — nothing was pushed "
+        r"\(session exit (?:-\d+|12[89]|1[3-9]\d|2\d\d)\)\.")),
+    ("review-did-not-run", _ROUND_REVIEW_FAILED_RE),
+    ("forge-unreadable", re.compile(
+        # both wordings the wrapper has used for this read
+        r"^no verified marked PR: could not read \S+ pull request"
+        r"|^round \d+: could not re-read #\d+'s head")),
+    ("author-token", re.compile(r"^token_for\(role='authoring'\) via ")),
+]
+
+
+def interruption(row):
+    """The cause when `row` stopped on an interruption this section resumes,
+    else None. Text and class only: whether a pull request is open is
+    `_resume_interrupted`'s to read.
+
+    `review-quota` and `review-path` rows are never claimed: ADR-0016 and
+    ADR-0018 already resume those, on their own evidence. A review dispatch
+    that failed on what reads as a usage limit is not claimed either. No gate
+    names the reviewer that hit it (only Claude reviewers record a `quota`
+    attempt), so a resume would run straight back into the limit."""
+    cls, reason = row.get("class"), row.get("failure_reason") or ""
+    if cls in ("review-quota", "review-path"):
+        return None
+    if cls in ("credential", "quota-after-work", "review-held"):
+        return cls
+    for cause, rx in _INTERRUPTION_RULES:
+        if rx.search(reason):
+            if cause == "review-did-not-run" and _LIMIT_WORDS_RE.search(reason):
+                return None
+            return cause
+    return None
+
+
+_REVIEW_HELD_SCOPE_RE = re.compile(r"^round \d+: held: (\S+) closed until ")
+
+
+def _review_held_scope(reason):
+    """The gate a `review-held` stop names. A scope has colons of its own
+    (`vendor:codex`, `model:fable`) and no spaces, so it is the one token
+    between `held: ` and ` closed until`."""
+    m = _REVIEW_HELD_SCOPE_RE.match(reason or "")
+    return m.group(1) if m else None
+
+
+_REVIEW_HELD_SEAT_RE = re.compile(r"\(seat (\w+)#\d+ ")
+
+
+def _review_still_held(row):
+    """Is the review this `review-held` stop waited for still held now?
+
+    The stop names the gate that was closed and the seat that spent on it. The
+    owner can move that seat to another account while the gate stays closed
+    (2026-11-17: `vendor:muse` closed until 11-23, every seat moved to
+    `sub-codex` two hours later, and three pull requests went on waiting for
+    Muse). So the question is the orchestrator's own, asked again:
+    `review_quota_hold` for the position the stop names. None means no seat at
+    that position spends on a closed account, and the wait is over.
+
+    True whenever that cannot be read: a reason with no seat, or a hold the
+    orchestrator could not judge. An unreadable answer is not evidence that
+    the review would run, and a resume into a closed account stops again."""
+    m = _REVIEW_HELD_SEAT_RE.search(row.get("failure_reason") or "")
+    if not m:
+        return True
+    try:
+        return orch.review_quota_hold(row["repo"], m.group(1)) is not None
+    except Exception:                                     # noqa: BLE001
+        return True
+
+
+def _interrupted_resume_counts(repo, pr, head, db=None):
+    """(at this head, on this pull request): how many `review-requeued` events
+    with reason `interrupted` the ledger holds. Both stores are read and the
+    larger wins, as `_review_requeue_count` does and for its reason: neither a
+    lagging collector nor a rotated log may lower a count that is a bound."""
+    def tally(heads):
+        return sum(1 for h in heads if h == head), len(heads)
+    from_log = []
+    d = lib.fleet_dir()
+    for path in [d / "events.jsonl", *sorted(d.glob("events-*.jsonl"))]:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if "review-requeued" not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            detail = ev.get("detail") if isinstance(ev, dict) else None
+            if (isinstance(detail, dict) and ev.get("type") == "review-requeued"
+                    and ev.get("repo") == repo and detail.get("pr") == pr
+                    and detail.get("reason") == INTERRUPTED):
+                from_log.append(detail.get("head"))
+    from_db = []
+    path = Path(db) if db else db_path()
+    if path.exists():
+        con = sqlite3.connect(str(path))
+        try:
+            from_db = [r[0] for r in con.execute(
+                "SELECT json_extract(detail_json,'$.head') FROM event "
+                "WHERE type='review-requeued' AND repo=? "
+                "AND json_extract(detail_json,'$.pr')=? "
+                "AND json_extract(detail_json,'$.reason')=?",
+                (repo, pr, INTERRUPTED)).fetchall()]
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            con.close()
+    (a_head, a_pr), (b_head, b_pr) = tally(from_log), tally(from_db)
+    return max(a_head, b_head), max(a_pr, b_pr)
+
+
+def _unconsumed_request(lease, db=None):
+    """True when a `resume_request` naming `lease` has not been consumed."""
+    path = Path(db) if db else db_path()
+    if not path.exists():
+        return False
+    con = sqlite3.connect(str(path))
+    try:
+        return con.execute("SELECT 1 FROM resume_request WHERE lease=? AND "
+                           "consumed_at IS NULL LIMIT 1", (lease,)).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        con.close()
+
+
+RESUMED, PENDING, NOT_RESUMED, NO_PULL = "resumed", "pending", "failed", "no-pull"
+
+
+def _resume_interrupted(row, cause, db=None):
+    """(outcome, brief_kwargs) for a stop `interruption()` named.
+
+    RESUMED: the request is written (or one already waits for this lease).
+    PENDING: a check could not be made yet; nothing is written or counted,
+        and the caller reads again next sweep. `resume_skip` says which.
+    NOT_RESUMED: a check failed, or a limit is reached; the caller pages.
+    NO_PULL: the plan has no marked pull request, so this section does not
+        apply and the caller does what it did before this section existed.
+
+    In order: an open marked pull request, read from the forge; the failed
+    lease still the plan's dispatch lease, and orphaned; the review path not
+    held; no request already waiting; the review-retry slot free; both limits;
+    then `review-requeued` BEFORE the request, as every other writer does."""
+    repo, plan_id, lease = row["repo"], row["plan_id"], row["lease"]
+    pr = row.get("pr")
+    if pr is None:
+        # the stop came before the wrapper had verified the pull request
+        marked = _marked_pr_check(repo, plan_id)
+        if marked == "unreadable":
+            return PENDING, {"resume_skip": "could not read the forge for a marked pull request"}
+        if marked is None:
+            return NO_PULL, {}
+        pr = marked.get("number")
+    st, body = _pull_state(repo, pr)
+    if body is None:
+        if st == 404:
+            return NOT_RESUMED, {"resume_skip": f"PR #{pr} not found on the forge"}
+        return PENDING, {"resume_skip": f"could not read PR #{pr} on the forge"}
+    if body.get("state") != "open":
+        return NOT_RESUMED, {"resume_skip": f"PR #{pr} is not open"}
+    head = (body.get("head") or {}).get("sha") or None
+    if not head:
+        return PENDING, {"resume_skip": f"PR #{pr} has no readable head"}
+    rec = fwatch.dispatch_leases().get((repo, plan_id))
+    if not rec or rec.get("id") != lease:
+        return NOT_RESUMED, {"resume_skip": "the failed lease is no longer the plan's "
+                                            "dispatch lease"}
+    if not fwatch.lib.is_orphaned(rec):
+        return PENDING, {"resume_skip": "the failed lease does not read as orphaned yet"}
+    if fquota.review_path_held(repo, db):
+        return PENDING, {"resume_skip": "the repo's review path is held"}
+    if _unconsumed_request(lease, db):
+        return RESUMED, {}
+    n_head, n_pr = _interrupted_resume_counts(repo, pr, head, db)
+    if n_head >= INTERRUPTED_RESUME_LIMIT:
+        return NOT_RESUMED, {"resumed": (n_head, INTERRUPTED_RESUME_LIMIT, "at this head")}
+    if n_pr >= INTERRUPTED_RESUME_PR_LIMIT:
+        return NOT_RESUMED, {"resumed": (n_pr, INTERRUPTED_RESUME_PR_LIMIT,
+                                         "on this pull request")}
+    with _review_slot() as free:
+        if not free:
+            return PENDING, {"resume_skip": "the review-retry slot is taken"}
+        detail = {"kind": "plan", "repo": repo, "pr": pr, "head": head,
+                  "plan": plan_id, "lease": lease, "attempt": n_head + 1,
+                  "limit": INTERRUPTED_RESUME_LIMIT, "reason": INTERRUPTED,
+                  "cause": cause}
+        ok, err = _emit_review_requeued(repo, pr, head, detail)
+        if not ok:
+            return NOT_RESUMED, {"resume_skip": f"review-requeued not recorded: "
+                                                f"{err or 'no stderr'}"}
+        _write_resume_request(plan_id, lease, pr, head, db)
+    return RESUMED, {}
+
+
+def _resumed_entry(cause):
+    return {"resumed": True, "cause": cause, "requested_at": lib.ts(lib.now_utc())}
+
+
+def _minutes_since(stamp):
+    at = lib.parse_ts(stamp) if stamp else None
+    return None if at is None else (lib.now_utc() - at).total_seconds() / 60
+
+
+def _recheck_interrupted(row, entry, mode, db=None):
+    """What a later sweep does with an entry this section left: None to leave
+    it as it is, `{"entry": ...}` to replace it without a page, or the brief's
+    keyword arguments for a page.
+
+    A PENDING entry is tried again, and pages once it has waited
+    INTERRUPTED_PENDING_MINUTES. A RESUMED entry pages once if fleet-watch has
+    not picked its request up in that time: the request needs the plan still
+    `ready`, a free slot and the implementer's gate open, and nothing else
+    would say that one of those is missing."""
+    if mode != "mechanical":
+        return None
+    if entry.get("requested_at"):
+        waited = _minutes_since(entry["requested_at"])
+        if waited is not None and waited <= INTERRUPTED_PENDING_MINUTES:
+            return None
+        if waited is None or not _unconsumed_request(row["lease"], db):
+            # picked up (or unreadable): settled, and not read again
+            return {"entry": {"resumed": True, "cause": entry.get("cause")}}
+        return {"resume_skip": f"requested at {entry['requested_at']} and not picked up "
+                               f"by fleet-watch in {INTERRUPTED_PENDING_MINUTES} minutes"}
+    cause = entry["pending"]
+    outcome, kw = _resume_interrupted(row, cause, db)
+    if outcome == RESUMED:
+        return {"entry": _resumed_entry(cause)}
+    if outcome == PENDING:
+        waited = _minutes_since(entry.get("since"))
+        if waited is not None and waited <= INTERRUPTED_PENDING_MINUTES:
+            return None
+        return {"resume_skip": f"{kw['resume_skip']}, for over "
+                               f"{INTERRUPTED_PENDING_MINUTES} minutes"}
+    if outcome == NO_PULL:
+        return {"resume_skip": "the plan has no marked pull request"}
+    return kw
+
+
 # --- the usage-limit gate (plan 0094) ----------------------------------------
 
 
@@ -1468,6 +1781,21 @@ def sweep(conf_path=None, db=None, dry_run=False):
         lease, repo = row["lease"], row["repo"]
         if lease in paged:
             entry = paged[lease]
+            if (isinstance(entry, dict) and not dry_run
+                    and (entry.get("pending") or entry.get("requested_at"))):
+                # ADR-0033: a resume that is waiting on a check, or one already
+                # requested and not yet picked up. Both are re-read every sweep.
+                kw = _recheck_interrupted(row, entry, mode_for(repo, values), db)
+                if kw is None:
+                    continue
+                if kw.get("entry"):
+                    paged[lease] = kw["entry"]
+                    continue
+                handle = _new_handle(state)
+                _write_brief(handle, compose_brief(row, **kw))
+                paged[lease] = {"handle": handle}
+                newly_paged.append((row, handle))
+                continue
             if not (isinstance(entry, dict) and entry.get("held")) or dry_run:
                 continue
             if fquota.is_review_path(entry["held"]):
@@ -1492,7 +1820,36 @@ def sweep(conf_path=None, db=None, dry_run=False):
                 continue
             g = fquota.gate(entry["held"], db)
             if g is None or g["state"] != "open":
-                continue                 # still closed, or not judgeable: stay held
+                # still closed, or not judgeable: stay held, unless the seat
+                # that was waiting on this gate has moved off its account
+                if not (g is not None and row["class"] == "review-held"
+                        and not _review_still_held(row)):
+                    continue
+            cause = interruption(row)
+            if cause is not None:
+                # ADR-0033: with an open pull request the gate opening resumes
+                # the dispatch. Without one (NO_PULL) the requeue below decides,
+                # as it did before.
+                outcome, kw = _resume_interrupted(row, cause, db)
+                if outcome == RESUMED:
+                    paged[lease] = _resumed_entry(cause)
+                    continue
+                if outcome == PENDING:
+                    # Stays held and is read again next sweep, so a gate that
+                    # closes again is seen. The wait is bounded like any other.
+                    since = entry.setdefault("resume_since", lib.ts(lib.now_utc()))
+                    waited = _minutes_since(since)
+                    if waited is None or waited <= INTERRUPTED_PENDING_MINUTES:
+                        continue
+                    kw = {"resume_skip": f"{kw['resume_skip']}, for over "
+                                         f"{INTERRUPTED_PENDING_MINUTES} minutes"}
+                    outcome = NOT_RESUMED
+                if outcome == NOT_RESUMED:
+                    handle = _new_handle(state)
+                    _write_brief(handle, compose_brief(row, **kw))
+                    paged[lease] = {"handle": handle}
+                    newly_paged.append((row, handle))
+                    continue
             if limit is None:
                 limit = retry_limit(db)
             requeued, brief_kwargs = try_requeue(row, limit, db, gate_open=True)
@@ -1523,7 +1880,7 @@ def sweep(conf_path=None, db=None, dry_run=False):
         brief_kwargs = {}
         held_gate = None               # (scope, resets_at) while a stop's gate is closed
         gate_open = False
-        if row["class"] in GATED_CLASSES and not dry_run:
+        if row["class"] in CLOSES_A_GATE and not dry_run:
             # plan 0094 D2: the stop closes its gate BEFORE the brief is composed,
             # so the brief and the hold agree.
             scope = close_gate_for_failure(row, db)
@@ -1532,6 +1889,14 @@ def sweep(conf_path=None, db=None, dry_run=False):
                 held_gate = (scope, g["resets_at"])
             else:
                 gate_open = True
+        elif row["class"] == "review-held" and not dry_run:
+            # The orchestrator held this review because the gate was ALREADY
+            # closed. mopsus closes nothing; it records which gate to wait for.
+            scope = _review_held_scope(row.get("failure_reason"))
+            g = fquota.gate(scope, db) if scope else None
+            if (g is not None and g["state"] == "closed"
+                    and _review_still_held(row)):
+                held_gate = (scope, g["resets_at"])
         rp_head = None
         if row["class"] == "review-path" and not dry_run:
             # plan 0095 D3: the probe already closed the gate; only record it,
@@ -1551,6 +1916,21 @@ def sweep(conf_path=None, db=None, dry_run=False):
                 # second sweep does nothing.
                 paged[lease] = {"requeued": True}
                 continue
+            cause = interruption(row) if held_gate is None else None
+            if cause is not None:
+                # ADR-0033: an interruption with an open pull request is
+                # resumed, not paged. A stop held behind a closed gate is paged
+                # once below, with the hold on its brief, and resumed from the
+                # held branch above when that gate opens.
+                outcome, kw = _resume_interrupted(row, cause, db)
+                if outcome == RESUMED:
+                    paged[lease] = _resumed_entry(cause)
+                    continue
+                if outcome == PENDING:
+                    paged[lease] = {"pending": cause, "since": lib.ts(lib.now_utc())}
+                    continue
+                if outcome == NOT_RESUMED:
+                    brief_kwargs = dict(brief_kwargs, **kw)
         if dry_run:
             n_paged += 1
             continue

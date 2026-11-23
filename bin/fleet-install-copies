@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""fleet-install-copies — the one owner command that reinstalls every
+root-owned file config/installed-copies.conf names, once it is behind its
+pin (plan 0251).
+
+`bin/fleet-pin-advance` (plan 0246) already compares each installed copy
+against its pin and PAGES when they differ; the page names what moved, not
+what to run. This is what the page tells the owner to run:
+
+  fleet-install-copies check             list the differing files; no sudo
+  fleet-install-copies install           install all of them as root
+  fleet-install-copies install --dry-run   same checks, prints the commands
+
+`install` is an owner-at-a-terminal command, never a scheduled one -- see
+its own docstring below for why, and see plan 0251 section 3 for what the
+checks it runs ARE and are not a defence against.
+
+Reuses `fleet-pin-advance`'s own config loader and comparison
+(`load_installed_copies`, `_differing_installed`, `_file_digest`, `_by_pin`,
+`_git`, `_origin_repo`) rather than a second copy of any of them -- loaded
+the same way that program loads `fleetlib` and `fleet-watch`, with
+`_load_module`.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The one definition of the config format, the comparison, and the digest
+# word -- this file never restates any of them.
+advmod = _load_module("fleet_pin_advance_for_install_copies", BIN / "fleet-pin-advance")
+lib = advmod.lib
+watch = advmod.watch
+
+load_installed_copies = advmod.load_installed_copies
+InstalledCopiesConfigError = advmod.InstalledCopiesConfigError
+INSTALLED_COPIES_CONF = advmod.INSTALLED_COPIES_CONF
+
+
+def _terminal_ok():
+    """True iff stdin AND stdout are both a terminal -- the one guard
+    `install` (`--dry-run` included) runs on, with no override. A program
+    or a page calling this by mistake runs on a pipe, never a tty."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _pin_word(pin, rel, word):
+    """`word`, unless it is "missing" or "unreadable" and belongs to the PIN
+    file, not the installed one -- `_differing_installed` names the word but
+    not which side it came from, so this recomputes the pin side alone to
+    tell them apart (D1)."""
+    if word not in ("missing", "unreadable"):
+        return "differs" if word == "" else word
+    pin_state, _digest = advmod._file_digest(os.path.join(pin, rel))
+    return f"pin file {word}" if pin_state == word else word
+
+
+def cmd_check(conf_path=None):
+    try:
+        rows = load_installed_copies(conf_path)
+    except InstalledCopiesConfigError as e:
+        print(f"fleet-install-copies: {e}", file=sys.stderr)
+        return 2
+    any_differing = False
+    for pin, pin_rows in sorted(advmod._by_pin(rows).items()):
+        differing = advmod._differing_installed(pin, pin_rows)
+        if not differing:
+            continue
+        any_differing = True
+        by_installed = {r["installed"]: r for r in pin_rows}
+        for installed, word in differing:
+            rel = by_installed[installed]["rel"]
+            print(f"{installed} {_pin_word(pin, rel, word)}")
+    if not any_differing:
+        print("all installed copies match their pins")
+        return 0
+    return 1
+
+
+def _pin_refusal(pin):
+    """None, or why every differing file under `pin` is skipped. Checks only
+    an honest mistake (plan 0251 section 3): a pin on a branch, dirty, ahead
+    of origin/main, or whose repository the broker will not vouch for. Never
+    fetches -- reads the pin's own refs as they already are."""
+    if not os.path.isdir(pin):
+        return f"{pin}: not a directory on this host"
+    on_branch, branch = advmod._git(pin, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if on_branch:
+        return f"{pin}: on branch '{branch}', not detached"
+    ok_head, head = advmod._git(pin, "rev-parse", "HEAD")
+    if not ok_head:
+        return f"{pin}: not a git repository"
+    ok_st, porcelain = advmod._git(pin, "status", "--porcelain")
+    if not ok_st:
+        return f"{pin}: `git status` failed"
+    if porcelain:
+        return f"{pin}: has {len(porcelain.splitlines())} uncommitted change(s)"
+    ok_main, main_head = advmod._git(pin, "rev-parse", "origin/main")
+    if not ok_main:
+        return f"{pin}: could not resolve origin/main"
+    ok_anc, _ = advmod._git(pin, "merge-base", "--is-ancestor", head, main_head)
+    if not ok_anc:
+        return f"{pin}: HEAD {head[:7]} is not origin/main or an ancestor of it"
+    repo = advmod._origin_repo(pin)
+    if repo is None:
+        return (f"{pin}: could not determine the Forgejo owner/repo from its "
+               "origin remote")
+    code, why, _lane = watch.broker_verdict(repo)
+    if code == watch.PROT_UNKNOWN:
+        return f"{pin}: broker could not determine {repo}'s protection -- {why}"
+    if code == watch.PROT_REFUSED:
+        return f"{pin}: {repo}'s main is not protected -- {why}"
+    return None
+
+
+def _root_locked_down(path):
+    """True iff `path` is owned by root and not writable by group or other.
+    Tests replace this whole predicate for the files they stand up, since
+    the account running them owns its own files, never root."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _file_refusal(pin, row):
+    """None, or why this one differing file is skipped -- checked only for a
+    pin `_pin_refusal` already passed."""
+    pin_file = os.path.join(pin, row["rel"])
+    installed = row["installed"]
+    if os.path.islink(pin_file):
+        return f"{pin_file}: a symlink in the pin -- refusing"
+    if not os.path.isfile(pin_file):
+        return f"{pin_file}: not a regular file in the pin"
+    pin_real = os.path.realpath(pin)
+    resolved = os.path.realpath(pin_file)
+    if resolved != pin_real and not resolved.startswith(pin_real + os.sep):
+        return f"{pin_file}: resolves outside the pin"
+    if not os.path.exists(installed):
+        return f"{installed}: missing -- never created here; install it by hand once"
+    if not os.access(installed, os.R_OK):
+        return f"{installed}: not readable"
+    if not _root_locked_down(installed):
+        return f"{installed}: not owned by root and locked down (not group/other writable)"
+    installed_dir = os.path.dirname(installed)
+    if not _root_locked_down(installed_dir):
+        return f"{installed_dir}: not owned by root and locked down (not group/other writable)"
+    return None
+
+
+def _sudo(argv):
+    """`subprocess.run(argv)`, never through a shell. The ONE function that
+    ever calls `sudo` -- for `sudo -v` and for every install call alike --
+    so a test replaces exactly this and nothing here ever reaches a real
+    `sudo` or `/usr/bin/install`. True on exit 0."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def _blob_hash(path):
+    """The git blob hash of a plain file's current bytes, or None. Needs no
+    repository -- `git hash-object` only hashes what it is given."""
+    try:
+        r = subprocess.run(["git", "hash-object", path],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def cmd_install(conf_path=None, dry_run=False):
+    if not _terminal_ok():
+        print("fleet-install-copies: install needs a terminal on stdin and stdout",
+             file=sys.stderr)
+        return 2
+    try:
+        rows = load_installed_copies(conf_path)
+    except InstalledCopiesConfigError as e:
+        print(f"fleet-install-copies: {e}", file=sys.stderr)
+        return 2
+
+    to_install = []   # [(pin, row, head_short, mode)]
+    any_skip = False
+    for pin, pin_rows in sorted(advmod._by_pin(rows).items()):
+        differing = advmod._differing_installed(pin, pin_rows)
+        if not differing:
+            continue
+        by_installed = {r["installed"]: r for r in pin_rows}
+        pin_reason = _pin_refusal(pin)
+        if pin_reason:
+            any_skip = True
+            for installed, _word in differing:
+                print(f"skipped {installed}: {pin_reason}")
+            continue
+        ok_head, head = advmod._git(pin, "rev-parse", "--short", "HEAD")
+        head_short = head if ok_head else "?"
+        for installed, _word in differing:
+            row = by_installed[installed]
+            reason = _file_refusal(pin, row)
+            if reason:
+                any_skip = True
+                print(f"skipped {installed}: {reason}")
+                continue
+            mode = stat.S_IMODE(os.stat(installed).st_mode)
+            print(f"will install {installed} ({pin} {head_short})")
+            to_install.append((pin, row, head_short, mode))
+
+    if dry_run:
+        for pin, row, _head_short, mode in to_install:
+            print("DRY-RUN would run: " + " ".join([
+                "sudo", "/usr/bin/install", "-o", "root", "-g", "wheel",
+                "-m", f"{mode:04o}",
+                f"<pin copy of {row['rel']}>", row["installed"]]))
+        return 1 if any_skip else 0
+
+    if not to_install:
+        if not any_skip:
+            print("all installed copies match their pins")
+        return 1 if any_skip else 0
+
+    if not _sudo(["sudo", "-v"]):
+        print("fleet-install-copies: `sudo -v` failed -- nothing installed",
+             file=sys.stderr)
+        return 2
+
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="fleet-install-copies-") as tmp:
+        os.chmod(tmp, 0o700)
+        for pin, row, _head_short, mode in to_install:
+            installed = row["installed"]
+            pin_file = os.path.join(pin, row["rel"])
+            copy_path = os.path.join(tmp, hashlib.sha256(installed.encode()).hexdigest())
+            try:
+                shutil.copyfile(pin_file, copy_path)
+            except OSError as e:
+                failed = True
+                print(f"failed {installed}: could not copy from the pin "
+                     f"({e.__class__.__name__})")
+                continue
+            ok_blob, head_blob = advmod._git(pin, "rev-parse", f"HEAD:{row['rel']}")
+            copy_blob = _blob_hash(copy_path)
+            if not ok_blob or copy_blob is None or copy_blob != head_blob:
+                any_skip = True
+                print(f"skipped {installed}: pin file changed since it was checked "
+                     "-- not installed")
+                continue
+            mode_str = f"{mode:04o}"
+            if not _sudo(["sudo", "/usr/bin/install", "-o", "root", "-g", "wheel",
+                         "-m", mode_str, copy_path, installed]):
+                failed = True
+                print(f"failed {installed}: the install call failed")
+                continue
+            copy_state, copy_digest = advmod._file_digest(copy_path)
+            inst_state, inst_digest = advmod._file_digest(installed)
+            if copy_state != "ok" or inst_state != "ok" or copy_digest != inst_digest:
+                failed = True
+                print(f"failed {installed}: does not match the pin after the call")
+                continue
+            print(f"installed {installed}")
+
+    if failed:
+        print("fleet-install-copies: a failed file may hold content that was "
+             "never verified and must be installed again before it is trusted",
+             file=sys.stderr)
+        return 1
+    return 1 if any_skip else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="fleet-install-copies",
+        description="Reinstall, as root, every file in "
+                    "config/installed-copies.conf that is behind its pin.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="list installed copies that differ from their pin")
+    install_p = sub.add_parser(
+        "install", help="install, as root, every differing copy (owner, at a terminal)")
+    install_p.add_argument("--dry-run", action="store_true",
+                           help="print the checks and the install commands; call nothing")
+    args = ap.parse_args(argv)
+    if args.cmd == "check":
+        return cmd_check()
+    return cmd_install(dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

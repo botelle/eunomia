@@ -1,0 +1,2 @@
+{"type": "user", "message": {"content": "do the thing"}}
+{"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "true"}}]}}

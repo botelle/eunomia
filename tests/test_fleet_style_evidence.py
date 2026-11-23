@@ -350,13 +350,23 @@ def test_the_command_is_bounded_by_timeout_minutes(world, monkeypatch, capsys):
     monkeypatch.setattr(ev.style, "CONFIG", world.cfg)
     world.set_entry(dict(ENTRY, screenshot=dict(SHOT, timeout_minutes=1)))
     real = ev.subprocess.Popen.communicate
+    bounds = []
 
     def quick(self, input=None, timeout=None):
-        return real(self, input, 0.3 if timeout else None)
+        # Only the screenshot command's wait is cut short. git, the lease verbs
+        # and the simctl stub keep the timeouts the program gave them. When
+        # they were cut to 0.3 s too, a stub that was slow to start on a busy
+        # runner timed out first, and the run stopped at step 3 before it
+        # reached the bound this test is about (eunomia#1338).
+        if timeout and str(self.args[0]).endswith("screenshot-command"):
+            bounds.append(timeout)
+            timeout = 0.3
+        return real(self, input, timeout)
 
     monkeypatch.setattr(ev.subprocess.Popen, "communicate", quick)
     assert world.produce() == 1
     assert "timeout_minutes" in capsys.readouterr().err
+    assert bounds == [60]          # the declared minute, on the base run, which ended it
     assert world.devices() == {}
 
 

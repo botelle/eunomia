@@ -1,0 +1,6 @@
+Filed by intakebot from an accepted business plan, at `status: ready`. It goes through the same two-reviewer gate as any plan pull request; review findings are worked as follow-ups, not pushed onto this branch.
+
+Submitted by Zoë O'Neil-Smith.
+
+<!-- intakebot-filed-by: user=usr_01KA2B3C4D5E6F7G8H9JKMNPQR name=Zo%C3%AB%20O%27Neil%2DSmith -->
+<!-- intakebot-filing: job=job_01KA2B3C4D5E6F7G8H9JKMNPQS ref=pr_01KA2B3C4D5E6F7G8H9JKMNPQV bp=bp_01KA2B3C4D5E6F7G8H9JKMNPQT v=2 -->

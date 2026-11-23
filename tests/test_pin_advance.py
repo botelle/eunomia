@@ -410,6 +410,33 @@ def test_a_second_instance_refuses_to_run(tmp_path):
         os.close(held)
 
 
+def test_main_holds_the_lock_through_the_installed_copies_check(tmp_path):
+    """The single-instance lock used to cover only `run()`'s advance pass,
+    so an overlapping instance that saw no pins to advance could still run
+    the installed-copies check -- and its state read-modify-write -- with
+    no lock held at all. It must now be held across both."""
+    fd = tmp_path / "fleet"
+    mod = _load(fd)
+    assert mod.watch.pins() == []
+    conf = tmp_path / "installed-copies.conf"
+    conf.write_text("")
+    mod.INSTALLED_COPIES_CONF = conf
+
+    seen = []
+    real_check = mod.check_installed_copies
+
+    def spying_check(by_pin, dry_run=False):
+        seen.append(mod._single_instance())
+        return real_check(by_pin, dry_run=dry_run)
+
+    mod.check_installed_copies = spying_check
+    rc = mod.main([])
+    assert rc == 0
+    assert seen == [None], (
+        "a second lock attempt from inside the installed-copies check must "
+        "fail while main's own lock is still held")
+
+
 # --- refusing to guess the repo ----------------------------------------------
 
 def test_an_unparseable_origin_refuses_rather_than_guesses(tmp_path):

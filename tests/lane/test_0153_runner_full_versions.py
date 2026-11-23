@@ -126,9 +126,19 @@ def test_formerly_alias_claude_runners_resolve_in_reviewers_json(
     assert runner in json.dumps(payload)
 
 
+# Codex is not eligible as a tester (owner, 2026-11-16; plan 0240), so that one
+# pair is left out. sub-codex is still expected at every other non-reviewer
+# position, and sub-antigravity at all of them, tester included.
+NON_CLAUDE_NON_REVIEWER_PAIRS = tuple(
+    (runner, position)
+    for runner in NON_CLAUDE_CLI_RUNNERS
+    for position in NON_REVIEWER_POSITIONS
+    if not (runner == "sub-codex" and position == "tester")
+)
+
+
 @pytest.mark.covers("D1", "D2", "D3", "D5")
-@pytest.mark.parametrize("runner", NON_CLAUDE_CLI_RUNNERS)
-@pytest.mark.parametrize("position", NON_REVIEWER_POSITIONS)
+@pytest.mark.parametrize(("runner", "position"), NON_CLAUDE_NON_REVIEWER_PAIRS)
 def test_non_claude_cli_runners_accepted_at_tester_and_non_reviewer_positions(
     fleet_env: dict[str, str], runner: str, position: str
 ) -> None:

@@ -25,6 +25,9 @@
   sandbox profile ([plan](../../plans/0101-the-codex-tester-is-confined.md)); §6's text
   stays true (the CLI still cannot confine reads). The runner was wired on 2026-10-13,
   on that plan's live measurement.
+  **Plan 0231, 2026-11-15** — §8 is met by plan 0103's `fleet-triage`, and a
+  verified `test-harness-gap` class is a finding `fleet-merge` acts on (§8's
+  amendment below).
 - **Relates:** [ADR-0005](0005-pinned-repo-reads.md), whose tool-grant rule this
   depends on; `plans/0013-fleet-repo-enable.md`, whose unbuilt second half is
   a hard prerequisite (§1).
@@ -162,6 +165,22 @@ requires knowing where the component boundary sits — exactly what §6 denies t
 tester. Triage is a code-aware step. **Unmet today**: no lane runner exists to
 route failures anywhere, so nothing yet distinguishes a classification from a
 finding.
+
+*(Amended 2026-11-15 by plan 0231. §8 is met: plan 0103's `fleet-triage` is the
+code-aware step, and a tester's own classification stays an input. A
+triager's class whose citation verifies under `docs/meeting-triage.md`'s
+evidence rule is a finding. When every failing lane test at an implementation
+head has a verified `test-harness-gap` ruling for those exact findings, plan
+0176 has closed the lane on it, the lane is still closed, and at least one lane
+test passed, `fleet-merge` check 9 counts those failures as discharged. Every
+other class, any item whose evidence failed, and a triage that failed all
+still block. Why: the fleet already trusted that ruling enough to discard the
+tests. A test it has discarded cannot also be what keeps its implementation
+from merging, and before this change a hand merge was the only way out
+(intakebot#141). The verification proves the cited test code exists; it does not
+prove the class is right. Two things bound that: the citation must point into
+the failing test's own lane files, and check 8 still requires the
+implementation's own CI to be green.)*
 
 **9. A flow specification's first run is executed, not merely authored.** The
 lane catches ambiguity and contract contradiction; it does not catch a

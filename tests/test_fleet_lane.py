@@ -1041,6 +1041,7 @@ def test_claude_lane_spawns_the_pinned_argv_from_an_empty_temp_dir_with_a_clean_
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-must-not-be-passed")
     monkeypatch.setenv("FORGEJO_TOKEN", "must-not-be-passed")
+    monkeypatch.setenv("FLEET_CLAUDE_TOKEN_CMD", "echo fleet-oauth-stub-token")
 
     rc, requests = _run(tmp_path, REPO, PLAN_ID, sha, "sub-opus", _load_orch())
 
@@ -1053,9 +1054,12 @@ def test_claude_lane_spawns_the_pinned_argv_from_an_empty_temp_dir_with_a_clean_
     work_root = mod.lib.work_root().resolve()
     assert work_root not in Path(got["cwd"]).parents
     assert not (Path(got["cwd"]) / "CLAUDE.md").exists()
-    # environment: the allowlist, and no credential
+    # environment: the allowlist — plan 0244 admits CLAUDE_CODE_OAUTH_TOKEN,
+    # the fleet's own token, and no other credential
     assert set(got["env"]) <= {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR",
-                               "PWD", "SHLVL", "_", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+                               "PWD", "SHLVL", "_", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
+                               "CLAUDE_CODE_OAUTH_TOKEN"}
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in got["env"]
     assert "ANTHROPIC_API_KEY" not in got["env"] and "FORGEJO_TOKEN" not in got["env"]
 
 
@@ -1125,6 +1129,10 @@ def _fake_claude(tmp_path, monkeypatch, stdout, rc=0):
         py=sys.executable, counter=str(counter), stdout=stdout, rc=rc))
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    # Plan 0244: the sub-opus gate now fetches a Claude token before it will
+    # spawn at all; every test built on this fake stands in for the fleet's
+    # own helper so that gate passes and the fake spawn below is reached.
+    monkeypatch.setenv("FLEET_CLAUDE_TOKEN_CMD", "echo fleet-oauth-stub-token")
     return counter
 
 

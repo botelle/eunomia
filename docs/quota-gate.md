@@ -88,6 +88,17 @@ nothing emits and pages nothing.
   after the failure's own timestamp** (`current_phase_ts`): a `3:10am`
   (America/New_York) failure at 23:30Z on the 28th resolves to 07:10Z on the
   29th. An unparseable time is unknown.
+- **A codex writer's stop (2026-11-13).** Codex prints no stream-json `result`
+  record, so until then its usage limit was recorded as `no verified marked PR:
+  … (session exit 1)` and closed nothing. The orchestrator now reads the two
+  records a codex session ends on when it hits its limit (`error`, then
+  `turn.failed`) and words the stop as the same `session ended on a backend
+  error before any work: API 429 …`. mopsus classes that `quota` and, because
+  the lease's runner is codex, closes `vendor:codex` and not `session` or
+  `weekly` (plan 0184). Codex's message gives a time of day with no zone ("try
+  again at 12:59 PM"), so `resets_at` is unknown and the gate reopens on the
+  meter or a probe. Antigravity and muse writers are not read: neither has
+  recorded a failing session to take a shape from.
 - **A review stop.** A `review_attempt` row with outcome `quota` closes
   `model:<bucket>` for that row's model, `--evidence review_attempt:<rowid>`,
   and never `session` or `weekly`. A model with no bucket closes nothing. An
@@ -154,9 +165,11 @@ does — `plan-requeued` first, then `fleet-release --force`; counted against
 `retry_limit`; no marked PR — and records `{"requeued": true}`. At
 `retry_limit`, or when any ADR-0012 condition fails, the entry becomes an
 ordinary paged entry with the reason on the brief. `quota` is retryable only
-through this gate condition, never unconditionally, and a `quota` failure
-*after* work began is not a `quota` failure at all (`backend-after-work`) and is
-never requeued.
+through this gate condition, never unconditionally. A usage limit *after* work
+began is its own class, `quota-after-work` (ADR-0033): it closes the same gate,
+it is never requeued, and when the gate opens a dispatch with an open pull
+request is resumed on that pull request (`docs/mopsus.md`, "Resuming an
+interrupted dispatch"). One with no pull request stays with the owner.
 
 ## D6 — the `credential` scope (plan 0116)
 
@@ -173,7 +186,10 @@ identically, so that is a gate too, on the same table and the same
   closes the `credential` gate with `resets_at` unknown and the lease as
   evidence. The orchestrator never closes it itself: mopsus is the one writer
   that turns a failure into a transition. So the gate closes on mopsus's next
-  sweep, and up to `dispatch_cap` runs may fail before it holds.
+  sweep, and up to `dispatch_cap` runs may fail before it holds. A fix round
+  whose session ends on that record and pushes nothing ends the same way,
+  with ` (fix round N)` after the message, and closes the same gate
+  (2026-11-13; before, it read "nothing was pushed" and closed nothing).
 - **Holding.** `credential` is the Claude account's token, so it holds as
   `session` and `weekly` do (D3): the repos with a seat that spends `claude`,
   and no others. The page reads
@@ -290,6 +306,14 @@ fleet-quota check --scope session; rc=$?
 Stop on **75** and do not start another run. Exit 1 means no gate has ever been
 recorded, which is not a reason to stop. This is opt-in; nothing enforces it on a
 script that does not ask.
+
+## Whether a subscription may take new Auto work
+
+The gate answers whether dispatch is HELD; it says nothing about how much
+headroom a subscription has left before the owner wants Auto to stop on its
+own. `fleet-quota qualify <repo> <position> <runner>` (plan 0236) answers
+that second question, read-only, from the same cached snapshot — see
+`docs/auto-quota.md`. Nothing routes on its answer yet.
 
 ## What never opens a gate
 

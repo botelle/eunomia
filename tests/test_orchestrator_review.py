@@ -359,6 +359,9 @@ def test_exhaustion_reports_the_bound_and_spends_no_more(tmp_path):
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
 
     def impl(*a, **k):
         seen.append(1)
@@ -381,9 +384,97 @@ def test_a_fix_round_that_pushes_nothing_stops(tmp_path):
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     ok, why, rows = _loop(mod, tmp_path, forge, "default = 3\n",
                           lambda *a, **k: S())
     assert not ok and "nothing was pushed" in why
+
+
+# A fix round that pushed nothing says WHY when the session's own last record
+# does (2026-11-13). Before, all three of these left the sentence above and no
+# cause, and mopsus filed them with a session that chose to push nothing
+# (tests/test_stop_scenarios.py measured two of them end to end).
+def _stopped_fix_round(tmp_path, **fields):
+    mod = _load(tmp_path)
+    body = "```findings\nHIGH: still broken\n```"
+    forge = FakeForge([SHA1], {SHA1: [_review("REQUEST_CHANGES", body)]})
+
+    class S:
+        timed_out = False
+        exit_code = 0
+        transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 41
+    for k, v in fields.items():
+        setattr(S, k, v)
+    ok, why, rows = _loop(mod, tmp_path, forge, "default = 3\n",
+                          lambda *a, **k: S())
+    assert not ok and len(rows) == 1
+    return mod, why
+
+
+def test_a_fix_round_stopped_by_a_backend_error_says_so(tmp_path):
+    """In the first run's words, so one mopsus rule reads both. Always "after
+    work began": a fix round exists only because a pull request does."""
+    mod, why = _stopped_fix_round(
+        tmp_path, exit_code=1,
+        backend_error={"status": 429, "message": "Claude usage limit reached."})
+    assert why == ("round 1: fix session ended on a backend error after work "
+                   "began: API 429 after 41s — Claude usage limit reached.")
+    assert "nothing was pushed" not in why
+
+
+def test_a_fix_round_whose_credential_was_rejected_says_so_first(tmp_path):
+    """The reason STARTS with the first run's prefix: mopsus's credential rule
+    is anchored there. And the credential wins over the backend error a 401
+    also is, as it does in the first run."""
+    mod, why = _stopped_fix_round(
+        tmp_path, exit_code=1, auth_error="Failed to authenticate: OAuth session expired",
+        backend_error={"status": 401, "message": "Failed to authenticate"})
+    assert why == (f"{mod.CREDENTIAL_REJECTED}: Failed to authenticate: OAuth "
+                   "session expired (fix round 1)")
+
+
+def test_a_fix_session_that_died_carries_its_exit_code(tmp_path):
+    """After the pinned sentence, which mopsus still matches."""
+    mod, why = _stopped_fix_round(tmp_path, exit_code=137)
+    assert why == (f"round 1: fix session left the head at {SHA1[:8]} — nothing "
+                   "was pushed (session exit 137).")
+
+
+def test_a_fix_session_that_ran_to_the_end_keeps_the_bare_sentence(tmp_path):
+    mod, why = _stopped_fix_round(tmp_path)
+    assert why == f"round 1: fix session left the head at {SHA1[:8]} — nothing was pushed"
+
+
+def test_a_fix_round_that_pushed_is_not_stopped_by_its_last_record(tmp_path):
+    """The cause is read only when the head did not move. A session that pushed
+    and then ended on an error has done the round's work, and the next review
+    judges it."""
+    mod = _load(tmp_path)
+    body = "```findings\nHIGH: still broken\n```"
+    forge = FakeForge([SHA1], {SHA1: [_review("REQUEST_CHANGES", body)],
+                               SHA2: [_review("APPROVED")]})
+    ran = []
+
+    class S:
+        timed_out = False
+        exit_code = 1
+        transcript = None
+        auth_error = None
+        backend_error = {"status": 500, "message": "API Error: 500"}
+        seconds = 41
+
+    def impl(*a, **k):
+        ran.append(1)
+        forge._heads = [SHA2]          # the session pushed, then ended on the error
+        return S()
+    ok, why, rows = _loop(mod, tmp_path, forge, "default = 3\n", impl)
+    assert ran == [1], "the fix round ran"
+    assert ok and why == "" and [r["sha"] for r in rows] == [SHA1, SHA2]
 
 
 def test_the_fix_prompt_carries_the_reviewer_words_not_a_summary(tmp_path):
@@ -533,6 +624,9 @@ def test_a_red_ci_becomes_a_blocking_finding_and_drives_a_fix_round(tmp_path):
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     mod.run_implementer = lambda wt, prompt, *a, **k: (seen.append(prompt), S())[1]
     ok, why, rows = mod.review_loop("operator/x", "0001-a", "plans/p.md", "PLAN",
                                     7, "br", tmp_path, None, None, "lease-1")
@@ -561,6 +655,9 @@ def test_a_red_build_is_briefed_as_a_build_failure_not_as_a_review(tmp_path):
         timed_out = False
         exit_code = 0
         transcript = None
+        auth_error = None
+        backend_error = None
+        seconds = 0
     mod.run_implementer = lambda wt, prompt, *a, **k: (seen.append(prompt), S())[1]
     mod.review_loop("operator/x", "0001-a", "plans/p.md", "PLAN", 7, "br",
                     tmp_path, None, None, "lease-1")

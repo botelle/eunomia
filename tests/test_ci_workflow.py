@@ -11,7 +11,7 @@ workflow shares that exact expression, that none narrows past it (a sha,
 `head_ref`, `run_id` or `workflow` key), and that none of them cancels a
 running job in its own lane.
 
-No PyYAML in CI (the job installs pytest and pytest-randomly only), so this
+No PyYAML in CI (the job installs pytest, pytest-randomly and pytest-xdist only), so this
 reads the file as text and asserts the property rather than the spelling."""
 import ast
 import re

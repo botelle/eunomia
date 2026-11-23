@@ -1,0 +1,4 @@
+{"type": "user", "message": {"content": "hello"}}
+{"type": "ai-title", "aiTitle": "auto name"}
+{"type": "custom-title", "customTitle": "my chosen name"}
+{"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "hi"}]}}

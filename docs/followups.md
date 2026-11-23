@@ -14,12 +14,14 @@ the owner decides each one.
    Later reviews of the same PR append a `### Reviewed …` comment.
 2. **Triaged** by `fleet-followups triage`, on a per-repo timer
    (`config/followups.conf`, hours; `-1` is off and is every repo's default).
-   The unit (`launchd/org.eunomia.fleet-followups.plist`) fires hourly, and a
-   run takes only the repos whose interval has elapsed. With every repo off it
-   reads nothing from the forge, so installing the unit spends nothing until a
-   repo is switched on. One comment per issue: for each
-   unchecked item, `holds`, `gone` or `unclear`, with the evidence; the `main`
-   SHA and the runner; a recommendation.
+   The unit (`launchd/org.eunomia.fleet-followups.plist`) fires hourly. Every
+   run reads every ENABLED repo's issues and comments, to act on any pending
+   decision (plan 0241 D3) — only a FRESH triage session is withheld until a
+   repo's own interval has elapsed. With every repo off it reads nothing from
+   the forge, so installing the unit spends nothing until a repo is switched
+   on. One comment per issue: for each unchecked item, `holds`, `gone` or
+   `unclear`, with the evidence; the `main` SHA and the runner; a
+   recommendation.
 3. **Decided** by the owner, with a verb. Nothing is ticked, edited or closed
    before that. A `gone` is a claim; `close` is the decision.
 
@@ -29,8 +31,11 @@ Only issues whose title is `Follow-ups from review of #N` **and** whose author i
 an implementer account, in a repo listed in `config/repos.conf`. Any other issue
 is not touched and not read.
 
-Verbs are acted on first, and an issue acted on is not triaged in the same run.
-Then up to `followup_triage_batch` issues are chosen, in three tiers:
+Every current decision is acted on first, for every repo whose timer is not
+off — whether or not that repo's OWN triage timer happens to be due this run
+(plan 0241 D3) — and an issue acted on is not triaged in the same run. Then,
+among the repos whose timer IS due, up to `followup_triage_batch` issues are
+chosen, in three tiers:
 
 1. never triaged, oldest first (an issue whose triage failed sorts after fresh ones,
    so one that fails every run cannot starve the rest);
@@ -91,19 +96,50 @@ Recommendation: **close** when every item is `gone`, else **fix** when any item
 `holds`, else **review**. The comment is written from a template; model prose is
 never posted.
 
-## Verbs
+## Verbs and decisions (plan 0241)
 
-Read from a top-level comment newer than the latest triage comment, from
-`FLEET_OPERATOR_UID` only (unset disables all verbs). A verb is a **whole line**:
-the word, optionally in backticks. `close` inside a sentence is not `close`; a
-signature line Minos appends after it does not matter. Two different verbs in
-one comment: none acts, and the next triage says so. The newest verb comment wins.
+A decision is `close`, `keep` or `fix`, and it can arrive two ways:
+
+- **A comment**, read exactly as before: a top-level comment newer than the
+  latest triage comment, from `FLEET_OPERATOR_UID` only (unset disables every
+  verb). A verb is a **whole line**: the word, optionally in backticks.
+  `close` inside a sentence is not `close`; a signature line Minos appends
+  after it does not matter. Two different verbs in one comment: none acts,
+  and the next triage says so. Only the newest such comment is read each run.
+- **`POST /api/v1/followup-decisions`** on `fleet-depsd` (Lynceus's own
+  path) — see `docs/depsd.md`.
+
+Each decision is an **event**, identified by the comment's id or the POST's
+`request_id`, recorded in `followup_decision_change` and never re-applied.
+The event with the latest `decided_at` wins and becomes the issue's current
+decision, whatever its source or verb — an API decision can override a
+comment, and a later comment can override an API decision, by timestamp
+alone. On an exact tie an API event wins (a tap in the app is the more
+deliberate act); two comments tie-break on comment id, two API events on
+`fleet-depsd`'s own receipt time and then `request_id`.
 
 | verb | effect |
 |---|---|
-| `close` | ticks every item marked `gone`, comments a link to the triage, closes the issue |
-| `keep` | nothing; the issue is looked at again after 30 days |
-| `fix` | not built yet (plan 0084); the run says so once |
+| `close` | ticks every item marked `gone`, comments once, closes the issue |
+| `keep` | comments once; the issue is looked at again after 30 days unless decided again sooner |
+| `fix` | records the decision; filing a plan automatically is not built yet (a later plan) |
+
+Every act is **idempotent, checked on the forge**: each comment this program
+posts for a decision carries a hidden marker
+(`<!-- followup-decision:<source>:<source_ref> -->`); before posting, the run
+checks whether that marker is already on the issue, from the fleet's own
+posting account, and if so marks the event acted without posting again. A
+**close is final**: once an issue is closed — by this program, by hand, or by
+a PR keyword — every decision on it (even a `keep`) is marked acted with
+nothing posted, and this program never reopens it. A `close` decided before
+the issue's latest hand-reopen is history only. A failed act is retried on
+the next run; after 3 failures it pages once and stops retrying until a new
+decision resets the count.
+
+`fleet-followups agreement [--repo R] [--json]` reports, from
+`followup_decision_change`, how often the owner's decision agreed with the
+triage's own verdict counts. Read-only: a missing database is reported, never
+created.
 
 ## The budget
 
@@ -114,13 +150,30 @@ verdicts have earned it (plan 0083 §5: record, for 20 `gone` and 20 `holds`
 verdicts, whether the owner's decision agreed, and the per-issue token cost
 from `followups.log`).
 
+## Storage (plan 0241)
+
+Every triage's items are stamped into `followup_item` (`repo`, `issue`,
+`item_key` — the SHA-256 of the item's text after its checkbox and
+`**HIGH**`/`**MEDIUM**`/`**LOW**` marker — `severity`, `verdict`, `evidence`,
+`current`). An issue triaged before this plan shipped, or whose stamping
+otherwise failed, is backfilled from its latest triage comment's own table,
+with no model session, the first run that finds it with no `current` rows.
+`followup_issue` tracks each issue's forge state (`open`/`closed`) and the
+pull request it reviews. See `docs/fleet-db.md` for the full schema and
+`docs/depsd.md` for the GET/POST routes these tables back.
+
 ## Events and page
 
 `followup-triaged` (issue, sha, counts, recommendation) and `followup-closed`
 (issue, verb author), both in SPEC.md. One page per run that triaged anything:
-`follow-ups: N triaged — C close, F fix, R review`.
+`follow-ups: N triaged — C close, F fix, R review`. A decision whose act has
+failed 3 times in a row pages separately, once, naming the verb and the
+issue.
 
 ## Cost of a run
 
-One issue-comment read per matching issue per run (the verbs and the tiers both
-need them). That is roughly 280 reads a day against the LAN forge.
+One issue-list read per enabled repo, plus one issue-comment read per matching
+issue, EVERY run — not only when a repo's own triage timer is due, since
+acting on decisions (plan 0241 D3) happens every hour regardless. That is
+roughly 280 issues × 24 runs/day against the LAN forge, about 24× what it was
+before this plan (when only the repos due that run were read).

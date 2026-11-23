@@ -1,0 +1,211 @@
+{
+  "v": 1,
+  "models": {
+    "claude-sonnet-5-5": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    },
+    "claude-opus-5-5": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    },
+    "claude-sonnet-5": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    },
+    "claude-opus-4-8": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    },
+    "claude-haiku-4-5": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    },
+    "claude-fable-5-1": {
+      "family": "fable",
+      "provenance": "us-hosted"
+    },
+    "gemini-4-argon-high": {
+      "family": "google",
+      "provenance": "us-hosted"
+    },
+    "gpt-6-astra": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "muse-wonder-1.0": {
+      "family": "muse",
+      "provenance": "us-hosted"
+    },
+    "meta/muse-spark-open-20261015": {
+      "family": "muse",
+      "provenance": "routed-hosted"
+    },
+    "z-ai/glm-5.3-20260816": {
+      "family": "glm",
+      "provenance": "routed-hosted"
+    },
+    "qwen3.6:35b-a3b-q8_0": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "qwen3.8:27b-q8_0": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "qwen3.6:27b-mlx": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "qwen3-coder-next:80b-q4_k_m": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "qwen3-coder:30b-a3b-q4_k_m": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "qwen2.5-coder:32b": {
+      "family": "qwen",
+      "provenance": "cn-open"
+    },
+    "deepseek-r1:70b": {
+      "family": "deepseek",
+      "provenance": "cn-open"
+    },
+    "deepseek-coder-v2:16b": {
+      "family": "deepseek",
+      "provenance": "cn-open"
+    },
+    "ornith-1.0:35b-q8_0": {
+      "family": "ornith",
+      "provenance": "cn-open"
+    },
+    "gemma3:12b": {
+      "family": "gemma",
+      "provenance": "us-open"
+    },
+    "gemma4:31b": {
+      "family": "gemma",
+      "provenance": "us-open"
+    },
+    "gpt-oss:120b": {
+      "family": "gpt-oss",
+      "provenance": "us-open"
+    },
+    "muse-glimmer:30b": {
+      "family": "muse",
+      "provenance": "us-open"
+    },
+    "devstral-small-2:24b-instruct-2512-q8_0": {
+      "family": "mistral",
+      "provenance": "eu-open"
+    },
+    "exaone-deep:32b": {
+      "family": "exaone",
+      "provenance": "kr-open"
+    },
+    "north-mini-code-1.0:q8_0": {
+      "family": "north",
+      "provenance": "ca-open"
+    },
+    "gpt-6.1-sol": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-6.1-terra": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-6-luna": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-5.6-sol": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-5.6-terra": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-5.6-luna": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gemini-3.8-flash-high": {
+      "family": "google",
+      "provenance": "us-hosted"
+    },
+    "claude-haiku-5-5": {
+      "family": "claude",
+      "provenance": "us-hosted"
+    }
+  },
+  "groups": {
+    "us-api": {
+      "families": [],
+      "models": [],
+      "provenance": [
+        "us-hosted"
+      ]
+    },
+    "private-open": {
+      "families": [],
+      "models": [
+        "gemma3:12b",
+        "gemma4:31b",
+        "gpt-oss:120b",
+        "muse-glimmer:30b"
+      ],
+      "provenance": []
+    },
+    "outside-private-open": {
+      "all_except": [
+        "private-open"
+      ]
+    },
+    "class-complex": {
+      "families": [],
+      "models": [
+        "claude-fable-5-1",
+        "gpt-6-astra",
+        "muse-wonder-1.0",
+        "gemini-4-argon-high",
+        "z-ai/glm-5.3-20260816"
+      ],
+      "provenance": []
+    },
+    "class-general": {
+      "families": [],
+      "models": [
+        "claude-opus-5-5",
+        "gpt-6.1-sol",
+        "gpt-5.6-sol"
+      ],
+      "provenance": []
+    },
+    "class-focused": {
+      "families": [],
+      "models": [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "gpt-6.1-terra",
+        "gpt-5.6-terra",
+        "gemini-3.8-flash-high",
+        "gemma4:31b"
+      ],
+      "provenance": []
+    },
+    "class-light": {
+      "families": [],
+      "models": [
+        "claude-haiku-5-5",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+        "gemma3:12b"
+      ],
+      "provenance": []
+    }
+  }
+}

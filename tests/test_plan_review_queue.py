@@ -293,6 +293,105 @@ def test_unreadable_file_list_is_incomplete_never_plan_reviewer(world):
 
 
 # --------------------------------------------------------------------------
+# Screenshots under docs/screenshots/ (plan 0252, porting talos plan 0062): a
+# plan's mark-done PR with its live-check screenshots is plan-only too.
+# --------------------------------------------------------------------------
+
+def test_plan_with_readme_and_screenshots_resolves_plan_reviewer_not_skipped(world):
+    repo, pr, sha = "operator/x", 101, "101" * 14
+    world.forge.set_pull(repo, pr, sha)
+    world.forge.set_files(repo, pr, [
+        {"filename": "plans/0101-x.md", "status": "modified"},
+        {"filename": "docs/README.md", "status": "modified"},
+        {"filename": "docs/screenshots/2026-11-19-0101/01-running.png", "status": "added"},
+        {"filename": "docs/screenshots/2026-11-19-0101/02-done.png", "status": "added"}])
+    paths, complete, _ = fpr.changed_paths_for_position(world.forge, repo, pr)
+    assert complete
+    assert fpr.reviewer_position(paths) == "plan_reviewer"
+
+    con = world.connect()
+    job_id = _enqueue(con, repo, pr, sha)
+    _claim_and_run(con, job_id)
+    state, reason, _ = _state_of(con, job_id)
+    assert state != "skipped", reason
+    assert state == "done" and "posted and verified" in reason
+    assert world.dispatch_count() == 1
+
+
+@pytest.mark.parametrize("non_screenshot_path", [
+    "docs/screenshots/x.svg",   # an SVG is XML a browser executes, not a raster
+    "docs/x.png",               # a PNG outside docs/screenshots/ is not covered
+])
+def test_non_screenshot_binary_resolves_code_reviewer_and_is_skipped(world, non_screenshot_path):
+    repo, pr, sha = "operator/x", 102, "102" * 14
+    world.forge.set_pull(repo, pr, sha)
+    world.forge.set_files(repo, pr, [
+        {"filename": "plans/0102-x.md", "status": "modified"},
+        {"filename": non_screenshot_path, "status": "added"}])
+    paths, complete, _ = fpr.changed_paths_for_position(world.forge, repo, pr)
+    assert complete
+    assert fpr.reviewer_position(paths) == "code_reviewer"
+
+    con = world.connect()
+    job_id = _enqueue(con, repo, pr, sha)
+    _claim_and_run(con, job_id)
+    state, reason, _ = _state_of(con, job_id)
+    assert state == "skipped" and "not a plan filing" in reason
+    assert world.dispatch_count() == 0
+
+
+def test_png_renamed_out_of_screenshots_is_judged_by_both_names_and_mixed(world):
+    # a PNG moved OUT of docs/screenshots/ into bin/ is judged by BOTH its new
+    # (code) and old (screenshot) name — mixed, not plan-only, because the new
+    # name alone is not a screenshot and the rename-pairing rule judges both.
+    world.forge.set_files("operator/x", 103, [
+        {"filename": "bin/fleet-thing.png", "previous_filename":
+         "docs/screenshots/x.png", "status": "renamed"}])
+    paths, complete, _ = fpr.changed_paths_for_position(world.forge, "operator/x", 103)
+    assert complete
+    assert fpr.reviewer_position(paths) == "code_reviewer"
+
+
+# The same table of paths as talos plan 0062's own tests
+# (`tests/test_reviewer_position_screenshots.py`, read from `~/agent` at
+# commit `2ded220`), written here as data rather than imported — talos is a
+# different repository with no installed package this one may depend on.
+_TALOS_0062_SCREENSHOT_PATHS_PASS = (
+    "docs/screenshots/2026-11-19-0055/01-running.png",
+    "docs/screenshots/a.JPG",
+    "docs/screenshots/a.jpeg",
+)
+_TALOS_0062_SCREENSHOT_PATHS_FAIL = (
+    "docs/screenshots/x.svg",
+    "docs/screenshots/x.gif",
+    "docs/x.png",
+    "plans/screenshots/x.png",
+    "docs/screenshots/.claude/x.png",
+    "docs/screenshots/x.png.py",
+    "Docs/screenshots/x.png",
+    "x.png",
+)
+
+
+@pytest.mark.parametrize("path", _TALOS_0062_SCREENSHOT_PATHS_PASS)
+def test_is_prose_path_agrees_with_talos_0062_on_passing_screenshots(path):
+    assert fpr._is_prose_path(path)
+    assert fpr.reviewer_position([path]) == "plan_reviewer"
+
+
+def test_is_prose_path_agrees_with_talos_0062_on_mixed_screenshot_pr():
+    paths = ["plans/0055-x.md", "docs/README.md",
+             "docs/screenshots/2026-11-19-0055/01-running.png"]
+    assert fpr.reviewer_position(paths) == "plan_reviewer"
+
+
+@pytest.mark.parametrize("path", _TALOS_0062_SCREENSHOT_PATHS_FAIL)
+def test_is_prose_path_agrees_with_talos_0062_on_failing_paths(path):
+    assert not fpr._is_prose_path(path)
+    assert fpr.reviewer_position(["plans/a.md", path]) == "code_reviewer"
+
+
+# --------------------------------------------------------------------------
 # Enqueue: idempotent on (repo, pr, head_sha), and the DB enforces it too.
 # --------------------------------------------------------------------------
 

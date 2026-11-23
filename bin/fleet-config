@@ -53,6 +53,14 @@ builtin `critical`, and the `default` layer may only be `critical`.
 `disabled`, and the `default` layer may only be `disabled`. It records intent
 only; granting intakebot write access is the hosttools reconciler's job.
 
+`main_tests_contexts` (plan 0227 D1) is the fourth: one or more `|`-separated
+commit-status context-name prefixes, read by `bin/fleet-watch` in place of
+the fleet-wide `main_tests_context_prefix` for that one repository — an
+override, never a join. Builtin is `None` (no row at all: the fleet-wide
+prefix alone decides), and `default_values` is the empty tuple, so the
+`default` layer is refused outright: `main_tests_context_prefix` is the only
+fleet-wide fallback, and a `default` row here would compete with it silently.
+
 The journal mode is WAL, set at every open (`connect`), not by a one-off
 pragma on the live file, for the same reason `bin/fleet-models` sets it: the
 lynceus API reads the same file this CLI writes.
@@ -444,6 +452,44 @@ SETTINGS = {
     },
 }
 
+MAIN_TESTS_CONTEXTS_MAX_PIECES = 8
+MAIN_TESTS_CONTEXTS_MAX_LEN = 100
+
+
+def _validate_main_tests_contexts(raw):
+    """One or more '|'-separated context-name prefixes (plan 0227 D1): the
+    repository's own replacement for `main_tests_context_prefix`, read by
+    `bin/fleet-watch`. Same refusals as `main_tests_context_prefix`'s single
+    string, applied to each piece, plus a cap on how many: a non-string, an
+    empty piece, a CR/LF, a piece over 100 characters, a duplicate, or more
+    than 8 pieces all refuse before any write. The largest value needed today
+    (plan 0227 handoff) is three prefixes of at most 21 characters."""
+    if not isinstance(raw, str):
+        raise ValueError("main_tests_contexts must be a string")
+    seen, parts = set(), []
+    for piece in raw.split("|"):
+        value = piece.strip()
+        if not value or "\n" in value or "\r" in value:
+            raise ValueError(
+                f"{piece!r} is not a non-empty single-line prefix")
+        if len(value) > MAIN_TESTS_CONTEXTS_MAX_LEN:
+            raise ValueError(
+                f"{value!r} is longer than {MAIN_TESTS_CONTEXTS_MAX_LEN} characters")
+        if value in seen:
+            raise ValueError(f"prefix {value!r} appears more than once")
+        seen.add(value)
+        parts.append(value)
+    if len(parts) > MAIN_TESTS_CONTEXTS_MAX_PIECES:
+        raise ValueError(f"main_tests_contexts allows at most "
+                         f"{MAIN_TESTS_CONTEXTS_MAX_PIECES} prefixes, got {len(parts)}")
+    return "|".join(parts)
+
+
+def parse_main_tests_contexts(value):
+    """The list of prefixes from a validated `main_tests_contexts` string."""
+    return value.split("|")
+
+
 def _validate_review_bar(raw):
     """One of high|medium|low (plan 0085). No fourth value and no `none`: a
     bar that blocks nothing would make APPROVE unconditional, and HIGH always
@@ -493,8 +539,261 @@ REPO_SETTINGS = {
     # disabled, so no one command makes intakebot write-capable in every repo.
     "intakebot_filing": {"validate": _validate_intakebot_filing, "builtin": "disabled",
                      "default_values": ("disabled",)},
+    # plan 0227 D1: which commit-status context prefixes count as the tests
+    # on THIS repository's main, replacing (not joining) the fleet-wide
+    # `main_tests_context_prefix` for it. Builtin is None (no row, no
+    # override: the fleet-wide prefix alone decides), and `default_values` is
+    # the empty tuple — the `default` layer is refused for every value, so
+    # `main_tests_context_prefix` stays the one fleet-wide fallback.
+    "main_tests_contexts": {"validate": _validate_main_tests_contexts,
+                            "builtin": None, "default_values": ()},
 }
 DEFAULT_REPO = "default"
+
+
+# --------------------------------------------------- subscription-scoped (0236)
+
+
+_QUOTA_MOD = None
+
+
+def _quota_module():
+    """bin/fleet-quota, lazily loaded by path — same idiom `lib` itself uses
+    above. Only its constants are read here (`MODEL_BUCKETS`,
+    `MODEL_LIMIT_WINDOW_OF`, `SUBSCRIPTION_MODEL_WINDOWS`): which window keys
+    are a MODEL's own limit, never a whole subscription's, is that file's
+    fact to state, not a second copy here to drift out of step."""
+    global _QUOTA_MOD
+    if _QUOTA_MOD is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "_fleet_quota_for_config", str(BIN / "fleet-quota"))
+        spec = importlib.util.spec_from_loader("_fleet_quota_for_config", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _QUOTA_MOD = mod
+    return _QUOTA_MOD
+
+
+SUBSCRIPTION_LABELS = ("claude", "codex", "gemini", "muse")
+
+
+def _forbidden_windows():
+    """Every window key that is a MODEL's own limit, never a whole
+    subscription's (plan 0236 D1) — `expected_windows` may name none of
+    these, on any subscription."""
+    quota = _quota_module()
+    return set(quota.MODEL_BUCKETS) | set(quota.MODEL_LIMIT_WINDOW_OF.values())
+
+
+def _validate_expected_windows(raw):
+    """A non-empty `|`-separated list of UsageBar quota keys (plan 0236 D1):
+    the windows a subscription must report for `fleet-quota qualify` to judge
+    it at all. No `3p-*` key (no runner spends one) and no model's own bucket
+    (`fable`, `argon-weekly`: those belong only to the runners of that model,
+    D2) — both refused before any write, like every duplicate."""
+    if not isinstance(raw, str):
+        raise ValueError("expected_windows must be a string")
+    forbidden = _forbidden_windows()
+    seen, parts = set(), []
+    for piece in raw.split("|"):
+        value = piece.strip()
+        if not value or "\n" in value or "\r" in value:
+            raise ValueError(f"{piece!r} is not a non-empty single-line window key")
+        if value.startswith("3p-"):
+            raise ValueError(f"{value!r} is a 3p-* quota: no runner spends it")
+        if value in forbidden:
+            raise ValueError(
+                f"{value!r} is a model's own bucket, not a subscription window")
+        if value in seen:
+            raise ValueError(f"window {value!r} appears more than once")
+        seen.add(value)
+        parts.append(value)
+    if not parts:
+        raise ValueError("expected_windows may not be empty")
+    return "|".join(parts)
+
+
+def parse_expected_windows(value):
+    return value.split("|")
+
+
+def _validate_auto_use_limit_percent(raw):
+    """An integer 1..100 (plan 0236 D1): the percent a subscription's own
+    windows are held to by default. No bool, no float string, no sign —
+    the same refusals as every other integer key here."""
+    if isinstance(raw, bool):
+        raise ValueError("auto_use_limit_percent must be an integer, not a bool")
+    if isinstance(raw, int):
+        value = raw
+    else:
+        s = str(raw).strip()
+        if not s or not (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            raise ValueError(f"{raw!r} is not an integer")
+        value = int(s)
+    if not 1 <= value <= 100:
+        raise ValueError(f"auto_use_limit_percent must be between 1 and 100, got {value}")
+    return value
+
+
+def _validate_model_use_limit_percent(raw):
+    """A `|`-separated list of `<bucket>=<percent>` (plan 0236 D1, amended
+    2026-11-17): shape only — WHICH buckets this subscription may name is
+    checked separately (`_check_subscription_value`), since a plain
+    `validate(raw)` never sees which subscription it is being set for."""
+    if not isinstance(raw, str):
+        raise ValueError("model_use_limit_percent must be a string")
+    if raw.strip() == "":
+        return ""
+    seen, parts = set(), []
+    for piece in raw.split("|"):
+        bucket, eq, pct = (x.strip() for x in piece.partition("="))
+        if not eq or not bucket:
+            raise ValueError(f"{piece.strip()!r} is not '<bucket>=<percent>'")
+        if bucket in seen:
+            raise ValueError(f"bucket {bucket!r} appears more than once")
+        if not (pct.isascii() and pct.isdigit()):
+            raise ValueError(f"{pct!r} is not an integer")
+        n = int(pct)
+        if not 1 <= n <= 100:
+            raise ValueError(
+                f"model_use_limit_percent for {bucket!r} must be between 1 and "
+                f"100, got {n}")
+        seen.add(bucket)
+        parts.append(f"{bucket}={n}")
+    return "|".join(parts)
+
+
+def parse_model_use_limit_percent(value):
+    if not value:
+        return {}
+    return {k: int(v) for k, v in (p.split("=") for p in value.split("|"))}
+
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_RESET_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+
+
+def _validate_reset_schedule(raw):
+    """A `|`-separated list of `<window>=<weekday> HH:MM <IANA zone>` (plan
+    0236 D1): the owner's override of a subscription's known weekly resets.
+    A stored empty string means the same as unset — `resolve_subscription_setting`
+    falls back to the builtin default for it, never to no schedule at all."""
+    if not isinstance(raw, str):
+        raise ValueError("reset_schedule must be a string")
+    if raw.strip() == "":
+        return ""
+    is_weekly_type = _quota_module().is_weekly_type
+    seen, parts = set(), []
+    for piece in raw.split("|"):
+        window, eq, rest = (x.strip() for x in piece.partition("="))
+        if not eq or not window:
+            raise ValueError(
+                f"{piece.strip()!r} is not '<window>=<weekday> HH:MM <zone>'")
+        if not is_weekly_type(window):
+            raise ValueError(
+                f"{window!r} is not a weekly-type window (`weekly` or "
+                f"ending in `-weekly`): `_next_reset` never reads any other key")
+        bits = rest.split()
+        if len(bits) != 3:
+            raise ValueError(f"{rest!r} is not '<weekday> HH:MM <zone>'")
+        weekday, time_s, zone = bits
+        if weekday not in _WEEKDAYS:
+            raise ValueError(f"{weekday!r} is not a weekday name ({list(_WEEKDAYS)})")
+        if not _RESET_TIME_RE.fullmatch(time_s):
+            raise ValueError(f"{time_s!r} is not HH:MM")
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(zone)
+        except Exception as e:
+            raise ValueError(f"{zone!r} is not a known IANA zone ({e})") from None
+        if window in seen:
+            raise ValueError(f"window {window!r} appears more than once")
+        seen.add(window)
+        parts.append(f"{window}={weekday} {time_s} {zone}")
+    return "|".join(parts)
+
+
+def parse_reset_schedule(value):
+    if not value:
+        return {}
+    out = {}
+    for piece in value.split("|"):
+        window, rest = piece.split("=", 1)
+        weekday, time_s, zone = rest.split()
+        out[window] = (weekday, time_s, zone)
+    return out
+
+
+# Measured 2026-11-16 03:39Z (UsageBar `latest.json`), each account's own
+# reported quota keys minus `3p-*` and minus its model buckets (D1): claude
+# has no `session` today, so its default must not name one.
+_EXPECTED_WINDOWS_DEFAULT = {
+    "claude": "weekly",
+    "codex": "session|weekly",
+    "gemini": "session|weekly",
+    "muse": "session|weekly",
+}
+# The owner's known weekly resets, as of 2026-11-03 (plan 0236 D1) — a
+# correction belongs in configuration (`set ... --subscription`), never here.
+_RESET_SCHEDULE_DEFAULT = {
+    "claude": "weekly=Tuesday 11:00 America/New_York",
+    "gemini": "weekly=Wednesday 17:37 America/New_York",
+    "muse": "weekly=Sunday 18:00 America/New_York",
+    "codex": "weekly=Wednesday 20:47 America/New_York",
+}
+
+# The third scope (plan 0236 D1), beside SETTINGS and REPO_SETTINGS: one
+# subscription's own quota policy, addressed by `--subscription <label>`
+# rather than `--repo`. `default` here is per-label (a dict) for the two keys
+# whose builtin value differs by account; the other two share one scalar.
+SUBSCRIPTION_SETTINGS = {
+    "auto_use_limit_percent": {
+        "validate": _validate_auto_use_limit_percent, "default": 80},
+    "expected_windows": {
+        "validate": _validate_expected_windows, "default": _EXPECTED_WINDOWS_DEFAULT},
+    # Amended 2026-11-17: a model may roll off Auto earlier than its whole
+    # subscription. Empty means no override — every window, including the
+    # runner's own bucket, is held to `auto_use_limit_percent`.
+    "model_use_limit_percent": {
+        "validate": _validate_model_use_limit_percent, "default": ""},
+    "reset_schedule": {
+        "validate": _validate_reset_schedule, "default": _RESET_SCHEDULE_DEFAULT},
+}
+
+
+def _check_subscription(label):
+    if label not in SUBSCRIPTION_LABELS:
+        raise ValueError(
+            f"{label!r} is not a known subscription (known: {list(SUBSCRIPTION_LABELS)})")
+
+
+def _check_subscription_key(key):
+    if key not in SUBSCRIPTION_SETTINGS:
+        raise UnknownSetting(
+            f"{key!r} is not a subscription-scoped setting "
+            f"(known: {sorted(SUBSCRIPTION_SETTINGS)})")
+
+
+def _check_subscription_value(key, subscription, value):
+    """Refuse a `model_use_limit_percent` bucket that is not THIS
+    subscription's own model bucket (plan 0236 D1) — a subscription window
+    (`weekly`), a `3p-*` key, another account's bucket, and a bucket named
+    twice are all already refused by `_validate_model_use_limit_percent`
+    itself; this is the one check that needs to know WHICH subscription."""
+    if key != "model_use_limit_percent" or not value:
+        return
+    own = _quota_module().SUBSCRIPTION_MODEL_WINDOWS.get(subscription, ())
+    for bucket in parse_model_use_limit_percent(value):
+        if bucket not in own:
+            raise ValueError(
+                f"{bucket!r} is not one of {subscription}'s own model buckets "
+                f"({list(own)})")
+
+
+def _subscription_default(key, subscription):
+    default = SUBSCRIPTION_SETTINGS[key]["default"]
+    return default.get(subscription, "") if isinstance(default, dict) else default
+
 
 # The `detail` keys of a `fleet-setting-changed` event, and nothing else —
 # pinned by a test the way `repo-model-changed`'s EVENT_DETAIL_KEYS are.
@@ -503,6 +802,9 @@ DEFAULT_REPO = "default"
 EVENT_DETAIL_KEYS = ("key", "old", "new")
 # A repo-scoped change (plan 0085) adds `repo`; `new` is None for an unset.
 REPO_EVENT_DETAIL_KEYS = ("key", "repo", "old", "new")
+# A subscription-scoped change (plan 0236) adds `subscription`, the same way;
+# `new` is None for an unset.
+SUBSCRIPTION_EVENT_DETAIL_KEYS = ("key", "subscription", "old", "new")
 EVENT_TYPE = "fleet-setting-changed"
 
 SCHEMA = """
@@ -540,6 +842,25 @@ CREATE TABLE IF NOT EXISTS repo_setting_change (
   actor       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS repo_setting_change_key ON repo_setting_change(repo, key, changed_at);
+
+CREATE TABLE IF NOT EXISTS subscription_setting (
+  subscription TEXT NOT NULL,
+  key          TEXT NOT NULL,
+  value        TEXT NOT NULL,
+  changed_at   TEXT NOT NULL,
+  PRIMARY KEY (subscription, key)
+);
+
+CREATE TABLE IF NOT EXISTS subscription_setting_change (
+  subscription TEXT NOT NULL,
+  key          TEXT NOT NULL,
+  old          TEXT,                       -- NULL on first write
+  new          TEXT,                       -- NULL means unset
+  changed_at   TEXT NOT NULL,
+  actor        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS subscription_setting_change_key
+  ON subscription_setting_change(subscription, key, changed_at);
 """
 
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -676,9 +997,24 @@ def _check_repo_key(key):
 
 
 def _check_layer_value(key, repo, value):
-    """Refuse a value the `default` layer may not hold (plan 0105)."""
+    """Refuse a value the `default` layer may not hold (plan 0105, plan 0227
+    D1). `default_values` ABSENT means no restriction (review_bar); PRESENT —
+    even an empty tuple — means the `default` layer is checked against it, so
+    `main_tests_contexts`'s empty tuple refuses every value, not just some:
+    `main_tests_context_prefix` is the one fleet-wide fallback, and a
+    `default` row here would give every repository without an override a
+    second, competing source for it."""
+    if repo != DEFAULT_REPO:
+        return
     allowed = REPO_SETTINGS[key].get("default_values")
-    if repo == DEFAULT_REPO and allowed and value not in allowed:
+    if allowed is None:
+        return
+    if not allowed:
+        raise ValueError(
+            f"{key} refuses the {DEFAULT_REPO!r} layer: "
+            "main_tests_context_prefix is the fleet-wide prefix a repository "
+            "with no override of its own already falls back to")
+    if value not in allowed:
         raise ValueError(f"the {DEFAULT_REPO!r} layer of {key} may only be "
                          f"{list(allowed)}, got {value!r}")
 
@@ -770,6 +1106,102 @@ def resolve_repo_setting(key, repo, db_path=None):
     return REPO_SETTINGS[key]["builtin"], "builtin", "builtin", None
 
 
+def _write_subscription_change(con, key, subscription, old, new, actor):
+    now = _now()
+    if new is None:
+        con.execute("DELETE FROM subscription_setting WHERE subscription=? AND key=?",
+                    (subscription, key))
+    else:
+        con.execute(
+            "INSERT INTO subscription_setting (subscription, key, value, changed_at) "
+            "VALUES (?,?,?,?) ON CONFLICT(subscription, key) DO UPDATE SET "
+            "value=excluded.value, changed_at=excluded.changed_at",
+            (subscription, key, new, now))
+    con.execute(
+        "INSERT INTO subscription_setting_change (subscription, key, old, new, "
+        "changed_at, actor) VALUES (?,?,?,?,?,?)",
+        (subscription, key, old, new, now, actor))
+    try:
+        _emit_event(con, actor, {"key": key, "subscription": subscription,
+                                 "old": old, "new": new})
+    except Exception:
+        con.rollback()
+        raise
+    con.commit()
+
+
+def _subscription_row(con, key, subscription):
+    row = con.execute(
+        "SELECT value FROM subscription_setting WHERE subscription=? AND key=?",
+        (subscription, key)).fetchone()
+    return row[0] if row else None
+
+
+def set_subscription_value(con, key, subscription, raw_value, actor="cli:unknown"):
+    """(changed, new_value). Refused before any write on an unknown key, an
+    unknown subscription label, or an invalid value; a set to the value in
+    force is a no-op — same shape as `set_repo_value` (plan 0236 D1)."""
+    _check_subscription_key(key)
+    _check_subscription(subscription)
+    new_value = SUBSCRIPTION_SETTINGS[key]["validate"](raw_value)
+    _check_subscription_value(key, subscription, new_value)
+    old = _subscription_row(con, key, subscription)
+    if old == str(new_value):
+        return False, new_value
+    _write_subscription_change(con, key, subscription, old, str(new_value), actor)
+    return True, new_value
+
+
+def unset_subscription_value(con, key, subscription, actor="cli:unknown"):
+    """True if an override was removed. Unlike a repo key's `default` layer,
+    every subscription label may be unset — it just returns to the builtin
+    default for that key and label."""
+    _check_subscription_key(key)
+    _check_subscription(subscription)
+    old = _subscription_row(con, key, subscription)
+    if old is None:
+        return False
+    _write_subscription_change(con, key, subscription, old, None, actor)
+    return True
+
+
+def resolve_subscription_setting(key, subscription, db_path=None):
+    """(value, source, changed_at) for a subscription-scoped key. STRICT, like
+    `resolve_repo_setting`: a database that is missing, locked past the
+    timeout, or holds an invalid row raises ReadFailed — `fleet-quota qualify`
+    reads that as 'cannot judge', never as the builtin default (plan 0236 D3)."""
+    _check_subscription_key(key)
+    _check_subscription(subscription)
+    path = db_path or DB
+    if not os.path.exists(path):
+        raise ReadFailed(f"{path} does not exist")
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            row = con.execute(
+                "SELECT value, changed_at FROM subscription_setting "
+                "WHERE subscription=? AND key=?", (subscription, key)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise ReadFailed(
+            f"could not read subscription_setting in {path}: {e}") from None
+    if row is None:
+        return _subscription_default(key, subscription), "builtin", None
+    try:
+        value = SUBSCRIPTION_SETTINGS[key]["validate"](row[0])
+        _check_subscription_value(key, subscription, value)
+    except ValueError as e:
+        raise ReadFailed(
+            f"stored {key} for {subscription!r} is invalid: {e}") from None
+    # A stored empty value means "no override" (every `validate` that accepts
+    # one says so), so it resolves to the builtin default — never to nothing,
+    # which for `reset_schedule` would silently drop the owner's known resets.
+    if value == "":
+        value = _subscription_default(key, subscription)
+    return value, "subscription_setting", row[1]
+
+
 def resolve_setting(key, fallback, fallback_source, db_path=None):
     """(value, source, changed_at). Tier 1: the `fleet_setting` row in an
     existing, readable database, opened READ-ONLY (this CLI is the one
@@ -792,7 +1224,14 @@ def resolve_setting(key, fallback, fallback_source, db_path=None):
                     (key,)).fetchone()
             finally:
                 con.close()
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
+            # Not just OperationalError (locked/missing): a database file
+            # whose content is corrupt raises DatabaseError on the very
+            # same query, and the docstring's "absent, locked, or lacks
+            # the table" is meant to cover that too — this reader has no
+            # second attempt to make, only a fallback to give (review of
+            # plan 0227: an unprotected caller of this function must never
+            # see an exception where its own contract promises a fallback).
             row = None
         if row is not None:
             try:
@@ -832,7 +1271,7 @@ def replay_events(rows):
     for detail_json in rows:
         try:
             d = json.loads(detail_json)
-            if "repo" in d:              # repo-scoped (plan 0085): not ours
+            if "repo" in d or "subscription" in d:   # not ours (plan 0085, 0236)
                 continue
             key, new = d["key"], d.get("new")
             if key not in SETTINGS or not isinstance(new, str) or not new:
@@ -868,6 +1307,13 @@ def _is_repo_scoped(detail_json):
         return False
 
 
+def _is_subscription_scoped(detail_json):
+    try:
+        return "subscription" in json.loads(detail_json)
+    except (ValueError, TypeError):
+        return False
+
+
 def reconstruct_fleet_setting(con, ledger_complete=True):
     """Rebuild `fleet_setting` from the ledger's `fleet-setting-changed`
     events, as `fleet-collect` has ingested them into the `event` table of
@@ -887,7 +1333,8 @@ def reconstruct_fleet_setting(con, ledger_complete=True):
     adopted this file must still fall through to the CLI's own env/default
     fallback, not read an empty table as 'configured to nothing'),
     "reconstructed", "refused", or "compared"."""
-    rows = [r for r in _ledger_rows(con) if not _is_repo_scoped(r[0])]
+    rows = [r for r in _ledger_rows(con)
+            if not _is_repo_scoped(r[0]) and not _is_subscription_scoped(r[0])]
     report = {"action": "none", "events": len(rows), "rows": 0, "skipped": 0,
               "differs": [], "ledger_only": [], "table_only": []}
     if not rows:
@@ -995,6 +1442,114 @@ def reconstruct_repo_setting(con, ledger_complete=True):
     return report
 
 
+def replay_subscription_events(rows):
+    """Fold subscription-scoped `fleet-setting-changed` events, in ledger
+    order, into `{(subscription, key): value}` — same shape as
+    `replay_repo_events` (plan 0236 D1). `new: null` is a delete."""
+    state, skipped = {}, 0
+    for detail_json in rows:
+        try:
+            d = json.loads(detail_json)
+            if "subscription" not in d:
+                continue
+            subscription, key, new = d["subscription"], d["key"], d.get("new")
+            _check_subscription(subscription)
+            _check_subscription_key(key)
+            if new is not None:
+                if not isinstance(new, str):
+                    raise ValueError
+                value = SUBSCRIPTION_SETTINGS[key]["validate"](new)
+                _check_subscription_value(key, subscription, value)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        if new is None:
+            state.pop((subscription, key), None)
+        else:
+            state[(subscription, key)] = new
+    return state, skipped
+
+
+def reconstruct_subscription_setting(con, ledger_complete=True):
+    """Rebuild `subscription_setting` from the ledger (plan 0236 D1), never
+    from `subscription_setting_change`. Same rules as
+    `reconstruct_repo_setting`: written only into an absent or empty table, a
+    surviving table is compared and reported, an incomplete ledger refuses."""
+    rows = [r for r in _ledger_rows(con) if _is_subscription_scoped(r[0])]
+    report = {"action": "none", "events": len(rows), "rows": 0, "skipped": 0,
+              "differs": [], "ledger_only": [], "table_only": []}
+    if not rows:
+        return report
+    state, skipped = replay_subscription_events(r[0] for r in rows)
+    report["skipped"] = skipped
+    try:
+        existing = {(r[0], r[1]): r[2] for r in con.execute(
+            "SELECT subscription, key, value FROM subscription_setting")}
+    except sqlite3.OperationalError:
+        existing = None
+
+    if not existing:
+        if not ledger_complete:
+            report["action"] = "refused"
+            return report
+        con.executescript(SCHEMA)
+        now = _now()
+        con.executemany(
+            "INSERT INTO subscription_setting (subscription, key, value, changed_at) "
+            "VALUES (?,?,?,?)", [(s, k, v, now) for (s, k), v in sorted(state.items())])
+        con.commit()
+        if state:
+            report["action"] = "reconstructed"
+            report["rows"] = len(state)
+        return report
+
+    report["action"] = "compared"
+    for sk, value in sorted(state.items()):
+        have = existing.get(sk)
+        if have is None:
+            report["ledger_only"].append((sk, value))
+        elif have != value:
+            report["differs"].append((sk, have, value))
+    report["table_only"] = sorted(set(existing) - set(state))
+    return report
+
+
+def describe_subscription_reconstruction(report, limit=10):
+    action = report["action"]
+    if action == "none":
+        return []
+    lines = []
+    if action == "reconstructed":
+        lines.append(f"subscription_setting: was absent — reconstructed "
+                     f"{report['rows']} row(s) from {report['events']} "
+                     "subscription-scoped event(s)")
+    elif action == "refused":
+        lines.append("subscription_setting: absent but NOT reconstructed — an "
+                     "events file failed to ingest, so the ledger is incomplete")
+    elif action == "compared":
+        for (subscription, key), have, want in report["differs"][:limit]:
+            lines.append(f"subscription_setting: ledger disagrees on "
+                         f"{subscription} {key}: table has {have!r}, ledger says "
+                         f"{want!r} — table left unchanged")
+        for (subscription, key), value in report["ledger_only"][:limit]:
+            lines.append(f"subscription_setting: ledger names {subscription} "
+                         f"{key} = {value!r}, table has no such row — table "
+                         "left unchanged")
+        n = len(report["differs"]) + len(report["ledger_only"])
+        if n > limit:
+            lines.append(f"subscription_setting: ... and {n - limit} more "
+                         "disagreement(s)")
+        if report["table_only"]:
+            lines.append(f"subscription_setting: {len(report['table_only'])} "
+                         "row(s) have no ledger event — covered by the "
+                         "snapshot only")
+    if report["skipped"]:
+        lines.append(f"subscription_setting: {report['skipped']} "
+                     "subscription-scoped event(s) could not be read and "
+                     "were skipped")
+    return lines
+
+
 def describe_repo_reconstruction(report, limit=10):
     action = report["action"]
     if action == "none":
@@ -1069,34 +1624,51 @@ def cmd_list(con, args):
     repo_rows = con.execute(
         "SELECT repo, key, value, changed_at FROM repo_setting ORDER BY key, repo"
     ).fetchall()
-    if not rows and not repo_rows:
+    subscription_rows = con.execute(
+        "SELECT subscription, key, value, changed_at FROM subscription_setting "
+        "ORDER BY key, subscription").fetchall()
+    if not rows and not repo_rows and not subscription_rows:
         print("no fleet_setting rows")
         return 0
     for key, value, changed_at in rows:
         print(f"{key:16} {value:8} changed {changed_at}")
     for repo, key, value, changed_at in repo_rows:
         print(f"{key:16} {value:8} changed {changed_at}  repo {repo}")
+    for subscription, key, value, changed_at in subscription_rows:
+        print(f"{key:16} {value:8} changed {changed_at}  subscription {subscription}")
     return 0
 
 
-def _scope_error(key, repo):
-    """Why (key, repo) is the wrong scope, or None. The two scopes never mix
-    (plan 0085 D1): a repo key needs --repo, a fleet key refuses it."""
+def _scope_error(key, repo, subscription=None):
+    """Why (key, repo, subscription) is the wrong scope, or None. The three
+    scopes never mix (plan 0085 D1, plan 0236 D1): a repo key needs --repo, a
+    subscription key needs --subscription, a fleet key refuses both."""
     if key in REPO_SETTINGS:
+        if subscription:
+            return f"{key} is repo-scoped: --subscription is not accepted"
         if not repo:
             return f"{key} is repo-scoped: --repo <owner/repo|{DEFAULT_REPO}> is required"
+    elif key in SUBSCRIPTION_SETTINGS:
+        if repo:
+            return f"{key} is subscription-scoped: --repo is not accepted"
+        if not subscription:
+            return (f"{key} is subscription-scoped: --subscription "
+                    f"<{'|'.join(SUBSCRIPTION_LABELS)}> is required")
     elif key in SETTINGS:
         if repo:
             return f"{key} is fleet-scoped: --repo is not accepted"
+        if subscription:
+            return f"{key} is fleet-scoped: --subscription is not accepted"
     else:
         return (f"{key!r} is not a known setting "
-                f"(known: {sorted(SETTINGS) + sorted(REPO_SETTINGS)})")
+                f"(known: {sorted(SETTINGS) + sorted(REPO_SETTINGS) + sorted(SUBSCRIPTION_SETTINGS)})")
     return None
 
 
 def cmd_show(args):
     args.repo = getattr(args, "repo", None)
-    err = _scope_error(args.key, args.repo)
+    args.subscription = getattr(args, "subscription", None)
+    err = _scope_error(args.key, args.repo, args.subscription)
     if err:
         print(f"fleet-config: {err}", file=sys.stderr)
         return 1
@@ -1113,7 +1685,24 @@ def cmd_show(args):
                               "changed_at": changed_at}))
         else:
             suffix = f" (changed {changed_at})" if changed_at else ""
-            print(f"{args.key} = {value}  [{layer}]{suffix}")
+            shown = "unset" if value is None else value
+            print(f"{args.key} = {shown}  [{layer}]{suffix}")
+        return 0
+    if args.key in SUBSCRIPTION_SETTINGS:
+        try:
+            value, source, changed_at = resolve_subscription_setting(
+                args.key, args.subscription)
+        except (ValueError, ReadFailed) as e:
+            print(f"fleet-config: {e}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"key": args.key, "subscription": args.subscription,
+                              "value": value, "source": source,
+                              "changed_at": changed_at}))
+        else:
+            suffix = f" (changed {changed_at})" if changed_at else ""
+            shown = "unset" if value in (None, "") else value
+            print(f"{args.key} = {shown}  [{source}]{suffix}")
         return 0
     fallback, fallback_source = _env_fallback(args.key)
     value, source, changed_at = resolve_setting(args.key, fallback, fallback_source)
@@ -1133,6 +1722,10 @@ def cmd_set(con, args):
             changed, value = set_repo_value(con, args.key, args.repo, args.value,
                                             actor=_actor(args))
             where = f" (repo {args.repo})"
+        elif args.key in SUBSCRIPTION_SETTINGS:
+            changed, value = set_subscription_value(
+                con, args.key, args.subscription, args.value, actor=_actor(args))
+            where = f" (subscription {args.subscription})"
         else:
             changed, value = set_value(con, args.key, args.value, actor=_actor(args),
                                        source=args.source)
@@ -1147,11 +1740,17 @@ def cmd_set(con, args):
 
 def cmd_unset(con, args):
     try:
-        removed = unset_repo_value(con, args.key, args.repo, actor=_actor(args))
+        if args.key in SUBSCRIPTION_SETTINGS:
+            removed = unset_subscription_value(con, args.key, args.subscription,
+                                               actor=_actor(args))
+            where = f"subscription {args.subscription}"
+        else:
+            removed = unset_repo_value(con, args.key, args.repo, actor=_actor(args))
+            where = f"repo {args.repo}"
     except (UnknownSetting, ValueError, LedgerAppendFailed) as e:
         print(f"fleet-config: {e}", file=sys.stderr)
         return 1
-    print(f"{'unset' if removed else 'unchanged'}: {args.key} (repo {args.repo})")
+    print(f"{'unset' if removed else 'unchanged'}: {args.key} ({where})")
     return 0
 
 
@@ -1165,6 +1764,7 @@ def build_parser():
     p = sub.add_parser("get")
     p.add_argument("key")
     p.add_argument("--repo")
+    p.add_argument("--subscription")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_show, needs_con=False)
 
@@ -1172,6 +1772,7 @@ def build_parser():
     p.add_argument("key")
     p.add_argument("value")
     p.add_argument("--repo")
+    p.add_argument("--subscription")
     p.add_argument("--actor")
     p.add_argument("--source", default="fleet-config")
     p.set_defaults(func=cmd_set, needs_con=True)
@@ -1179,6 +1780,7 @@ def build_parser():
     p = sub.add_parser("unset")
     p.add_argument("key")
     p.add_argument("--repo")
+    p.add_argument("--subscription")
     p.add_argument("--actor")
     p.set_defaults(func=cmd_unset, needs_con=True)
 
@@ -1192,8 +1794,9 @@ def main(argv=None):
     if args.cmd in ("set", "unset"):
         # Scope is checked before connecting: `connect` creates the schema, and
         # a refused command must leave the database as it found it.
-        err = _scope_error(args.key, args.repo)
-        if err is None and args.cmd == "unset" and args.key not in REPO_SETTINGS:
+        err = _scope_error(args.key, args.repo, args.subscription)
+        if (err is None and args.cmd == "unset"
+                and args.key not in REPO_SETTINGS and args.key not in SUBSCRIPTION_SETTINGS):
             err = f"{args.key} is fleet-scoped: there is nothing to unset"
         if err is None and args.key in REPO_SETTINGS:
             try:
@@ -1203,6 +1806,15 @@ def main(argv=None):
                                        REPO_SETTINGS[args.key]["validate"](args.value))
                 elif args.repo == DEFAULT_REPO:
                     raise ValueError(f"the {DEFAULT_REPO!r} layer cannot be unset")
+            except ValueError as e:
+                err = str(e)
+        if err is None and args.key in SUBSCRIPTION_SETTINGS:
+            try:
+                _check_subscription(args.subscription)
+                if args.cmd == "set":
+                    _check_subscription_value(
+                        args.key, args.subscription,
+                        SUBSCRIPTION_SETTINGS[args.key]["validate"](args.value))
             except ValueError as e:
                 err = str(e)
         if err:

@@ -72,6 +72,7 @@ implementation and passed.
 | a lane PR whose meeting passed (`run.outcome` `ran`, at least one test, every test `pass`) | `success` | `met: N passed` |
 | a lane PR whose meeting recorded anything else (failure, error, skip, timeout, collection error, zero tests, refusal) | `failure` | the counts or the outcome |
 | a PR with no tests marker (no `agent/tests/` branch, no `Tests-for:` line, no changed file under `tests/lane/`) | `success` | `not a lane pull request` |
+| a hand-filed tests PR (plan 0249 D1): the only marker is a changed file, every changed file a plain change under `tests/lane/` with none elsewhere, no `Tests-for:` line and no `Plan:` line | `success` | `not a lane: hand-filed tests PR, owner merge` |
 
 **Absent** is a state. No status is posted for a lane with no findings document
 at its current head, whose implementation is open or merged at another head,
@@ -80,6 +81,35 @@ once per pass with its path); and none for a PR with a tests marker that
 `fleet-meet`'s `lane_problem` refuses. A missing required status blocks the
 merge; `pending` would instead stop the review the meeting itself waits on
 (ADR-0002 §2), and `failure` for an unread lane would never clear.
+
+**A long absence pages (plan 0249 D2).** An open PR whose `eunomia/meeting`
+stays absent — one of the reasons above — for longer than
+`FLEET_DEPS_MEETING_ABSENT_PAGE_H` (default 6 hours; 0 disables) pages the
+owner once per episode, naming the repository, PR number, reason and the
+time it started. The clock never runs while the lane is only waiting on its
+implementation PR: neither before that PR opens nor while it is still open
+for review. It starts once the implementation PR has been seen open and is
+then gone — merged or closed — or at once for a reason that is not a wait at
+all (a marker naming no plan id, a refused lane shape, an unreadable findings
+document). A later status, or the PR closing, ends the episode.
+
+`bin/fleet-merge` is this context's one reader: check `t5 meeting` (plan
+0228 D4, check 7's rule reused, amended by plan 0249 D1b) requires the latest
+`eunomia/meeting` status on a `tests` PR's head to be `success`, created by
+the `agent_merger` account, *and* carry a description starting `met:` — the
+one `_lane_result` writes for a real meeting result — where `main`'s own
+required-contexts check (check 8, issue #1249) asks only for `success` from
+any account. The forge and Minos show the latest status whoever posted it;
+mergebot accepts only the merger's own, and only when it actually says a lane
+met its implementation: D1's `success` and today's `not a lane pull request`
+both say only that a PR is not a lane, never that any lane met anything, and
+a status outlives a body edit at the same head (rev2bot's H1 sequence, reviewed
+on #1634). This is deliberate, not a gap still to close — any account with
+write access can post any context, so a `success` from elsewhere certifies
+nothing. Since `fleet-deps` posts `eunomia/meeting` only on a change from its
+own last status on that head (above), it never posts over a later status
+from another account, and such a head stays refused at check `t5 meeting`
+until it moves.
 
 The token commands (`FLEET_DEPS_TOKEN_CMD`, `FLEET_MERGE_TOKEN_CMD`) run through
 `sh -c`, so a command with arguments works.

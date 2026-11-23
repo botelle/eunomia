@@ -43,6 +43,18 @@ own `SCHEMA` constant:
 - `bin/fleet-plan-review` — `plan_review_job`, `plan_review_job_change` (plan
   0188): the durable queue for a plan-filing PR's review, keyed by (repo, pr,
   head_sha), and its history;
+- `bin/fleet-followups` — `followup_item` (plan 0241, PK `(repo, issue,
+  item_key)`: a triage finding's severity, verdict and evidence, with a
+  `current` flag so a finding a later triage drops is never acted on again),
+  `followup_issue` (PK `(repo, issue)`: the pull request it reviews and its
+  `open`/`closed` forge state), `followup_decision` (PK `(repo, issue)`: the
+  CURRENT decision — `decision`/`source`/`source_ref`/`decided_at`,
+  `acted_at` null until carried out, `act_attempts`) and
+  `followup_decision_change` (the append-only history, UNIQUE on `(source,
+  source_ref)` — a decision's identity is the EVENT, never the row's prior
+  state). `bin/fleet-depsd`'s `/api/v1/followups*` routes (`docs/depsd.md`)
+  read and write these same four tables through `bin/fleet-followups`'s own
+  functions, never a restated query;
 - `bin/fleet-collect` — its derived tables, under `PRAGMA user_version`; it
   rebuilds them itself on every sweep, and `fleet-db-migrate` never touches them;
 - `bin/mopsus` — `review_probe` and `resume_request`, created inline at write
@@ -52,8 +64,9 @@ own `SCHEMA` constant:
 Only a write path used to create a table, so a strict reader on a host that had
 never written there refused the store (`no such table: repo_setting`, 2026-09-28).
 `bin/fleet-db-migrate` closes that: it applies the `SCHEMA` of `fleet-config`,
-`fleet-models`, `fleet-reviews`, `fleet-lane` and `fleet-depsd` (and
-`fleet-reviews`'s `_migrate`) in one connection, prints `ok <owner> (<n> tables)`
+`fleet-models`, `fleet-reviews`, `fleet-lane`, `fleet-depsd`,
+`fleet-plan-review` and `fleet-followups` (and `fleet-reviews`'s `_migrate`)
+in one connection, prints `ok <owner> (<n> tables)`
 or `FAILED <owner>: <error>`, and exits 0 only if every owner succeeded.
 `--dry-run` lists what would be created. Additive DDL only; `FLEET_DB` is respected.
 
@@ -175,16 +188,18 @@ missing price or a missing usage record excluded from the total.
 |---|---|---|---|
 | derived | `session`, `turn`, `tool_use`, `ingest`, `event`, `dispatch_phase` | `bin/fleet-collect`, from transcripts/ledger/run logs | **No** — dropped and rebuilt from source (see `SCHEMA_VERSION` below) |
 | derived from a source that prunes | `ci_task`, `ci_log`, `ci_sync` | `bin/fleet-collect` (through `bin/fleet-ci`), from Forgejo's task list and cihost's `actions_log` | **Yes** — deliberately absent from the drop tuple; see "CI results" below |
-| durable | `review`, `model_price`, `repo_model`, `repo_model_change`, `fleet_setting`, `fleet_setting_change`, `repo_setting`, `repo_setting_change`, `lane_run` | `bin/fleet-reviews`, `bin/fleet-models`, `bin/fleet-config`, `bin/fleet-lane` | **Yes** — `fleet-collect` never names them, so its `DROP TABLE` sweep cannot reach them |
+| derived, additive | `pull_request`, `pull_request_sync` | `bin/fleet-collect` (through `bin/fleet-pulls`), from Forgejo's cross-repository pull-request search | **Yes** — absent from the drop tuple; adding them needed no bump either (`CREATE TABLE IF NOT EXISTS`), so there is no reason to ever drop them on one — see "Pull requests" below |
+| durable | `review`, `model_price`, `repo_model`, `repo_model_change`, `fleet_setting`, `fleet_setting_change`, `repo_setting`, `repo_setting_change`, `lane_run`, `seat_access`, `seat_access_change`, `followup_item`, `followup_issue`, `followup_decision`, `followup_decision_change` | `bin/fleet-reviews`, `bin/fleet-models`, `bin/fleet-config`, `bin/fleet-lane`, `bin/fleet-followups` | **Yes** — `fleet-collect` never names them, so its `DROP TABLE` sweep cannot reach them |
 
-`DERIVED_TABLES` (the six above plus the three `ci_*`) and `DURABLE_TABLES`
-(the last row) are both **named in `bin/fleet-collect`**, disjoint, and a
-completeness test in `tests/test_config_durability.py` fails when a table in
-`sqlite_master` is in neither, so a new table owned by one of THOSE FIVE
-WRITERS (`fleet-collect`, `fleet-models`, `fleet-config`, `fleet-reviews`,
-`fleet-lane`) is unclassified until someone decides. The views (`dispatch`,
-`ci_task_dispatch`, `dispatch_session`, `dispatch_cost`) hold no data and
-belong to neither set.
+`DERIVED_TABLES` (the six in the first row, the three `ci_*`, and the two
+`pull_request*`) and `DURABLE_TABLES` (the last row) are both **named in
+`bin/fleet-collect`**, disjoint, and a completeness test in
+`tests/test_config_durability.py` fails when a table in `sqlite_master` is
+in neither, so a new table owned by one of THOSE SIX WRITERS
+(`fleet-collect`, `fleet-models`, `fleet-config`, `fleet-reviews`,
+`fleet-lane`, `fleet-followups`) is unclassified until someone decides. The
+views (`dispatch`, `ci_task_dispatch`, `dispatch_session`, `dispatch_cost`)
+hold no data and belong to neither set.
 
 **`bin/fleet-depsd`'s four tables are outside both sets, and outside that
 test**, because `tests/test_config_durability.py`'s own `_full_schema` builds
@@ -344,7 +359,7 @@ queried once that table exists. Tokens are the unit; **no dollars** — every
 session here runs on a subscription, and an API-equivalent figure would read as
 a bill. `fleet-plan ledger` prints it; see `docs/plan-ledger.md`.
 
-## The four sources, and what each can and cannot answer
+## The five sources, and what each can and cannot answer
 
 | source | table(s) | can answer | cannot answer |
 |---|---|---|---|
@@ -352,6 +367,7 @@ a bill. `fleet-plan ledger` prints it; see `docs/plan-ledger.md`.
 | `~/dev/.fleet/events*.jsonl` (the ledger, SPEC.md "Event record") | `event` | that a lease/PR/plan transition happened, at what timestamp, with what `detail` | *why* an implementer session behaved as it did, or the phases inside a run — the ledger is nearly all point-in-time transitions, not a stream |
 | `~/dev/.fleet/work/logs/<lease>.log` (orchestrator `RunLog`) | `dispatch_phase` | the phase-by-phase story of one dispatch: routed, ran, verified, reviewed, stewarded, and the exact fact set `log.note()` recorded at each step | the ledger's cross-repo, cross-lease view, or anything from before D2 shipped (older runs have no run log to ingest) |
 | Forgejo's `/actions/tasks` and cihost's `actions_log` (plan 0045) | `ci_task`, `ci_log`, `ci_sync`, view `ci_task_dispatch` | what every CI task was and how it ended; **why** a task that did not succeed failed (its redacted log); which dispatch a task belongs to | why a **green** task did anything (no body is kept for one); a failed task whose log is over the cap, pruned, or unreadable (each says so on its row); tasks of a repo the collector's token cannot see |
+| Forgejo's cross-repository pull-request search (plan 0223) | `pull_request`, `pull_request_sync` | a pull request's current state and when it opened/closed/merged; who opened it; whether its description names a plan; whether a trusted filing tool filed it, and under what name, if any | current review state, comment threads, or anything about a pull request of a repository that was never in `config/repos.conf` — this is a point-in-time index of the forge, never the forge itself. **It does not answer "is this repository still tracked"**: a repository removed from `repos.conf` stops gaining new rows, but rows indexed while it was tracked are never deleted and stay queryable (see "Pull requests" below) |
 
 Questions that need the **forge**, not this DB: current PR review state,
 whether a PR is still open, comment threads, and whether a CI task is
@@ -383,6 +399,13 @@ ci_task(repo, id, name, run_number, head_branch, head_sha, event, display_title,
         log_state, log_detail, log_zbytes, log_checked_at, fetched_at)
 ci_log(repo, task_id, body_z, raw_bytes, cap_bytes, redactions, captured_at)
 ci_sync(repo, attempted_at, succeeded_at, error)
+
+pull_request(repo, number, state, opened_at, closed_at, merged_at, author,
+              plan_marker, intakebot_marker, filed_by_user, filed_by_name,
+              forge_updated_at, created_at, updated_at)
+pull_request_sync(id, attempted_at, succeeded_at, error, complete_through,
+                    backfill_page, walk_started_at, repos_digest,
+                    window_since, window_page, created_at, updated_at)
 ```
 
 `ingest.path` is a namespaced key so the three file sources can never collide
@@ -670,6 +693,122 @@ not the keyword or hex rules, which would mistake a commit title for a credentia
 the last sweep — `fleet-ci` prints `synced <time>` or a `WARNING` naming the failed
 sync above every answer — and a collector that is behind must not become an input to
 control flow.
+
+## Pull requests (plan 0223)
+
+One row per pull request of every repository `config/repos.conf` names, so a
+reader can answer "which pull request landed this plan, and what state is
+this plan's work pull request in" without asking the forge for it. Filled
+by `bin/fleet-pulls`, a source inside `fleet-collect` in exactly the shape
+`bin/fleet-ci` is: no `ingest` subcommand, no separate schema, one
+`sync(con)` the collector calls every sweep.
+
+```
+fleet-pulls status             # the sync row, counts by state, plan-marked rows
+fleet-pulls show lynceus 42    # one row, as JSON
+```
+
+### What is stored, and why not the title or the body
+
+- **`pull_request`** — one row per `(repo, number)`: its state (`open`,
+  `closed`, or `merged`), when it opened/closed/merged, the forge login that
+  opened it, a `Plan: <id>` marker read from its description if the first
+  matching line has one, whether its description opens with the exact text
+  a specific filing tool writes, and — only when that marker is set **and**
+  the opener is that tool's own forge account — a filer's forge user id and
+  display name, read from one specific hidden HTML-comment line in the
+  description and nowhere else.
+- **Never the title. Never the body.** A pull request's description is free
+  text a partner or a session wrote, and this file is read by Lynceus,
+  which is published. The description is read once, used to derive the
+  facts above, and discarded; none of it is a column.
+- **`pull_request_sync`** — one row, always `id=1`: when the index was last
+  swept, when it last succeeded, the error if the last sweep failed, how
+  far a full backfill walk has gotten (`backfill_page`, `walk_started_at`,
+  `NULL` when none is running), the instant the index is complete through,
+  the repository list the running walk covers, or (once it finishes) the
+  one the last finished walk covered (as a digest, never the list itself —
+  it is already in `config/repos.conf`), and the window of an incremental
+  sweep cut short before it finished (`window_since`/`window_page`, `NULL`
+  otherwise). This is what separates "the index has not caught up yet"
+  from "nothing changed". The digest is checked on every resume, not only
+  when a walk is not running: a repository added to or removed from
+  `repos.conf` while a full walk is between sweeps restarts that walk from
+  page 1 under the new scope, rather than finishing under a scope some of
+  its already-read pages never saw.
+- **Rows are never deleted.** A repository removed from `repos.conf` stops
+  gaining new rows on the next sweep, but the rows this source already
+  wrote for it while it was tracked stay in `pull_request` and stay
+  queryable — the index is additive only. A reader that needs "is this
+  still a tracked repository" asks `config/repos.conf` (through
+  `bin/fleet-models`' `_conf_repos()`), never this table.
+
+### Trust, and what it does not cover
+
+The hidden `intakebot-filed-by` comment is read **only** from a pull request
+whose forge author is the `intakebot` account and whose description starts
+with that tool's own filing marker — never from the visible "Submitted
+by ..." sentence, which is prose for people and the filing tool may reword
+it. This is a necessary check, not a sufficient one: **anyone with write
+access to a repository can edit the description of a pull request after
+it is opened**, Forgejo's pull-request API does not record who last edited
+a description, and this source has no way to tell an edited description
+from the one the filing tool wrote. The name this writes to
+`filed_by_name` is a label shown on the owner's own console. **It is never
+evidence of who did something** — only evidence of what the description
+said the last time this source read it.
+
+The name rule is deliberately narrow and is never widened or repaired on
+read: at most 40 characters, at least one letter, and every character a
+Unicode letter, a combining mark, a space, or one of `. ' -`. A name typed
+by a partner and shown in an app is exactly the kind of text where a
+reader looser than the writer is how markup reaches a screen; a name that
+fails the rule stores the filer's user id with no name, never a repaired
+or truncated one.
+
+### Where a name ends up, in full
+
+**`filed_by_name` is not kept out of backups.** `bin/fleet-db-snapshot`
+copies the whole database file every day with SQLite's online backup API
+(the newest seven `fleetdb-*.db` kept, the path the offline tier is meant
+to collect), and `bin/fleet-snapshot` copies the whole file too. Only the
+logical `.dump/` — the durable tier's JSON mirror — excludes it, because
+`pull_request` is not in `DURABLE_TABLES`. So a name that reaches this
+column is in `fleet.db`, in every physical snapshot of it, and in whatever
+the offline tier keeps of those. This was asked and settled during this
+plan's own review (#1525): an earlier draft said the opposite, the owner
+was told the true position, and the answer on 2026-11-14 was "Keep it in."
+Neither snapshot program is changed by this plan.
+
+### Configuration
+
+| variable | default | what it does |
+|---|---|---|
+| `FLEET_PULLS_SOURCE` | on for `~/dev/.fleet`, off for any other tree | `0` turns the source off; `1` turns it on for a relocated tree — the same rule `FLEET_CI_SOURCE` follows, and for the same reason: this source reads the real forge, which a relocated tree cannot redirect |
+| `FLEET_PULLS_BUDGET` | `15` | seconds one sweep may spend on this source; a request already in flight may run past it — the budget bounds what this source STARTS, not the sweep |
+| `FLEET_CI_TOKEN_CMD` | `~/bin/fetch-forgejo-token.sh` | the same token-helper variable `bin/fleet-ci` reads — shared on purpose, so both forge sources hold one rule and one refusal of an admin helper |
+| `FLEET_FORGEJO_URL` | `http://forge.example:3000` | the forge |
+| `FLEET_FORGE_OWNER` | `operator` | the owner every repository in `config/repos.conf` is scoped under |
+
+### How a sweep stays small
+
+The first sweep (or a sweep after a repository is added to or removed from
+`config/repos.conf`) is a **full walk**: every page of the forge's
+cross-repository pull-request search, oldest reach not required, newest
+page first, resumable at the stored `backfill_page` if a budget runs out
+partway. Every later sweep is a **window**: one request asking only for
+pull requests updated since 300 seconds before the index's last complete
+instant, which on a quiet repository set is a single page holding fewer
+than the page size — one request, not one per repository. A window cut
+short by the budget resumes at its own stored page before a new window
+starts; `pull_request_sync.complete_through` never moves until whichever
+sweep finishes draining it.
+
+**Nothing automated may gate on this table either** (SPEC Principle 3). It
+is as fresh as the last sweep, never fresher — this is a point-in-time
+index of the forge, not the forge itself, and plans 0224/0226 that read it
+for a filing or a work pull request's state read it with exactly that
+understanding.
 
 ## What this collector must never become
 

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""fleet-tiers — generate a repository's `tiers.yaml` from the model policy's
+repository-group tiers, and check a checkout's copy against it (plan 0200,
+ADR-0031 §5).
+
+ADR-0031 §5: where a policy's repository groups name a repository's paths,
+that repository's `tiers.yaml` is generated from the policy and checked
+against it, never edited by hand. This program is both halves of that: it
+never writes into the product repository, never commits, never pushes, and
+never opens a pull request — the owner (by hand, or through deskapp) does
+that, with the bytes this program produced.
+
+Reads `config/model-policy.json` from THIS eunomia checkout (`BIN.parent`),
+through `bin/fleet-models`' own `tier_groups(repo)` — the one place a repo
+group's `tier` is read, reused rather than re-derived. No YAML parser is
+used: generation is string assembly, and `check` compares bytes and the
+three header lines exactly, because the generated-file contract this program
+makes with its reader is about bytes, not about any shape a parser would
+treat as equivalent.
+
+  fleet-tiers generate <owner/repo> [--out FILE]   the tiers.yaml bytes
+  fleet-tiers check <repo-checkout> [--repo owner/repo]
+                                                    is the checkout's copy
+                                                    in sync with the policy?
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+lib = _load_module("fleet_tiers_lib", BIN / "fleetlib.py")
+# `tier_groups` — the one reader of a v2 repo group's `tier` — reused rather
+# than re-derived (plan 0200 Boundaries: "do not edit bin/fleet-models", which
+# cuts both ways: this file does not re-read config/model-policy.json itself).
+models = _load_module("fleet_tiers_models", BIN / "fleet-models")
+
+# operator/loyalty `tiers.yaml` at 28885da, and the CI check that parses it,
+# loyalty plan 0003. Line 1 is a constant in exactly this one place: a
+# reworded line would be a contract broken in a repository this one does not
+# lease.
+HEADER_LINE1 = ("# generated-by: operator/eunomia bin/fleet-tiers. Do not edit; "
+                "change config/model-policy.json and regenerate.")
+_COMMIT_RE = re.compile(r"^# policy-commit: ([0-9a-f]{40})$")
+_BODY_SHA_RE = re.compile(r"^# body-sha256: ([0-9a-f]{64})$")
+
+
+class Refused(Exception):
+    """D1/D2's exit-1 refusals: the checkout, the policy or the catalog
+    cannot be decided well enough to generate or to check against."""
+
+
+def _git(cwd, *args):
+    """(ok, stdout) — never raises, the same contract as fleetlib's own
+    `_pin_git` and fleet-pin-advance's `_git`."""
+    try:
+        r = subprocess.run(("git", "-C", str(cwd)) + args,
+                           capture_output=True, text=True, timeout=60)
+        return r.returncode == 0, r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+
+
+def _policy_commit(root):
+    """`git log -1 --format=%H -- config/model-policy.json` in `root`, or
+    `Refused` naming why: not a git repository, the file has uncommitted
+    changes (a header naming HEAD would then describe bytes the file was not
+    made from), or the file has no commit history at all."""
+    ok, _ = _git(root, "rev-parse", "--is-inside-work-tree")
+    if not ok:
+        raise Refused(f"{root} is not a git repository")
+    ok, status = _git(root, "status", "--porcelain", "--", "config/model-policy.json")
+    if not ok:
+        raise Refused(f"{root}: git status failed")
+    if status:
+        raise Refused("config/model-policy.json has uncommitted changes")
+    ok, sha = _git(root, "log", "-1", "--format=%H", "--", "config/model-policy.json")
+    if not ok or not sha:
+        raise Refused("config/model-policy.json has no commit history")
+    return sha
+
+
+def _body_text(repo):
+    """The body ADR-0031 §5 generates for `repo`: `default_tier` from the
+    highest tier of the whole-repository groups naming it, and one `paths`
+    entry per glob of a path-scoped group with a tier — a glob named by two
+    groups taking the higher (PROVENANCE.md §3: the most restrictive wins)."""
+    try:
+        groups = models.tier_groups(repo)
+    except models.UnknownRunner as e:
+        raise Refused(str(e)) from e
+    whole = [tier for (_name, tier, paths) in groups if paths is None]
+    if not whole:
+        raise Refused(f"no whole-repository group with a tier names {repo!r}")
+    default_tier = max(whole)
+    path_tiers = {}
+    for _name, tier, paths in groups:
+        if paths is None:
+            continue
+        for glob in paths:
+            path_tiers[glob] = max(tier, path_tiers.get(glob, tier))
+    entries = sorted(path_tiers.items(), key=lambda kv: (-kv[1], kv[0]))
+    lines = [f"default_tier: {default_tier}", ""]
+    if entries:
+        lines.append("paths:")
+        for glob, tier in entries:
+            lines.append(f'  - path: "{glob}"')
+            lines.append(f'    tier: {tier}')
+    else:
+        lines.append("paths: []")
+    return "\n".join(lines) + "\n"
+
+
+def generate(repo):
+    """The full `tiers.yaml` text for `repo`, from this eunomia checkout's own
+    `config/model-policy.json` (never from any other checkout)."""
+    root = BIN.parent
+    commit = _policy_commit(root)
+    body = _body_text(repo)
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return (f"{HEADER_LINE1}\n"
+            f"# policy-commit: {commit}\n"
+            f"# body-sha256: {body_sha}\n"
+            f"{body}")
+
+
+def check(checkout, repo=None):
+    """`(status, note)`. `status` is `"in-sync"` or a drift kind (`"missing"`,
+    `"header"`, `"hand-edit"`, `"policy"`); `note` is set only when in sync
+    with a policy commit that differs from the one just generated (an
+    unrelated policy change whose body for this repo did not move — not
+    drift). Raises `Refused` for everything D2 says is exit 1."""
+    checkout = Path(checkout)
+    if not checkout.is_dir():
+        raise Refused(f"{checkout} is not a directory")
+    if repo is None:
+        repo = lib.pin_origin_repo(checkout)
+        if repo is None:
+            raise Refused(f"{checkout}: could not determine the Forgejo "
+                          "owner/repo from its origin remote")
+
+    tiers_path = checkout / "tiers.yaml"
+    try:
+        raw = tiers_path.read_text()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as e:
+        raise Refused(f"{tiers_path}: {e}") from e
+
+    lines = raw.splitlines(keepends=True)
+    if len(lines) < 3:
+        return "header", None
+    line1 = lines[0].rstrip("\n")
+    m2 = _COMMIT_RE.match(lines[1].rstrip("\n"))
+    m3 = _BODY_SHA_RE.match(lines[2].rstrip("\n"))
+    if line1 != HEADER_LINE1 or not m2 or not m3:
+        return "header", None
+
+    body = "".join(lines[3:])
+    if hashlib.sha256(body.encode("utf-8")).hexdigest() != m3.group(1):
+        return "hand-edit", None
+
+    fresh = generate(repo)
+    fresh_lines = fresh.splitlines(keepends=True)
+    fresh_commit = _COMMIT_RE.match(fresh_lines[1].rstrip("\n")).group(1)
+    fresh_body = "".join(fresh_lines[3:])
+    if body != fresh_body:
+        return "policy", None
+
+    note = None
+    if m2.group(1) != fresh_commit:
+        note = (f"policy-commit {m2.group(1)} differs from current "
+                f"{fresh_commit}; body is unchanged")
+    return "in-sync", note
+
+
+def cmd_generate(args):
+    try:
+        text = generate(args.repo)
+    except Refused as e:
+        print(f"fleet-tiers: {e}", file=sys.stderr)
+        return 1
+    if args.out:
+        Path(args.out).write_text(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_check(args):
+    try:
+        status, note = check(args.checkout, args.repo)
+    except Refused as e:
+        print(f"fleet-tiers: {e}", file=sys.stderr)
+        return 1
+    if status == "in-sync":
+        print("in sync")
+        if note:
+            print(f"note: {note}")
+        return 0
+    print(f"drift: {status}")
+    return 3
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="fleet-tiers")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("generate")
+    p.add_argument("repo", help="owner/repo")
+    p.add_argument("--out", help="write to this file instead of stdout")
+    p.set_defaults(func=cmd_generate)
+
+    p = sub.add_parser("check")
+    p.add_argument("checkout", help="path to the repository checkout")
+    p.add_argument("--repo", help="owner/repo (default: the checkout's origin)")
+    p.set_defaults(func=cmd_check)
+
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

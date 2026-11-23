@@ -9,6 +9,8 @@
 - **Amended by:** [ADR-0027](0027-an-implementer-may-stop-on-a-question-and-an-answer-resumes-it.md) — "What is still not permitted" now excepts a resume of a plan stopped on a question, once an answer from the owner or intakebot exists, bounded by ADR-0027 §5
 - **Amended by:** [ADR-0028](0028-a-reopened-usage-limit-drains-the-reviews-it-stopped.md) — §2: only the stopped reviewer's own review settles a stop, and a head already in the base, red CI, or an implementation PR whose `eunomia/deps` is `failure` is skipped; §3: a reopened `model:` gate is a reset while neither `session` nor `weekly` is closed; §4: a reopened gate drains up to `review_drain_concurrency` at a time, beside the shared slot
 - **Amended by:** [ADR-0030](0030-a-review-held-by-a-closed-gate-resumes-itself.md) — §1 and §6: the orchestrator may also record the stop and write the resume request, for a review it held for a closed reviewer gate or that a reviewer's usage limit stopped, bounded by §7
+- **Amended by:** [ADR-0033](0033-an-interrupted-dispatch-with-an-open-pull-request-is-resumed.md) — "What is still not permitted" no longer covers a stop that record's §1 names as an interruption, when the plan has an open marked pull request
+- **Amended 2026-11-17 by the owner** — §3 and §5: a seat set to a list does not wait for the stopped model's reset; it resolves to another member (see ADR-0033 as amended that day)
 - **Relates:** [ADR-0012](0012-a-transient-failure-may-release-its-own-lease.md)
   (whose "what is still not permitted" says a new case needs its own record; this
   is that record), [ADR-0013](0013-every-repo-is-tested-and-its-reviewer-is-configuration.md)
@@ -54,6 +56,13 @@ way is not evidence of a reset. A retry is never the probe.
 
 *(Amended 2026-10-27 by ADR-0028 §2. A `quota_transition` that reopens the stopped model's `model:<bucket>` gate after the stop is also a reset, while neither the `session` nor the `weekly` gate is closed, and needs no further probe. The probe still decides otherwise, an unanswered probe is still not evidence, and a stop whose drained retry stopped again waits for an answered probe.)*
 
+*(Amended by the owner, 2026-11-17. For a seat set to a list, the reset is
+not a precondition. The stopped member's gate closes as before, and the seat
+resolves to another member that qualifies now. The probe and the reopening
+above still decide when the stopped member may be chosen again. With no other
+member that qualifies, the stop waits as this section says. A seat set to one
+runner is unchanged.)*
+
 **4. One at a time, and the first new stop ends the sweep.** At most one retried
 review runs fleet-wide. A retry that stops at the limit again holds every other
 retry until the next reset.
@@ -63,6 +72,11 @@ retry until the next reset.
 **5. The same reviewer.** A retry resolves the reviewer exactly as the stopped
 attempt did. Switching to another model because this one is exhausted is a
 different decision, and this ADR does not make it.
+
+*(Amended by the owner, 2026-11-17. The owner has now made that decision, for
+a seat set to a list only. See [ADR-0033](0033-an-interrupted-dispatch-with-an-open-pull-request-is-resumed.md)
+"What is still not permitted", as amended the same day. A seat set to one
+runner still retries on that runner.)*
 
 **6. How a retry happens.**
 - **A PR with no orchestrator.** mopsus runs `dispatch-review.py --post`.
@@ -84,6 +98,14 @@ number. At the limit, mopsus escalates as ADR-0012 §2 does.
 reason; retrying at a new head; retrying an annotation; any retry of the
 implementer's work; and acting on a log event where state can be read instead
 (Principle 3). Each needs its own record.
+
+*(Amended 2026-11-13 by ADR-0033. "Retrying a review that stopped for any other
+reason" and "any retry of the implementer's work" no longer cover a stop
+ADR-0033 §1 names as an interruption, on a plan with an open marked pull
+request: mopsus resumes that dispatch, at most twice per head, by the resume
+request of §6. Retrying at a new head, retrying an annotation, and acting on a
+log event where state can be read stand, and so does the reason: each new case
+needs its own record, and ADR-0033 is that record.)*
 
 *(Amended 2026-09-29 by ADR-0018. "Retrying a review that stopped for any other
 reason" no longer covers a review the review path could not run: ADR-0018

@@ -883,7 +883,7 @@ def _full_schema(tmp_path):
     collect = _load("fleet-collect")
     con = sqlite3.connect(tmp_path / "all.db")
     for mod in (collect, _load("fleet-models"), _load("fleet-config"), _load("fleet-reviews"),
-                _load("fleet-lane")):
+                _load("fleet-lane"), _load("fleet-followups")):
         con.executescript(mod.SCHEMA)
     for view in (collect.DISPATCH_VIEW, collect.CI_VIEW, collect.DISPATCH_SESSION_VIEW,
                  collect.DISPATCH_COST_VIEW):
@@ -924,5 +924,6 @@ def test_the_rebuild_drop_tuple_is_derived_tables_and_never_a_durable_one(fleet)
     dropped = set(re.findall(r'"(\w+)"', m.group(1)))
     assert dropped <= collect.DERIVED_TABLES
     assert not dropped & collect.DURABLE_TABLES
-    # the three that outlive a bump are exactly the forge-derived ones
-    assert collect.DERIVED_TABLES - dropped == {"ci_task", "ci_log", "ci_sync"}
+    # the five that outlive a bump are exactly the forge-derived ones
+    assert collect.DERIVED_TABLES - dropped == {
+        "ci_task", "ci_log", "ci_sync", "pull_request", "pull_request_sync"}

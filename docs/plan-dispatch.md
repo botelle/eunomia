@@ -206,7 +206,10 @@ other death still waits for the owner's comment.
 **A question is not a death** (ADR-0027). An implementer whose plan does not decide
 something the work depends on may stop with a structured question instead of guessing.
 The orchestrator posts it on the marked PR, or on an issue when no PR exists, records
-`plan-question`, and holds the lease. An `Answer: <question id>` comment from the
+`plan-question`, and holds the lease. The recorded event's `detail` carries `why` and
+`options` beside the question — the same strings the implementer gave — so a reader of
+the event alone (plan 0222), never only the thread, can show why the question matters
+and offer one button per option. An `Answer: <question id>` comment from the
 owner's uid, or the intakebot gateway's, resumes the plan once with the question and the
 answer quoted into the session. An unanswered question pages after the configured wait.
 
@@ -688,24 +691,109 @@ only changes `plans/**`, so a plan merge carries only `Plans / lint`, and a red
 `main` looked green on every merge after it (2026-10-16, 2026-10-22).
 
 **Main's test state.** A *tests context* is a commit-status context whose name
-starts with the fleet-config key `main_tests_context_prefix` (default
-`CI / tests`). Each cycle `fleet-watch` reads `main`'s tip and walks its
-first-parent line, at most 50 commits, to the newest commit that carries a
-tests context. Plan-only commits carry none and are skipped, never read as
-green. The state is `green` (every tests context succeeded), `red` (any failed
-or errored), `running` (none failed, some pending), `none` (no commit in the
-walk has one; a repository whose CI has no tests context stays `none`, pages
-nothing and holds nothing) or `unknown` (a read failed). A tip whose state is
-`green`, `red` or `none` is not read again; a tip recorded `running` or
-`unknown` is read every cycle until it settles. The state, its commit, the
-failing contexts and the oldest commit of the current red run are written to
-`<fleet dir>/main-health/<owner>__<repo>.json`, rewritten every cycle.
+starts with one of a repository's prefixes: its own `main_tests_contexts`
+(plan 0227 D1), a `|`-separated list that *replaces*, never joins, the
+fleet-wide `main_tests_context_prefix` (default `CI / tests`) for that one
+repository — or, with no `main_tests_contexts` row of its own, that one
+fleet-wide prefix alone. Each cycle `fleet-watch` reads `main`'s tip and walks
+its first-parent line, at most 50 commits, to the newest commit that carries
+any tests context. Plan-only commits carry none and are skipped, never read
+as green.
+
+The state is `red` (any matched context failed or errored, a cancelled run
+excepted — see below), `green`, `running`, `none` (no commit in the walk
+carries any tests context; a repository whose CI has none stays `none`, pages
+nothing and holds nothing, unless D5 below applies) or `unknown` (a read
+failed). With more than one prefix, the newest commit that carries any of them
+decides for all of them: **green needs every prefix** matched by at least one
+context on that commit, and every matched context a success; a commit that
+carries a context for some prefixes but not others, with no failure, reads
+`running`, is read again, and never settles green on a partial result. A
+repository should therefore name only context prefixes that run on every push
+to `main` that runs any of them. The every-prefix rule decides only the
+deciding (newest) commit; walking back from a `red` commit to find
+`red_since`, an older commit still ends that red run once every context it
+carries has succeeded, whether or not it carries every prefix — a commit
+from before a job existed ends a red run exactly as it did before a
+repository could name more than one prefix.
+
+A cancelled run — a context posted `failure`/`error` with the description
+`Has been cancelled` (compared case-insensitively) — counts as neither a
+failure nor a success (plan 0227 D4): alone, it reads `running`, never `red`,
+so a later re-run still decides the commit; beside a real failure elsewhere on
+the same commit, it reads `red` without being named in `failing`.
+
+A tip whose state is `green` is not read again; a tip recorded `none` is not
+read again unless the repository's own prefixes for a later cycle differ from
+what the record used (plan 0227 D3 — a changed `main_tests_contexts`, or one
+first set, forces a walk even with the tip unchanged); a tip recorded
+`running` or `unknown` is read every cycle until it settles. A tip recorded
+`red` is not walked again, but the status of its red commit is read once each
+cycle, because the forge's Re-run button re-runs a failed job on the same
+commit with no push to `main`. While that commit is still red nothing else is
+read, and a read that fails leaves the record `red`. Once the commit is no
+longer red the walk runs again, so a re-run that passes reads `green`, pages
+once and releases the dispatch hold below, without waiting for a merge to move
+the tip. The state, its commit, the failing contexts, the oldest commit of the
+current red run, and the prefixes that produced this state (plan 0227) are
+written to `<fleet dir>/main-health/<owner>__<repo>.json`, rewritten every
+cycle. A walk forced only by a prefix change that itself reads `unknown`
+leaves the record exactly as it was, prefixes included, so it is tried again
+next cycle rather than being recorded against the new prefixes prematurely. A
+record written before plan 0227 has no `prefixes` field; it is read as if it
+held the fleet-wide prefix, so the first cycle after this lands forces no walk
+it would not already have made, and the field is added the next time the
+record is written regardless of the reason.
+
+**Provisional (plan 0230).** A walk's result is *inherited* when its state is
+`green` or `red` and the commit it decided on is not the tip itself — the
+tip's own push has not posted a tests context yet (a code push, in its first
+few seconds) or never will (a plan-only commit, before the walk finds the
+newest commit that does). An inherited result is `provisional` while `main`'s
+tip is younger than five minutes, measured from `tip_seen_at` — when
+`fleet-watch` first recorded this tip, never from the commit's own date, since
+a rebase or fast-forward merge can put an old date on a young tip. A
+provisional record is not settled: the next cycle walks `main` again even
+though the tip is unchanged, in place of the no-walk shortcut a settled
+`green`/`none` gets above and, for `red`, in place of the single status read
+of its red commit. A code tip read this way settles once its own tests post —
+`running` once pending, then `green` or `red` as usual; a plan-only tip is
+walked every cycle until one walk is made five minutes or more after
+`tip_seen_at`, at which point it settles `provisional: false` with no tests
+context found, exactly as an ordinary `none` would have. `running`, `none` and
+`unknown`, and a result decided at the tip itself, are always
+`provisional: false`. Neither field changes a page or the dispatch hold below:
+those are still decided from `state` alone. A record written before this plan
+has neither `tip_seen_at` nor `provisional`; the first cycle that reads it
+adds both, `provisional: true` only for an inherited `green` or `red`, so an
+old record that happens to be inherited is walked again exactly once before
+settling. Mergebot (`bin/fleet-merge`) refuses to merge onto a `green` whose
+`provisional` is `true` (plan 0230 D2, check 11); it reads a record with
+neither field as not provisional, since its own restart onto this plan's code
+can lag `fleet-watch`'s by as long as the watcher takes to restart itself.
+
+A failed read of `main_tests_contexts` itself (the settings database
+unreadable, not merely absent) falls back to the repository's own recorded
+`prefixes`, or the fleet-wide prefix with none recorded — never silently
+resuming the fleet-wide prefix for a repository whose record names others —
+and is warned on stderr once per cycle across every repository the failure
+touches, not once per repository; a database that does not exist yet is not
+warned about at all.
 
 **Pages.** A change of *completed* state (`green` or `red`; `running`, `none`
 and `unknown` leave it unchanged) to `red` pages once, and the change back to
 `green` pages once, so red, running, red pages nothing new. `unknown` for more
-than six hours pages once. Every page `fleet-watch` sends goes through one
-`notify`: angelia first (`FLEET_ANGELIA_URL`, `FLEET_ANGELIA_APP`,
+than six hours pages once. Plan 0227 D5 adds the same six-hour page,
+"Main tests not finished", for a state that otherwise never settles: `running`
+at one unchanged tip (naming, from the commit at that moment, the contexts
+still pending or cancelled and the prefixes with no context at all), or —
+only for a repository with a `main_tests_contexts` of its own — `none` at one
+unchanged tip (a repository with no override of its own never gets this one:
+31 of the 44 dispatching repositories would otherwise page for running no
+tests at all). Either clock starts when the state is first read at that tip
+and is cleared the moment the tip moves or the state changes; neither page
+holds dispatch. Every page `fleet-watch` sends goes through one `notify`:
+angelia first (`FLEET_ANGELIA_URL`, `FLEET_ANGELIA_APP`,
 `FLEET_ANGELIA_TOKEN_CMD`, the token fetched per page and never in the plist),
 then `FLEET_NTFY_URL`. The shipped plist keeps `FLEET_NTFY_URL` as the fallback
 until angelia is shown to deliver (`pages.jsonl` says `angelia`, `sent` >= 1).
@@ -725,15 +813,26 @@ round runs as before, including on a missing, stale, `unknown`, `none` or
 round, logs `ci-inherited` once (a waiting phase: it holds no dispatch slot),
 polls the file at the steward poll interval, and when `main` is `green` runs one
 session whose only instruction is to merge `origin/main` and push, then goes
-back to waiting for CI. A conflict stops the loop naming the files. The wait
+back to waiting for CI. When `origin/main`, fetched at that moment, is already
+in the branch (`main`'s red commit was re-run, so no fix landed), there is
+nothing to merge: no session runs, and the loop goes back to the pull request's
+own CI, where a red still standing is no longer inherited and gets the fix
+round. A conflict stops the loop naming the files. The wait
 ends with `inherited red outlasted the wait` and one page after
 `inherited_red_wait_hours` (default 12, 1 to 72) or when the file goes stale. A
 pull request with any approval is frozen: the loop stops with `inherited red on
 a frozen pull request: re-run its CI` and pages once, and pushes nothing.
 
-Keys: `main_tests_context_prefix` (string, default `CI / tests`) and
-`inherited_red_wait_hours` (integer 1 to 72, default 12), set with
-`fleet-config set`.
+Keys: `main_tests_context_prefix` (fleet-scoped string, default `CI / tests`)
+and `inherited_red_wait_hours` (fleet-scoped integer 1 to 72, default 12), set
+with `fleet-config set`. `main_tests_contexts` (plan 0227, repo-scoped: `set
+main_tests_contexts '<prefix>[|<prefix>...]' --repo <owner/repo>`, up to 8
+prefixes, each at most 100 characters) overrides `main_tests_context_prefix`
+for one repository; for example
+`fleet-config set main_tests_contexts 'ci / scenarios|ci / firmware|ios-ci / ios' --repo operator/devicerepo`.
+It has no built-in value and, unlike the other repo-scoped keys, no `default`
+layer at all — `main_tests_context_prefix` stays the one fleet-wide fallback
+for every repository with no override of its own.
 
 ## Telling whether it is working
 
@@ -753,6 +852,12 @@ Keys: `main_tests_context_prefix` (string, default `CI / tests`) and
   never kept) — distinctly from a malformed 200 body. That line is logged
   once per repo per cycle; every plan-level "dedupe unreadable" warning that
   follows it in the same cycle points back to it rather than repeating it.
+- `fleet-config get main_tests_contexts --repo <owner/repo>` (plan 0227) —
+  the prefixes a repository has of its own, or `unset` when it relies on the
+  fleet-wide `main_tests_context_prefix`. Its main-health state file
+  (`<fleet dir>/main-health/<owner>__<repo>.json`) shows what the watcher
+  last decided from them: `state`, `failing`, and the `prefixes` that state
+  was read under.
 
 ### watch.log rotation (plan 0187)
 

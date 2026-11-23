@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,6 +87,19 @@ _planreview_loader = importlib.machinery.SourceFileLoader(
 _planreview_spec = importlib.util.spec_from_loader("fleet_plan_review_lib", _planreview_loader)
 planreview = importlib.util.module_from_spec(_planreview_spec)
 _planreview_loader.exec_module(planreview)
+
+# bin/fleet-followups, loaded the same way and for the same reason as `watch`
+# and `planreview` above (plan 0241 D5) — `followup_item`/`followup_issue`/
+# `followup_decision`/`followup_decision_change` are owned there (SCHEMA,
+# `record_decision`, `record_api_decision`, `api_followups`, `agreement`),
+# never restated here. Eager: it has no module-level import of
+# `bin/orchestrator` either (its own `_orch_mod()` is lazy for the same
+# reason this file's own module-header comment gives for `watch`/`planreview`).
+_followups_loader = importlib.machinery.SourceFileLoader(
+    "fleet_followups_lib", str(BIN / "fleet-followups"))
+_followups_spec = importlib.util.spec_from_loader("fleet_followups_lib", _followups_loader)
+followups = importlib.util.module_from_spec(_followups_spec)
+_followups_loader.exec_module(followups)
 
 DB = os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
 
@@ -275,6 +289,67 @@ def record_attestation(con, slug, note, actor, source, action):
 
 def wake_dir():
     return lib.fleet_dir() / "wake"
+
+
+def pin_wake_dir():
+    """Plan 0250 D1/D2: a SEPARATE directory from `wake_dir()` above, because
+    `fleet-watch` creates and removes files in `wake/` all day, and launchd's
+    `WatchPaths` (on `pin-wake/` alone) would start `fleet-pin-advance` on
+    every one of them if the two shared a directory."""
+    return lib.fleet_dir() / "pin-wake"
+
+
+def write_pin_wake(repo):
+    """Plan 0250 D1: a verified push to `main` of ANY repository listed in
+    `config/repos.conf` (any entry — the registry `_enrolled()` reads, not
+    only a `dispatch` one) writes this one file, so launchd's `WatchPaths`
+    starts `fleet-pin-advance` within the latency of a directory watch
+    instead of its 30-minute timer. Always the SAME name ("advance"), so a
+    burst of merges coalesces into one wake, and two deliveries in a row
+    leave one file holding the second repository's name — the file is a
+    trigger, never a fact (Boundaries): it names no commit, and
+    `fleet-pin-advance` fetches and decides for itself.
+
+    A temp file in the same directory, then `os.replace`d, so launchd (or
+    anything else watching the directory) never sees a half file — the same
+    pattern `write_wake` above uses."""
+    d = pin_wake_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f".tmp-{uuid.uuid4().hex}"
+    tmp.write_text(json.dumps({"repo": repo, "at": time.time()}))
+    os.replace(tmp, d / "advance")
+
+
+def pin_advanced_path():
+    return lib.fleet_dir() / "pin-advanced"
+
+
+def _pin_advanced_fingerprint():
+    """(mtime_ns, size) of `pin-advanced`, or None when it does not exist.
+    Plan 0250 D3: `fleet-pin-advance` writes this file only when it has just
+    advanced at least one pin, so a change in this fingerprint is itself the
+    "a pin moved" signal `cmd_serve`'s recompute loop watches for — never the
+    file's content, which this process never needs to parse."""
+    try:
+        st = pin_advanced_path().stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _check_pin_advanced(ctx, last_fp):
+    """Plan 0250 D3: sets `ctx.dirty` when `pin-advanced`'s fingerprint has
+    changed since `last_fp`, and returns the fingerprint to compare against
+    next time. A MISSING file is never a change — on a host where
+    `fleet-pin-advance` has not written one yet, this must stay silent
+    rather than treat "now absent" as a transition away from some earlier
+    fingerprint. Called every tick of the resident loop (every second), far
+    more often than the "at least every five seconds" this plan asks for."""
+    fp = _pin_advanced_fingerprint()
+    if fp is not None and fp != last_fp:
+        ctx.dirty.set()
+        return fp
+    return last_fp
 
 
 def _wake_name(repo, plan):
@@ -1006,11 +1081,20 @@ def _handle_webhook(handler, ctx):
     repo = ((payload.get("repository") or {}).get("full_name") or "?")
     if event == "push":
         ref = payload.get("ref", "")
-        dispatch_repos = watch.repos()
-        if ref != "refs/heads/main" or repo not in dispatch_repos:
+        # Plan 0250 D1: "listed" is the FULL registry `_enrolled()` reads —
+        # any entry in config/repos.conf, not only a `dispatch` one — because
+        # a pin exists for every listed repository (bin/fleet-watch:pins()),
+        # whether or not that repository is ever dispatched from.
+        if ref != "refs/heads/main" or not planreview._enrolled(repo):
             _log_webhook(delivery, repo, 204)
             return _send_json(handler, 204, {})
-        ctx.dirty.set()
+        try:
+            write_pin_wake(repo)
+        except OSError as e:
+            warn(f"pin wake write failed ({e.__class__.__name__}) -- "
+                 "answering as if it had been written")
+        if repo in watch.repos():
+            ctx.dirty.set()
         _log_webhook(delivery, repo, 202)
         return _send_json(handler, 202, {})
     if event == "pull_request":
@@ -1134,9 +1218,148 @@ def _handle_attest_write(handler, ctx, action, slug_from_path):
         con.close()
 
 
+# ------------------------------------------------------------------ D5/0241
+
+_MAX_FOLLOWUP_BODY = 64 * 1024   # the POST body is {repo, issue, decision,
+# request_id} — nothing this small ever needs the webhook's 1 MiB cap.
+
+
+def _followups_auth(handler, ctx):
+    """Plan 0241 D5: all three routes reuse the attest token and the
+    same-host peer check `_handle_attest_write` already enforces for
+    attestation writes (Boundaries: "reuse the attest token"). Peer FIRST —
+    Authorization is never read on a non-local peer. Returns an
+    `(status, body)` error tuple, or None when the caller should proceed."""
+    peer = handler.client_address[0]
+    if not _peer_allowed(ctx, peer):
+        _log_attest_refused(peer)
+        handler.close_connection = True
+        return 403, {"error": "forbidden"}
+    token = ctx.attest_token
+    if not token:
+        return 503, {"error": "no attest token loaded"}
+    auth = handler.headers.get("Authorization", "")
+    want = f"Bearer {token}"
+    if not auth or not hmac.compare_digest(auth, want):
+        return 401, {"error": "unauthorized"}
+    return None
+
+
+def _read_capped_body(handler, cap):
+    """(body, error) — error is None, "no_length", "too_large" or "timeout".
+    Unlike `_handle_attest_write`'s own lenient read (a missing
+    `Content-Length` there is silently treated as an empty body), a missing
+    or unusable length here is refused exactly like an over-cap one
+    (Boundaries: "do not copy" the attestation route's own leave-it-unread
+    gap) — both answered 413 with the connection closed by the caller, so no
+    unread bytes are left in the stream to be parsed as the next request."""
+    length = handler.headers.get("Content-Length")
+    try:
+        declared = int(length) if length is not None else None
+    except ValueError:
+        declared = None
+    if declared is not None and declared < 0:
+        declared = None
+    if declared is None:
+        return b"", "no_length"
+    if declared > cap:
+        return b"", "too_large"
+    try:
+        return handler.rfile.read(declared), None
+    except (socket.timeout, TimeoutError):
+        return b"", "timeout"
+
+
+def _followups_forge_factory():
+    def _build():
+        token, _err = followups._token()
+        return followups.ForgeIO(token) if token else None
+    return _build
+
+
+def _followups_repos():
+    """The repos a POSTed decision may be recorded against: `repos.conf`
+    narrowed to those `followups.conf` has actually enabled. `fleet-followups
+    triage` only ever acts on enabled repos (plan 0241 D3) — a repo in
+    `repos.conf` but OFF in `followups.conf` is never visited, so a decision
+    recorded for it would sit at `acted_at` NULL forever with no error
+    (review of #1582)."""
+    repos, _errs, _kept = followups.repo_mod.read_conf()
+    intervals, _errs = followups.load_intervals()
+    return [r for r in repos if followups.interval_for(r, intervals) != followups.OFF]
+
+
+def _handle_followups_list(handler, ctx):
+    err = _followups_auth(handler, ctx)
+    if err:
+        return _send_json(handler, *err)
+    try:
+        con = followups.connect_db_ro(ctx.db_path)
+    except followups.StoreUnreadable as e:
+        return _send_json(handler, 503, {"error": str(e)})
+    try:
+        return _send_json(handler, 200, {"followups": followups.api_followups(con)})
+    finally:
+        con.close()
+
+
+def _handle_followups_agreement(handler, ctx):
+    err = _followups_auth(handler, ctx)
+    if err:
+        return _send_json(handler, *err)
+    try:
+        con = followups.connect_db_ro(ctx.db_path)
+    except followups.StoreUnreadable as e:
+        return _send_json(handler, 503, {"error": str(e)})
+    try:
+        query = urllib.parse.urlsplit(handler.path).query
+        repo = (urllib.parse.parse_qs(query).get("repo") or [None])[0]
+        return _send_json(handler, 200, followups.agreement(con, repo))
+    finally:
+        con.close()
+
+
+def _handle_followup_decision_post(handler, ctx):
+    peer = handler.client_address[0]
+    if not _peer_allowed(ctx, peer):
+        _log_attest_refused(peer)
+        handler.close_connection = True
+        return _send_json(handler, 403, {"error": "forbidden"})
+    body, berr = _read_capped_body(handler, _MAX_FOLLOWUP_BODY)
+    if berr in ("no_length", "too_large"):
+        handler.close_connection = True
+        return _send_json(handler, 413, {"error": "payload too large"})
+    if berr == "timeout":
+        handler.close_connection = True
+        warn("followup-decision body read timed out — closing")
+        return
+    token = ctx.attest_token
+    if not token:
+        return _send_json(handler, 503, {"error": "no attest token loaded"})
+    auth = handler.headers.get("Authorization", "")
+    want = f"Bearer {token}"
+    if not auth or not hmac.compare_digest(auth, want):
+        return _send_json(handler, 401, {"error": "unauthorized"})
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+    except (ValueError, UnicodeDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    con = followups.connect_db(ctx.db_path)
+    try:
+        status, resp = followups.record_api_decision(
+            con, _followups_forge_factory(), payload.get("repo"),
+            payload.get("issue"), payload.get("decision"),
+            payload.get("request_id"), _followups_repos())
+    finally:
+        con.close()
+    return _send_json(handler, status, resp)
+
+
 def _route(handler, method):
     ctx = handler.ctx
-    path = handler.path
+    path = handler.path.split("?", 1)[0]
     if path == "/webhook/forgejo":
         if method != "POST":
             return _send_json(handler, 405, {"error": "method not allowed"})
@@ -1156,6 +1379,18 @@ def _route(handler, method):
         if method != "DELETE":
             return _send_json(handler, 405, {"error": "method not allowed"})
         return _handle_attest_write(handler, ctx, "revoke", slug)
+    if path == "/api/v1/followups/agreement":
+        if method != "GET":
+            return _send_json(handler, 405, {"error": "method not allowed"})
+        return _handle_followups_agreement(handler, ctx)
+    if path == "/api/v1/followups":
+        if method != "GET":
+            return _send_json(handler, 405, {"error": "method not allowed"})
+        return _handle_followups_list(handler, ctx)
+    if path == "/api/v1/followup-decisions":
+        if method != "POST":
+            return _send_json(handler, 405, {"error": "method not allowed"})
+        return _handle_followup_decision_post(handler, ctx)
     if path == "/healthz":
         if method != "GET":
             return _send_json(handler, 405, {"error": "method not allowed"})
@@ -1385,6 +1620,10 @@ def cmd_serve(args):
     ctx.lease_id = lease_id
     ctx.dirty.set()                      # start-up triggers a recompute
     ctx.review_dirty.set()               # start-up triggers a bounded review pass
+    # Plan 0250 D3: recorded, never treated as a change — start-up already
+    # recomputes, so a `pin-advanced` file already present at start must not
+    # queue a SECOND one.
+    last_pin_advanced_fp = _pin_advanced_fingerprint()
     server = ThreadingHTTPServer((host, port), make_handler_class(ctx))
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
@@ -1439,6 +1678,7 @@ def cmd_serve(args):
                     ctx.attest_token = token
                 else:
                     next_token_try = now + poll
+            last_pin_advanced_fp = _check_pin_advanced(ctx, last_pin_advanced_fp)
             if ctx.dirty.is_set() or now - last_poll >= poll:
                 ctx.dirty.clear()
                 try:

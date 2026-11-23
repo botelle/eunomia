@@ -5,6 +5,7 @@ in behaviour — that equivalence is what `test_fleet_watch.py`'s existing
 dispatch suite already proves by continuing to pass unmodified)."""
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def _write_wake(fleet_dir, repo, plan, reason="dependency-cleared"):
 
 
 def _setup(tmp_path, plans=("0009-thing.md",), plan_text=PLAN, protected=True,
-          orch_env=None, pulls=None):
+          orch_env=None, pulls=None, stub_main_health=True):
     fd = tmp_path / "fleet"
     orch, log = tw._stub_orchestrator(tmp_path)
     mod = tw._load(fd, FLEET_WATCH_REPOS="operator/sniff", FLEET_WATCH_CAP="2")
@@ -69,7 +70,8 @@ def _setup(tmp_path, plans=("0009-thing.md",), plan_text=PLAN, protected=True,
     # Isolate from this host's real, date-dependent usage-limit config and
     # main-health cache: wake dispatch is under test here, not those.
     mod._quota = lambda: None
-    mod.main_health = lambda repo, token, dry_run=False: {"state": "green"}
+    if stub_main_health:
+        mod.main_health = lambda repo, token, dry_run=False, **kw: {"state": "green"}
     return mod, fd, log
 
 
@@ -117,7 +119,7 @@ def test_a_woken_plan_that_is_still_blocked_is_consumed_without_a_dispatch(tmp_p
         plan_texts={"0008-dep.md": DEP_NOT_DONE, "0009-thing.md": DEPENDENT})
     tw._wire(mod, api, orch)
     mod._quota = lambda: None
-    mod.main_health = lambda repo, token, dry_run=False: {"state": "green"}
+    mod.main_health = lambda repo, token, dry_run=False, **kw: {"state": "green"}
     _write_wake(fd, "operator/sniff", "0009-thing")
     n = mod._service_wakes()
     assert n == 0
@@ -165,11 +167,32 @@ def test_an_unprotected_repo_is_not_dispatched_by_a_wake(tmp_path):
 
 def test_a_red_main_holds_the_wake_dispatch(tmp_path):
     mod, fd, log = _setup(tmp_path)
-    mod.main_health = lambda repo, token, dry_run=False: {"state": "red"}
+    mod.main_health = lambda repo, token, dry_run=False, **kw: {"state": "red"}
     _write_wake(fd, "operator/sniff", "0009-thing")
     n = mod._service_wakes()
     assert n == 0
     assert tw._spawns(log) == []
+
+
+def test_service_wakes_warns_once_per_batch_not_once_per_woken_repo(tmp_path, capsys):
+    """Plan 0227 D2/review round 2: the docs promise the main_tests_contexts
+    read warns once per cycle across every repository it fails for, never
+    once per repository. `_service_wakes` must share one `_settings_warned`
+    flag across every wake it services in this one batch, the same as
+    `main_health_sweep` shares across the repos of one cycle — real
+    `main_health`, not the stub `_setup` installs by default, is what
+    exercises the settings read this proves."""
+    mod, fd, _log = _setup(tmp_path, stub_main_health=False)
+    _write_wake(fd, "operator/sniff", "0010-aaa")
+    _write_wake(fd, "operator/sniff", "0011-bbb")
+    db_path = mod.fleetconfig.DB
+    os.mkdir(db_path)
+    try:
+        mod._service_wakes()
+    finally:
+        os.rmdir(db_path)
+    err = capsys.readouterr().err
+    assert err.count("main_tests_contexts unreadable") == 1
 
 
 def test_a_plan_dispatched_by_a_wake_is_not_dispatched_again_by_the_loop(tmp_path):
@@ -331,7 +354,7 @@ def test_a_woken_plan_bypasses_a_stale_plans_memo_of_another_repo(tmp_path):
         "0008-dep.md": CROSS_REPO_DEP_DONE, "0009-thing.md": CROSS_REPO_DEPENDENT})
     tw._wire(mod, api, orch)
     mod._quota = lambda: None
-    mod.main_health = lambda repo, token, dry_run=False: {"state": "green"}
+    mod.main_health = lambda repo, token, dry_run=False, **kw: {"state": "green"}
     stale = [("plans/0008-dep.md", {"id": "0008-dep", "status": "draft",
                                     "repo": "operator/evalrig"})]
     mod._plans_memo = {"operator/evalrig": stale}

@@ -83,9 +83,11 @@ SCHEMA_VERSION = 3
 # would make every new table durable by construction and the test a tautology.
 #
 # DERIVED: re-read from a source that survives (transcripts, the ledger, run
-# logs) -- or, for the ci_* three, from the forge's task list. The first six are
-# what a SCHEMA_VERSION bump drops in main(); the ci_* three are derived too but
-# deliberately outlive a bump, because their source can prune.
+# logs) -- or, for the ci_* three and the pull_request pair, from the forge.
+# The first six are what a SCHEMA_VERSION bump drops in main(); the other five
+# are derived too but deliberately outlive a bump, because their source can
+# prune (ci_*) or, for pull_request/pull_request_sync, because a schema bump is
+# the wrong tool for an additive change nothing forces (plan 0223).
 # DURABLE: a decision or a forge fact written by another tool, that no source on
 # this host can re-derive. `fleet-collect` never drops these.
 # Views (dispatch, ci_task_dispatch, dispatch_session, dispatch_cost) are
@@ -93,13 +95,17 @@ SCHEMA_VERSION = 3
 DERIVED_TABLES = frozenset({
     "session", "turn", "tool_use", "ingest", "event", "dispatch_phase",
     "ci_task", "ci_log", "ci_sync",
+    "pull_request", "pull_request_sync",
 })
 DURABLE_TABLES = frozenset({
     "review", "model_price", "repo_model", "repo_model_change",
     "fleet_setting", "fleet_setting_change",
     "repo_setting", "repo_setting_change",
+    "subscription_setting", "subscription_setting_change",
     "lane_run",
     "seat_access", "seat_access_change",
+    "followup_item", "followup_issue",
+    "followup_decision", "followup_decision_change",
 })
 
 
@@ -237,6 +243,56 @@ CREATE TABLE IF NOT EXISTS ci_log (
 CREATE TABLE IF NOT EXISTS ci_sync (
   repo TEXT PRIMARY KEY,
   attempted_at TEXT, succeeded_at TEXT, error TEXT
+);
+
+-- Plan 0223: one row per pull request of every repo in config/repos.conf.
+-- Filled by bin/fleet-pulls, from Forgejo's cross-repo issues search. NEVER
+-- the body or the title -- see that file's own module docstring and
+-- docs/fleet-db.md's "Pull requests" section for why and what a reader may
+-- not infer from filed_by_name. `updated_at` moves only when a stored fact
+-- changed -- see bin/fleet-pulls' own write helpers.
+CREATE TABLE IF NOT EXISTS pull_request (
+  repo             TEXT NOT NULL,     -- owner/name, lower-case
+  number           INTEGER NOT NULL,
+  state            TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+  opened_at        TEXT NOT NULL,     -- the forge's created_at
+  closed_at        TEXT,              -- NULL exactly while state = 'open'
+  merged_at        TEXT,              -- set exactly when state = 'merged'
+  author           TEXT NOT NULL,     -- the forge login that opened it, lower-case
+  plan_marker      TEXT,              -- NULL: the body has no `Plan: <id>` line
+  intakebot_marker     INTEGER NOT NULL CHECK (intakebot_marker IN (0, 1)),
+  filed_by_user    TEXT,              -- NULL: no trusted intakebot-filed-by comment
+  filed_by_name    TEXT,              -- NULL: that comment carries no acceptable name
+  forge_updated_at TEXT NOT NULL,     -- the forge's updated_at when last read
+  created_at       REAL NOT NULL,     -- when this row was first written
+  updated_at       REAL NOT NULL,     -- when a fact in this row last changed
+  PRIMARY KEY (repo, number)
+);
+CREATE INDEX IF NOT EXISTS idx_pull_request_plan ON pull_request(repo, plan_marker);
+
+-- One row (id=1), always: how far bin/fleet-pulls has read. NULL has exactly
+-- one meaning per column (see bin/fleet-pulls' own docstring) -- "not read
+-- yet" is never a missing row the way it would be for ci_sync, because there
+-- is only ever one of these.
+CREATE TABLE IF NOT EXISTS pull_request_sync (
+  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  attempted_at     TEXT,
+  succeeded_at     TEXT,       -- NULL: no sweep has succeeded yet
+  error            TEXT,       -- NULL: the last sweep succeeded
+  complete_through TEXT,       -- NULL: no full walk has finished yet
+  backfill_page    INTEGER,    -- the next page of a full walk; NULL when none is running
+  walk_started_at  TEXT,       -- when the running full walk began; NULL when none is running
+  repos_digest     TEXT,       -- the repository list the running (or, once it
+                                -- finishes, the last finished) full walk covers;
+                                -- NULL before any walk has begun. Checked on
+                                -- every resume so a repos.conf change mid-walk
+                                -- restarts the walk from page 1 instead of
+                                -- finishing under a scope some of its already-
+                                -- read pages never saw.
+  window_since     TEXT,       -- the `since` of an incremental sweep cut short; NULL otherwise
+  window_page      INTEGER,    -- that sweep's next page; NULL otherwise
+  created_at       REAL NOT NULL,
+  updated_at       REAL NOT NULL
 );
 """
 
@@ -1184,6 +1240,51 @@ def _sync_ci(con) -> int:
     return len(report["failures"])
 
 
+def _pulls_enabled() -> bool:
+    """Whether this sweep runs the pulls source (plan 0223). Same rule as
+    `_ci_enabled`, for the same reason: this source reads the real forge,
+    which no relocated tree can redirect, so it runs by default only for the
+    real tree."""
+    v = os.environ.get("FLEET_PULLS_SOURCE", "").strip().lower()
+    if v in ("0", "off", "no", "false"):
+        return False
+    if v in ("1", "on", "yes", "true"):
+        return True
+    return FLEET_DIR == DEFAULT_FLEET_DIR
+
+
+def _load_pulls():
+    """bin/fleet-pulls, by path -- same loader idiom as _load_ci above."""
+    path = Path(__file__).resolve().parent / "fleet-pulls"
+    loader = importlib.machinery.SourceFileLoader("fleet_pulls", str(path))
+    spec = importlib.util.spec_from_loader("fleet_pulls", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _sync_pulls(con) -> int:
+    """D-PULLS: run the pulls source, return how many things failed. Never
+    raises. Same shape as `_sync_ci`, and run after it: a failure here must
+    cost the other sources nothing, since they have already committed."""
+    if not _pulls_enabled():
+        return 0
+    try:
+        report = _load_pulls().sync(con)
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        print("WARN: pulls source failed (recorded, continuing):\n" +
+              traceback.format_exc()[-500:], file=sys.stderr)
+        return 1
+    print("pulls: " + report["summary"])
+    for line in report["failures"][:10]:
+        print(f"WARN: pulls: {line}", file=sys.stderr)
+    return len(report["failures"])
+
+
 def _load_config():
     """bin/fleet-config, by path -- same loader idiom as _load_ci above."""
     path = Path(__file__).resolve().parent / "fleet-config"
@@ -1233,6 +1334,26 @@ def _reconstruct_repo_setting(con, ledger_complete) -> int:
             pass
         print("WARN: repo_setting reconstruction failed (recorded, continuing):\n" +
               traceback.format_exc()[-500:], file=sys.stderr)
+        return 1
+    return 0
+
+
+def _reconstruct_subscription_setting(con, ledger_complete) -> int:
+    """Plan 0236 D1: replay subscription-scoped `fleet-setting-changed` events
+    into an absent or empty `subscription_setting`. Never raises; same shape
+    as `_reconstruct_repo_setting`."""
+    try:
+        cfg = _load_config()
+        report = cfg.reconstruct_subscription_setting(con, ledger_complete=ledger_complete)
+        for line in cfg.describe_subscription_reconstruction(report):
+            print(line)
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        print("WARN: subscription_setting reconstruction failed (recorded, "
+              "continuing):\n" + traceback.format_exc()[-500:], file=sys.stderr)
         return 1
     return 0
 
@@ -1520,6 +1641,10 @@ def main() -> int:
     # plan 0085 D2b: the repo-scoped half of the same events, into repo_setting.
     failed += _reconstruct_repo_setting(con, ledger_complete=ev_counts["failed"] == 0)
 
+    # plan 0236 D1: the subscription-scoped half of the same events, into
+    # subscription_setting.
+    failed += _reconstruct_subscription_setting(con, ledger_complete=ev_counts["failed"] == 0)
+
     # plan 0063 D2: the same for repo_model, into an ABSENT (or empty) table only;
     # a surviving table is compared and reported, never changed.
     failed += _reconstruct_repo_model(con, ledger_complete=ev_counts["failed"] == 0)
@@ -1530,6 +1655,9 @@ def main() -> int:
     # D-CI: the fourth source, last -- it is the only one that waits on a network,
     # so the three that cannot are already committed if it hangs or dies.
     failed += _sync_ci(con)
+
+    # D-PULLS: the fifth source (plan 0223), after D-CI for the same reason.
+    failed += _sync_pulls(con)
 
     n_s, n_t, n_tool, n_ev, n_ph = (
         con.execute("SELECT COUNT(*) FROM session").fetchone()[0],

@@ -55,7 +55,10 @@ make (plan 0019 §3). **Run it before every first real run against a repo.**
 6. **Contract completeness.** The built bundle's `gaps` must not carry
    `docs/declared-behaviour.md` — without that document the lane could only
    test the contract, which passes for an implementation that does nothing
-   (plan 0019).
+   (plan 0019). The document is read whether the target repository keeps it
+   as that one file or as a directory, `docs/declared-behaviour/`, of one
+   file per program plus a README and a records file (plan 0221); either
+   way the gap carries that same target string.
 7. **The target's CI would not run the lane** (plan 0137, issue #618). Every
    workflow the target repository has on `main` — `.forgejo/workflows/*.yml`
    and `*.yaml`, or `.github/workflows/` only when the first directory does
@@ -89,6 +92,7 @@ and paged once; nothing is spawned and no branch is left behind.
 | runner | stdin shape | result shape |
 | --- | --- | --- |
 | `sub-antigravity` | one NDJSON line, `orchestrator.antigravity_stdin_line` (plan 0066 D2): the prompt. A second, `ANTIGRAVITY_SECOND_TURN`, only after a first turn that was denied a tool and held no document | the JSON object that `result.response` starts with, from the first `result` event that has one, `orchestrator.read_antigravity_results` |
+| `sub-antigravity-flash` | shares `sub-antigravity`'s adapter entry (plan 0243): same stdin shape, same result shape, same recogniser — only the model the registry launches it with (`gemini-3.8-flash-high`) differs | shares `sub-antigravity`'s |
 | `sub-codex` | the prompt, raw, on stdin | the JSON document at the path the `-o` flag named |
 | `sub-opus` | the prompt, raw, on stdin | `--output-format json`'s `result` (the lane document, optionally in a code fence) |
 
@@ -128,8 +132,20 @@ and a permission mode): `claude -p --output-format json --model opus --tools ""
 --no-session-persistence`, asserted by equality in the suite. It runs from an
 empty directory under the system temp root (the CLI loads project
 instructions from every ancestor of its working directory) with an
-environment of `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR` — the CLI answers
-"Not logged in" without the last three, and none of them is a credential.
+environment of `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR` and
+`CLAUDE_CODE_OAUTH_TOKEN`. The CLI answers "Not logged in" with only `PATH`
+and `HOME`, which is why `USER`, `LOGNAME` and `TMPDIR` were added — but
+`CLAUDE_CODE_OAUTH_TOKEN` (plan 0244) means the process no longer depends on
+finding a login through them: it is the fleet's own token, fetched once per
+run through `bin/orchestrator`'s `claude_token()` (the same helper the
+implementer and the follow-up triage seat spend, plans 0116 and 0219), fed to
+the child in its environment alone, and never a fallback — a lane whose token
+helper fails or prints nothing is refused before anything is spawned, before
+any cap slot is reserved, and before any `lane_run` row is recorded as
+spawned. A logged-out `/login` on the host no longer matters to this lane:
+the 2026-11-17 outage that prompted this (`sub-opus` refused with "OAuth
+session expired and could not be refreshed" the moment its tester seats moved
+off argon) cannot recur, because the lane never reaches for that login.
 Measured on Claude Code 2.1.282: `--tools ""` is what removes the tools (the
 model's attempted `Read` comes back as text and nothing runs; adding
 `--allowedTools Read` to it still reads nothing), and `--setting-sources ""`

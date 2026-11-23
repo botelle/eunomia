@@ -200,11 +200,25 @@ full id their alias resolved to when measured, so what they run is unchanged.
 | `hosted-glm-5.3` | `z-ai/glm-5.3-20260816` | OpenRouter's `canonical_slug` for `z-ai/glm-5.3`, 2026-10-29 (plan 0172) |
 | `local-qwen` | `qwen3.6:35b-a3b-q8_0` | agent-bus `poll.sh` `MODEL_CODE`; wired through epeius by plan 0154 |
 
-`sub-codex-sol`, `sub-codex-terra`, `sub-codex-luna`, `sub-antigravity-flash`
-and `sub-haiku` (plan 0202) are implementer and reviewer runners, like their
-base — none of them is a tester: no tester adapter exists for any of these
-CLIs yet (see the `tester` section below), so seating one at `tester` stops
-loud at `fleet-lane`'s `check_runner`, which is not a regression.
+`sub-codex-sol`, `sub-codex-terra`, `sub-codex-luna` and `sub-haiku` (plan
+0202) are implementer and reviewer runners, like their base — none of them is
+a tester: no tester adapter exists for any of these CLIs yet (see the
+`tester` section below), so seating one at `tester` stops loud at
+`fleet-lane`'s `check_runner`, which is not a regression.
+
+**`sub-antigravity-flash` is the exception (plan 0243): it CAN hold
+`tester`.** It shares `sub-antigravity`'s adapter entry in `bin/fleet-lane`'s
+table (same stdin shape, same result shape, same recogniser — see
+`docs/test-lane.md`'s adapter table), so a lane run on it is measured exactly
+as a `sub-antigravity` run is. **`fleet-models set … tester <runner>` does
+not check that table** — it only validates against `RUNNERS` and
+`ADR-0013`'s own rules, so it will happily accept a runner `fleet-lane` has
+no adapter for, and every lane on that repository then refuses at gate 3
+with `"<runner> has no entry in this program's adapter table"`. Check
+`docs/test-lane.md`'s adapter table before seating a new runner at `tester`,
+not just `fleet-models`'s acceptance of the `set`. A seated tester also needs
+a `lane_run_cap` entry naming it, or every lane refuses with `"lane_run_cap
+does not name <runner>"` — see `fleet-config set lane_run_cap`.
 
 **There is no same-family refusal** (ADR-0013 §6). Sonnet may review Sonnet; the
 review's provenance line says so.
@@ -482,7 +496,9 @@ chosen because the first was measured and did not hold, not assumed.
 OpenRouter, with its key delivered on a pipe (`docs/epeius-runners.md`). Like the
 local runners it is selectable on every repository: this plan adds no
 per-repository restriction (owner, 2026-10-25). One the owner wants later is a
-provenance rule in `config/model-policy.json` (plan 0155, ADR-0026 §2).
+provenance rule in `config/model-policy.json` (plan 0155, ADR-0026 §2): the
+policy denies catalog model groups for repository groups, which may be scoped
+to paths and carry a tier or critical flag (plan 0198, ADR-0031).
 
 Its class, `routed-hosted`, and `cn-hosted` (a Chinese lab's own service) are
 records of where text is served. They are not in `OPEN_CLASSES`, because these
@@ -543,3 +559,46 @@ mattered as much as the model.
 
 Access is not a provenance decision: whether a model may see a repository at all
 is the model policy's job (plan 0155).
+
+## The owner's four tiers (`fleet-models tiers`, plan 0234)
+
+operator/modeltiers's `catalog.json` holds the owner's capability ladder as
+four groups — `class-complex`, `class-general`, `class-focused`,
+`class-light` — one tier per model, decided there and nowhere else (owner,
+2026-11-13: "the catalog decides what a model is"). `fleet-models tiers
+[--json]` reads them from `config/model-catalog.json`, this checkout's
+vendored, hash-pinned copy (`docs/model-policy.md`'s "The catalog" section
+has the full shape and refusal list; this command reuses `load_catalog()`
+rather than a second parser), and maps each tier's models, in the catalog's
+own order, to every `RUNNERS` entry (`bin/orchestrator`) that declares it. A
+catalog member with no runner is listed with `"runners": []`; a `RUNNERS`
+entry whose model is in none of the four groups is listed separately, under
+`unclassified` — **a model with no tier can be chosen only by naming it
+explicitly, never through Auto** (owner, 2026-11-15; Auto is plan 0237, not
+built here).
+
+```
+$ fleet-models tiers
+complex: claude-fable-5-1 (sub-fable)
+...
+unclassified: local-qwen (qwen3.6:35b-a3b-q8_0)
+```
+
+`--json` prints `{"catalog": {"commit", "sha256"}, "tiers": {"complex": [...],
+"general": [...], "focused": [...], "light": [...]}, "unclassified": [...]}`.
+Exit `2`, naming the defect, for the same catalog refusals `load_catalog()`
+raises (missing/unreadable file, hash mismatch, malformed JSON) and for a
+model the catalog lists in more than one of the four groups — a model's tier
+must be unambiguous. `tier_of_runner(runner)` is exported for plans 0235 and
+0237 to call, so the classification is read once.
+
+**Refreshing the vendored copy** is a cross-repository, reviewed change, never
+a hand-edit: `operator/modeltiers`'s `bin/vendor-catalog <this checkout>`
+writes both `config/model-catalog.json` and `config/model-catalog.pin.json`
+from that repository's `catalog.json` at `HEAD`, pinned by commit and sha256;
+commit the two files as they come out and cite the commit vendored from. This
+vendored at operator/modeltiers commit `208d0916e8a37c486a71f656d2e0d1885c448329`
+(PR #12, "claude-sonnet-5 and the Codex gpt-5.6 ids join their classes").
+
+**This plan changes no seat, runner or routing.** It only makes the tiers
+readable; plans 0235-0237 act on them, each with its own review.

@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""fleet-pulls — an index of every pull request of every repository in
+config/repos.conf, kept current by one small forge request on a normal sweep
+(plan 0223).
+
+  fleet-pulls status [--json]          the sync row, counts by state, plan-marked rows
+  fleet-pulls show REPO NUMBER         one row as JSON
+
+THIS FILE IS A SOURCE, NOT A SECOND WRITER — the same contract `bin/fleet-ci`
+documents for itself. `bin/fleet-collect` loads it every sweep and calls
+`sync(con)`; the tables (`pull_request`, `pull_request_sync`) are created by
+fleet-collect's own SCHEMA, so there is one owner of the schema and of
+`PRAGMA user_version`. The commands above only READ, and open the database
+read-only. There is deliberately no `ingest` command, for the same reason
+`bin/fleet-ci` gives: a second process writing these tables would be a second
+writer on a database whose collector refuses to run against a version it did
+not stamp.
+
+THE READ. `GET /repos/issues/search?type=pulls&state=all&owner=<owner>`
+(Forgejo's issues-index search, scoped to every repository the token can see
+under one owner at once) rather than one `/pulls` or `/issues` call per
+repository — measured against operator's 2026-11-15 pull-request count at 59
+pages / 26.8s for the first full walk, against 68-of-68 404s and a 621ms
+median for the per-plan commit/path lookups this plan's Boundaries forbid
+relying on instead.
+
+WHAT IS STORED, AND WHY NOT THE BODY. A pull request's title and body are
+free text a partner or a session wrote, and fleet.db is read by Lynceus,
+which is published. Only facts DERIVED from the body are kept — a `Plan:
+<id>` marker, whether it opens with intakebot's filing marker, and (only then,
+only from intakebot, only from one exact hidden HTML-comment line) a filer's
+forge user id and display name. The body and title themselves are read,
+used to derive those facts, and discarded every sweep.
+
+TRUST. The `intakebot-filed-by` comment is read only from a body whose AUTHOR is
+the `intakebot` forge account and which starts with intakebot's own filing marker —
+never from the visible "Submitted by ..." sentence, which is prose for
+people and may be reworded. This still does not prove who typed the name:
+anyone with write access to the pull request can edit its description after
+intakebot opens it, Forgejo's API does not record who last edited a pull
+request's body, and this source has no way to tell an edited body from the
+one intakebot wrote. The name this writes is a label on the owner's console, not
+evidence of who did something — see docs/fleet-db.md's "Pull requests"
+section for the long form.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import unicodedata
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+_BIN = Path(__file__).resolve().parent
+
+_forge_loader = importlib.machinery.SourceFileLoader(
+    "fleetforge", str(_BIN / "fleetforge.py"))
+_forge_spec = importlib.util.spec_from_loader("fleetforge", _forge_loader)
+fleetforge = importlib.util.module_from_spec(_forge_spec)
+_forge_loader.exec_module(fleetforge)
+
+DB = os.path.expanduser(os.environ.get("FLEET_DB", "~/dev/.fleet/fleet.db"))
+FORGEJO_URL = (os.environ.get("FLEET_FORGEJO_URL", "").strip().rstrip("/")
+               or "http://forge.example:3000")
+OWNER = os.environ.get("FLEET_FORGE_OWNER", "operator")
+
+PAGE = 50
+BUDGET_SECONDS = int(os.environ.get("FLEET_PULLS_BUDGET", "15"))
+REQUEST_TIMEOUT = 10
+# Every window after the first full walk re-asks this far before the last
+# completed instant, so a pull request that changed in the few seconds
+# around that instant is never missed to a race between "when the forge
+# answered" and "when we recorded it as covered".
+OVERLAP_SECONDS = 300
+
+
+def _load_ci():
+    """bin/fleet-ci, by path -- the one place the implbot token comes from
+    (its own `_token()`, built on ~/bin/fetch-forgejo-token.sh: operator/hosttools
+    bin/fetch-forgejo-token.sh at e6227b5, its last change as of this file).
+    Sharing it, rather than a second copy, means one rule and one refusal of
+    an admin helper for both forge sources fleet-collect runs."""
+    path = _BIN / "fleet-ci"
+    loader = importlib.machinery.SourceFileLoader("fleet_ci_for_pulls", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_models():
+    """bin/fleet-models, by path -- for `_conf_repos()`, the same reader of
+    config/repos.conf the collector already uses."""
+    path = _BIN / "fleet-models"
+    loader = importlib.machinery.SourceFileLoader("fleet_models_for_pulls", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# -------------------------------------------------------------- parse_body
+#
+# Plan 0223 D2. Mirrors operator/intakebot `lab/file.py` (origin/main 72f4635d,
+# 2026-10-20): `PR_BODY`, `filing_marker`, `filed_by_marker`, `USER_ID`,
+# `AUTHOR = ("intakebot", ...)`. And fleet-plan's own INTAKEBOT_MARKER (bin/fleet-plan
+# line 1848) -- tests/test_fleet_pulls.py asserts the two stay equal.
+INTAKEBOT_MARKER = "Filed by intakebot from an accepted business plan"
+_PLAN_LINE_RE = re.compile(r"^Plan: (\S+)\s*$")
+_FILED_BY_RE = re.compile(
+    r"^<!-- intakebot-filed-by: user=(usr_[0-9A-HJKMNP-TV-Z]{26}) name=(\S*) -->$")
+# intakebot's own trailing comment -- the filed-by line, when trusted at all, is
+# trusted only as the second-to-last line of a body that ENDS in this one
+# (plan 0223 D2), never merely because something upstream of the last line
+# happens to match `_FILED_BY_RE`.
+_FILING_LINE_RE = re.compile(r"^<!-- intakebot-filing: job=\S+ ref=\S+ bp=\S+ v=\S+ -->$")
+# The only characters hecate writes into the name field (it writes `-` as
+# `%2D`) -- anything else, including a raw `-`, is not this shape at all.
+_NAME_FIELD_SHAPE_RE = re.compile(r"^[A-Za-z0-9_.~%]*$")
+
+
+def _valid_filed_by_name(name):
+    """At most 40 characters, at least one letter, and every character a
+    Unicode letter, a combining mark, a space, or one of `. ' -`. The name is
+    typed by a partner and shown in an app: a reader stricter than the writer
+    loses a name, a looser one is how markup reaches a screen (plan 0223
+    Boundaries)."""
+    if not name or len(name) > 40:
+        return False
+    has_letter = False
+    for ch in name:
+        cat = unicodedata.category(ch)
+        if cat.startswith("L"):
+            has_letter = True
+            continue
+        if cat.startswith("M") or ch in " .'-":
+            continue
+        return False
+    return has_letter
+
+
+def parse_body(body, author):
+    """(plan_marker, intakebot_marker, filed_by_user, filed_by_name) from a pull
+    request's BODY, read transiently -- the body itself is never stored (see
+    the module docstring). `author` is the forge login that opened the pull
+    request, lower-case.
+
+    Lines are split on LF with a trailing CR dropped, and trailing empty
+    lines are ignored before anything below looks at "the last line" or "the
+    second-to-last line"."""
+    text = body or ""
+    raw_lines = text.split("\n")
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in raw_lines]
+    while lines and lines[-1] == "":
+        lines.pop()
+
+    plan_marker = None
+    for ln in lines:
+        m = _PLAN_LINE_RE.match(ln)
+        if m:
+            plan_marker = m.group(1)
+            break
+
+    intakebot_marker = 1 if text.startswith(INTAKEBOT_MARKER) else 0
+
+    filed_by_user = filed_by_name = None
+    if (author == "intakebot" and intakebot_marker and len(lines) >= 2
+            and _FILING_LINE_RE.match(lines[-1])):
+        m = _FILED_BY_RE.match(lines[-2])
+        if m:
+            filed_by_user, name_field = m.group(1), m.group(2)
+            if name_field and _NAME_FIELD_SHAPE_RE.match(name_field):
+                try:
+                    decoded = urllib.parse.unquote(name_field, errors="strict")
+                except UnicodeDecodeError:
+                    decoded = None
+                if decoded is not None and _valid_filed_by_name(decoded):
+                    filed_by_name = decoded
+    return plan_marker, intakebot_marker, filed_by_user, filed_by_name
+
+
+# ----------------------------------------------------------------- the source
+class _PullsForge(fleetforge.Forge):
+    """fleetforge.Forge plus the one verb this needs and the module lacks --
+    the same precedent `_CiForge` in bin/fleet-ci sets, and for the same
+    reason: fleetforge.py is outside this plan's lane (a verb added there owes
+    the GitHub backend an implementation nothing here would use)."""
+    __slots__ = ()
+
+    def search_pulls(self, owner, page=1, limit=PAGE, since=None):
+        return self._request(
+            "GET", "/repos/issues/search",
+            query={"type": "pulls", "state": "all", "owner": owner,
+                   "page": page, "limit": limit, "since": since})
+
+
+class _Unreachable(Exception):
+    """An HTTP status other than 200, or a body that is not a list."""
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_minus(iso, seconds):
+    t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return (t - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _repo_digest(repos):
+    return hashlib.sha256(
+        "\n".join(sorted(r.lower() for r in repos)).encode()).hexdigest()
+
+
+_SYNC_COLUMNS = ("attempted_at", "succeeded_at", "error", "complete_through",
+                  "backfill_page", "walk_started_at", "repos_digest",
+                  "window_since", "window_page")
+
+
+def _read_sync(con):
+    row = con.execute(
+        f"SELECT {', '.join(_SYNC_COLUMNS)} FROM pull_request_sync WHERE id=1").fetchone()
+    if row is None:
+        return dict.fromkeys(_SYNC_COLUMNS)
+    return dict(zip(_SYNC_COLUMNS, row))
+
+
+def _write_sync(con, now, fields):
+    """The one helper that writes `pull_request_sync`. `updated_at` moves
+    only when a stored fact differs from the one just written (plan 0223
+    Boundaries: a row stamped on every sweep answers "when did this change"
+    with the time of the last look)."""
+    existing = con.execute(
+        f"SELECT {', '.join(_SYNC_COLUMNS)} FROM pull_request_sync WHERE id=1").fetchone()
+    new = tuple(fields[c] for c in _SYNC_COLUMNS)
+    if existing is None:
+        con.execute(
+            f"INSERT INTO pull_request_sync (id, {', '.join(_SYNC_COLUMNS)},"
+            f" created_at, updated_at) VALUES (1, {','.join('?' * len(_SYNC_COLUMNS))}, ?, ?)",
+            (*new, now, now))
+        return
+    if tuple(existing) != new:
+        con.execute(
+            f"UPDATE pull_request_sync SET "
+            + ", ".join(f"{c}=?" for c in _SYNC_COLUMNS)
+            + ", updated_at=? WHERE id=1",
+            (*new, now))
+
+
+_PR_COLUMNS = ("state", "opened_at", "closed_at", "merged_at", "author",
+               "plan_marker", "intakebot_marker", "filed_by_user", "filed_by_name",
+               "forge_updated_at")
+
+
+def _write_pull_request(con, repo, number, facts, now):
+    """The one helper that writes `pull_request`. `created_at` is set on
+    insert only; `updated_at` moves only when a stored fact changed. Returns
+    True when the row was inserted or a fact changed, False when nothing
+    about it was new."""
+    existing = con.execute(
+        f"SELECT {', '.join(_PR_COLUMNS)} FROM pull_request WHERE repo=? AND number=?",
+        (repo, number)).fetchone()
+    new = tuple(facts[c] for c in _PR_COLUMNS)
+    if existing is None:
+        con.execute(
+            f"INSERT INTO pull_request (repo, number, {', '.join(_PR_COLUMNS)},"
+            f" created_at, updated_at) VALUES (?,?,{','.join('?' * len(_PR_COLUMNS))},?,?)",
+            (repo, number, *new, now, now))
+        return True
+    if tuple(existing) != new:
+        con.execute(
+            f"UPDATE pull_request SET "
+            + ", ".join(f"{c}=?" for c in _PR_COLUMNS)
+            + ", updated_at=? WHERE repo=? AND number=?",
+            (*new, now, repo, number))
+        return True
+    return False
+
+
+def _ingest_page(con, items, conf_set, now, counts):
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        repo_obj = item.get("repository")
+        full_name = (repo_obj or {}).get("full_name") or ""
+        if not full_name or full_name.lower() not in conf_set:
+            counts["skipped_repo"] += 1
+            continue
+        number = item.get("number")
+        if not isinstance(number, int):
+            continue
+        pr = item.get("pull_request") or {}
+        merged = bool(pr.get("merged"))
+        state = "merged" if merged else str(item.get("state") or "")
+        if state not in ("open", "closed", "merged"):
+            counts["skipped_repo"] += 1
+            continue
+        author = str((item.get("user") or {}).get("login") or "").lower()
+        plan_marker, intakebot_marker, filed_by_user, filed_by_name = parse_body(
+            item.get("body"), author)
+        facts = {
+            "state": state,
+            "opened_at": item.get("created_at"),
+            "closed_at": item.get("closed_at"),
+            "merged_at": pr.get("merged_at") if merged else None,
+            "author": author,
+            "plan_marker": plan_marker,
+            "intakebot_marker": intakebot_marker,
+            "filed_by_user": filed_by_user,
+            "filed_by_name": filed_by_name,
+            "forge_updated_at": item.get("updated_at"),
+        }
+        changed = _write_pull_request(con, full_name.lower(), number, facts, now)
+        counts["changed" if changed else "unchanged"] += 1
+
+
+def _fetch_page(forge, owner, page, since):
+    status, body = forge.search_pulls(owner, page=page, limit=PAGE, since=since)
+    if status != 200 or not isinstance(body, list):
+        raise _Unreachable(f"HTTP {status}" if status else "unreachable")
+    return body
+
+
+def _run_full_walk(con, forge, owner, conf_set, digest, state, deadline, now, counts, report):
+    """Runs (or resumes) a full walk, page by page, committing after each.
+    Returns an updated copy of `state`."""
+    state = dict(state)
+    if state["backfill_page"] is None:
+        state["backfill_page"] = 1
+        state["walk_started_at"] = _now()
+        # Recorded at the START of the walk, not only at its end: a resumed
+        # call compares this against repos.conf's CURRENT digest (see
+        # `sync`) to tell "repos.conf hasn't moved since this walk began"
+        # from "it has", and a page already read under a stale scope would
+        # otherwise permanently miss a repo added (or drop one removed)
+        # mid-walk while the finished walk still reports complete.
+        state["repos_digest"] = digest
+    page = state["backfill_page"]
+    while True:
+        if time.monotonic() > deadline:
+            report["failures"].append("pulls: time budget exhausted mid-walk")
+            state["backfill_page"] = page
+            return state
+        body = _fetch_page(forge, owner, page, None)
+        _ingest_page(con, body, conf_set, now, counts)
+        con.commit()
+        if len(body) < PAGE:
+            state["complete_through"] = state["walk_started_at"]
+            state["backfill_page"] = None
+            state["walk_started_at"] = None
+            state["repos_digest"] = digest
+            return state
+        page += 1
+        state["backfill_page"] = page
+
+
+def _run_window(con, forge, owner, conf_set, state, deadline, now, sweep_started, counts, report):
+    """Runs (or resumes) one incremental window. Returns an updated copy of
+    `state`."""
+    state = dict(state)
+    if state["window_since"] is None:
+        state["window_since"] = _iso_minus(state["complete_through"], OVERLAP_SECONDS)
+        state["window_page"] = 1
+    page = state["window_page"]
+    since = state["window_since"]
+    while True:
+        if time.monotonic() > deadline:
+            report["failures"].append("pulls: time budget exhausted mid-window")
+            state["window_page"] = page
+            return state
+        body = _fetch_page(forge, owner, page, since)
+        _ingest_page(con, body, conf_set, now, counts)
+        con.commit()
+        if len(body) < PAGE:
+            state["complete_through"] = sweep_started
+            state["window_since"] = None
+            state["window_page"] = None
+            return state
+        page += 1
+        state["window_page"] = page
+
+
+def sync(con, forge=None, repos=None):
+    """One sweep of the pulls source. Returns {"summary": str, "failures":
+    [str]} and never raises for an environmental reason -- a missing token, an
+    unreachable forge, or a page that is not a list are failures recorded in
+    `pull_request_sync.error` and the returned report, never exceptions.
+
+    `forge` and `repos` are for callers that already have them (the tests);
+    otherwise the token comes from bin/fleet-ci's `_token()` and the repo
+    list from config/repos.conf via bin/fleet-models' `_conf_repos()`."""
+    report = {"summary": "", "failures": []}
+    now = time.time()
+    attempted_at = _now()
+    deadline = time.monotonic() + BUDGET_SECONDS
+
+    token_error = None
+    if forge is None:
+        try:
+            forge = _PullsForge(FORGEJO_URL, _load_ci()._token(), timeout=REQUEST_TIMEOUT)
+        except Exception as e:
+            token_error = str(e)
+
+    repos_error = None
+    if repos is None:
+        try:
+            repos = _load_models()._conf_repos()
+        except Exception as e:
+            repos_error = f"{e.__class__.__name__}: {e}"
+
+    state = _read_sync(con)
+    counts = {"changed": 0, "unchanged": 0, "skipped_repo": 0}
+
+    if token_error is not None:
+        report["failures"].append(f"no Forgejo token ({token_error}); index not refreshed")
+        state["attempted_at"] = attempted_at
+        state["error"] = f"no token: {token_error}"
+        _write_sync(con, now, state)
+        con.commit()
+        report["summary"] = "no token; index not refreshed"
+        return report
+
+    if repos_error is not None:
+        # An empty repo set is never a valid stand-in for "repos.conf could
+        # not be read": walking with one would mark every item out of scope,
+        # record THAT empty digest as what a finished walk covered, and so
+        # force a second full walk once repos.conf is readable again. Stop
+        # before touching the walk/window state at all, the same way a
+        # missing token does.
+        report["failures"].append(f"repos.conf unreadable ({repos_error}); index not refreshed")
+        state["attempted_at"] = attempted_at
+        state["error"] = f"repos.conf unreadable: {repos_error}"
+        _write_sync(con, now, state)
+        con.commit()
+        report["summary"] = "repos.conf unreadable; index not refreshed"
+        return report
+
+    conf_set = {r.lower() for r in repos}
+    digest = _repo_digest(repos)
+
+    error = None
+    try:
+        if state["backfill_page"] is not None and state["repos_digest"] != digest:
+            # repos.conf changed since this walk began: a page already read
+            # under the old scope may have skipped an item that belongs in
+            # scope now (or kept one that no longer does), and that page is
+            # never revisited otherwise. Discard the in-progress walk and
+            # restart at page 1 under the current scope -- rows already
+            # written are by key, so nothing already indexed is lost or
+            # doubled by walking it again (plan 0223 D2).
+            state = dict(state)
+            state["backfill_page"] = None
+            state["walk_started_at"] = None
+        if state["backfill_page"] is not None:
+            state = _run_full_walk(con, forge, OWNER, conf_set, digest, state,
+                                   deadline, now, counts, report)
+        elif state["complete_through"] is None or state["repos_digest"] != digest:
+            state = _run_full_walk(con, forge, OWNER, conf_set, digest, state,
+                                   deadline, now, counts, report)
+        elif state["window_since"] is not None:
+            state = _run_window(con, forge, OWNER, conf_set, state, deadline, now,
+                                attempted_at, counts, report)
+        else:
+            state = _run_window(con, forge, OWNER, conf_set, state, deadline, now,
+                                attempted_at, counts, report)
+    except _Unreachable as e:
+        error = str(e)
+        report["failures"].append(f"pulls: {error}")
+
+    state["attempted_at"] = attempted_at
+    state["error"] = error
+    state["succeeded_at"] = attempted_at if error is None else state["succeeded_at"]
+    _write_sync(con, now, state)
+    con.commit()
+
+    mode = ("backfill at page %s" % state["backfill_page"] if state["backfill_page"] is not None
+            else "window pending at page %s" % state["window_page"] if state["window_since"] is not None
+            else "complete through %s" % state["complete_through"])
+    report["summary"] = (
+        f"{counts['changed']} changed, {counts['unchanged']} unchanged "
+        f"({counts['skipped_repo']} skipped, out of scope); {mode}")
+    return report
+
+
+# ------------------------------------------------------------------- the CLI
+def _qualify(repo):
+    return repo if "/" in repo else f"{OWNER}/{repo}"
+
+
+class _Absent(Exception):
+    """The database, or its pull-request tables, are not there."""
+
+
+def _connect(db):
+    path = os.path.expanduser(db)
+    if not os.path.exists(path):
+        raise _Absent(f"no database at {path} — nothing has been collected here")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    have = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"pull_request", "pull_request_sync"} <= have:
+        raise _Absent(
+            f"{path} has no pull_request table. Either fleet-collect on this host "
+            "predates plan 0223 (its pin has not advanced) or it has not run since.")
+    return con
+
+
+def cmd_status(args):
+    con = _connect(args.db)
+    sync_row = con.execute(
+        f"SELECT {', '.join(_SYNC_COLUMNS)} FROM pull_request_sync WHERE id=1").fetchone()
+    sync_dict = dict(zip(_SYNC_COLUMNS, sync_row)) if sync_row else dict.fromkeys(_SYNC_COLUMNS)
+    by_state = dict(con.execute(
+        "SELECT state, COUNT(*) FROM pull_request GROUP BY state").fetchall())
+    marked = con.execute(
+        "SELECT COUNT(*) FROM pull_request WHERE plan_marker IS NOT NULL").fetchone()[0]
+    if args.json:
+        print(json.dumps({"sync": sync_dict, "by_state": by_state, "plan_marked": marked}))
+        return 0
+    if sync_row is None:
+        print("no sweep has run yet", file=sys.stderr)
+    elif sync_dict["error"]:
+        print(f"WARNING: the last sweep FAILED at {sync_dict['attempted_at']} "
+              f"({sync_dict['error']}); data below is as of "
+              f"{sync_dict['succeeded_at'] or 'never'}", file=sys.stderr)
+    else:
+        print(f"synced {sync_dict['succeeded_at']}")
+    if sync_dict["backfill_page"] is not None:
+        print(f"full walk in progress, next page {sync_dict['backfill_page']}")
+    if sync_dict["window_since"] is not None:
+        print(f"window pending since {sync_dict['window_since']}, next page "
+              f"{sync_dict['window_page']}")
+    print("by state: " + (", ".join(f"{s} {n}" for s, n in sorted(by_state.items())) or "none"))
+    print(f"plan-marked: {marked}")
+    return 0
+
+
+def cmd_show(args):
+    repo = _qualify(args.repo).lower()
+    con = _connect(args.db)
+    row = con.execute(
+        "SELECT repo, number, state, opened_at, closed_at, merged_at, author, plan_marker,"
+        " intakebot_marker, filed_by_user, filed_by_name, forge_updated_at, created_at, updated_at"
+        " FROM pull_request WHERE repo=? AND number=?", (repo, args.number)).fetchone()
+    if row is None:
+        print(f"no pull request {args.number} recorded for {repo}", file=sys.stderr)
+        return 1
+    cols = ("repo", "number", "state", "opened_at", "closed_at", "merged_at", "author",
+            "plan_marker", "intakebot_marker", "filed_by_user", "filed_by_name",
+            "forge_updated_at", "created_at", "updated_at")
+    print(json.dumps(dict(zip(cols, row)), sort_keys=True))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-pulls", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=DB, help="fleet.db (default $FLEET_DB or ~/dev/.fleet/fleet.db)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("status", help="the sync row, counts by state, plan-marked rows")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("show", help="one pull request's stored row")
+    p.add_argument("repo")
+    p.add_argument("number", type=int)
+    p.set_defaults(fn=cmd_show)
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except _Absent as e:
+        print(f"fleet-pulls: {e}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        print(f"fleet-pulls: could not read the database ({e.__class__.__name__}: {e})",
+              file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

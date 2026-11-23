@@ -363,12 +363,23 @@ def test_a_held_failure_with_a_marked_pr_is_not_requeued(
 
 
 def test_a_quota_failure_after_work_began_is_never_requeued(mp, fc, fq, tmp_path):
+    """Never requeued, with the gate closed or open: work exists (ADR-0012).
+
+    Until ADR-0033 (2026-11-13) this also asserted that no gate closed, which
+    followed from the class and was not a decision of its own. The limit is as
+    real after work began as before it, so the stopped account's gate now
+    closes; what a dispatch with an open pull request does when it reopens is
+    tests/test_mopsus_resume_interrupted.py's."""
     reason = QUOTA_REASON.replace("before any work", "after work began")
     lease, db, conf = _mech(mp, fc, tmp_path, reason=reason)
-    assert mp.classify(reason) != "quota"
+    assert mp.classify(reason) == "quota-after-work"
     _sweep(mp, db, conf)
-    assert fq.gate("session", db) is None
+    assert fq.gate("session", db)["state"] == "closed"
     assert _events(tmp_path, "plan-requeued") == []
+    fq.open_gate("session", "owner", db=db)
+    _sweep(mp, db, conf)
+    assert _events(tmp_path, "plan-requeued") == []
+    assert mp.lib.read_lease(lease)["state"] == "active"
 
 
 def test_a_stop_older_than_the_last_open_does_not_hold_and_requeues_at_once(

@@ -392,6 +392,126 @@ def test_a_claude_result_is_read_as_before(orch):
     assert orch.WRITER_RESULT_READERS.get("claude") is None
 
 
+# ------------------------------------------------- codex's own failure record
+#
+# plan 0195 D3, done by hand 2026-11-13. The two terminal records are the ones
+# lynceus 0046's codex writer ended on (and eunomia 0040, 0179 and 0184): the
+# message is codex's own, whole. The early `error` ITEM is the one eunomia
+# 0184's transcript opens with, on a run that then did nothing but hit the
+# limit; codex prints it on runs that go on to work too.
+CODEX_LIMIT = ("You've hit your usage limit. Upgrade to Pro "
+               "(https://chatgpt.com/explore/pro), visit "
+               "https://chatgpt.com/codex/settings/usage to purchase more credits "
+               "or try again at 12:59 PM.")
+CODEX_EARLY_ERROR_ITEM = {"type": "item.completed", "item": {
+    "id": "item_0", "type": "error",
+    "message": "Skill descriptions were shortened to fit the skills context budget."}}
+CODEX_LIMIT_TAIL = ({"type": "error", "message": CODEX_LIMIT},
+                    {"type": "turn.failed", "error": {"message": CODEX_LIMIT}})
+
+
+def _jsonl(*records):
+    return "\n".join(json.dumps(r) for r in records)
+
+
+def _codex_run(orch, wt, tmp_path, stream, rc):
+    stub, _ = _stub(tmp_path, _prints(stream), rc=rc)
+    _ctx(orch)
+    return orch.run_implementer(wt, "p", CRED, _runner(orch, "sub-codex", stub), "L",
+                                Log())
+
+
+def test_a_codex_usage_limit_is_a_backend_error_mopsus_reads_as_quota(
+        orch, wt, tmp_path):
+    """The session now carries what a Claude session's `result` record gives,
+    so the first run's existing stop words it `session ended on a backend error
+    before any work: API 429 ...`. tests/test_mopsus_classify.py pins that
+    exact reason as `quota`, and tests/test_mopsus_vendor_recovery.py pins that
+    a codex lease's `quota` stop closes `vendor:codex` and not Claude's gates."""
+    stream = _jsonl({"type": "thread.started", "thread_id": "t"},
+                    {"type": "turn.started"}, CODEX_EARLY_ERROR_ITEM, *CODEX_LIMIT_TAIL)
+    s = _codex_run(orch, wt, tmp_path, stream, rc=1)
+    assert s.exit_code == 1 and s.auth_error is None
+    assert s.backend_error == {"status": 429,
+                               "message": CODEX_LIMIT[:orch.BACKEND_MESSAGE_CHARS]}
+    reason = (f"session ended on a backend error before any work: API "
+              f"{s.backend_error['status']} after 12s — {s.backend_error['message']}")
+    assert reason == CODEX_QUOTA_REASON
+    assert _git(wt, "ls-remote", "origin") == "", "a failed run still publishes nothing"
+
+
+# the same literal tests/test_mopsus_classify.py lists under `quota`
+CODEX_QUOTA_REASON = (
+    "session ended on a backend error before any work: API 429 after 12s — "
+    "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+    "visit https://chatgpt.com/codex/settings/")
+
+
+def test_an_early_codex_error_item_on_a_run_that_worked_is_not_one(orch, wt, tmp_path):
+    """Only the LAST record is read. This item opens runs that go on to work."""
+    stream = _jsonl({"type": "thread.started", "thread_id": "t"}, CODEX_EARLY_ERROR_ITEM,
+                    {"type": "item.completed", "item": {"id": "i1", "type": "agent_message",
+                                                        "text": "done"}},
+                    {"type": "turn.completed", "usage": {"output_tokens": 9}})
+    assert _codex_run(orch, wt, tmp_path, stream, rc=0).backend_error is None
+    assert orch.read_codex_backend_error(stream) is None
+
+
+def test_a_codex_limit_record_on_a_run_that_exited_zero_is_not_one(orch, wt, tmp_path):
+    """The reader itself would return it; the session does not ask the reader
+    unless the run failed."""
+    stream = _jsonl(*CODEX_LIMIT_TAIL)
+    assert orch.read_codex_backend_error(stream) is not None
+    assert _codex_run(orch, wt, tmp_path, stream, rc=0).backend_error is None
+
+
+def test_a_codex_limit_that_is_not_the_last_record_is_not_one(orch):
+    stream = _jsonl(*CODEX_LIMIT_TAIL, {"type": "turn.completed", "usage": {}})
+    assert orch.read_codex_backend_error(stream) is None
+
+
+def test_a_codex_failure_that_names_no_limit_is_left_as_it_was(orch, wt, tmp_path):
+    """No such record has been seen on this install. It is not given a status
+    nobody measured, so the stop keeps today's reason and mopsus requeues
+    nothing."""
+    stream = _jsonl({"type": "error", "message": "stream disconnected"},
+                    {"type": "turn.failed", "error": {"message": "stream disconnected"}})
+    assert _codex_run(orch, wt, tmp_path, stream, rc=1).backend_error is None
+
+
+def test_a_top_level_codex_error_record_that_ends_the_run_is_read(orch):
+    assert orch.read_codex_backend_error(_jsonl(CODEX_LIMIT_TAIL[0])) == {
+        "status": 429, "message": CODEX_LIMIT[:orch.BACKEND_MESSAGE_CHARS]}
+    assert orch.read_codex_backend_error("") is None
+    assert orch.read_codex_backend_error("plain words\n") is None
+    assert orch.read_codex_backend_error(_jsonl({"type": "turn.failed", "error": "x"})) is None
+
+
+def test_a_token_in_codexs_message_is_redacted_before_it_is_cut(orch):
+    tok = "ghp_" + "a1B2c3D4e5" * 4
+    stream = _jsonl({"type": "turn.failed",
+                     "error": {"message": f"usage limit for {tok} " + "x" * 400}})
+    be = orch.read_codex_backend_error(stream)
+    assert be["status"] == 429 and tok not in be["message"]
+    assert "[redacted:" in be["message"]
+    assert len(be["message"]) <= orch.BACKEND_MESSAGE_CHARS
+
+
+def test_only_codex_has_a_backend_reader(orch):
+    """antigravity and muse have recorded no failing writer session to read a
+    shape from, so neither is given a reader."""
+    assert set(orch.WRITER_BACKEND_READERS) == {"openai"}
+
+
+def test_a_claude_sessions_own_record_still_wins(orch, wt, tmp_path):
+    """A stream-json `result` error is read first, whatever the family's reader
+    would say."""
+    stream = _jsonl({"type": "result", "is_error": True, "api_error_status": 500,
+                     "result": "API Error: 500"}, *CODEX_LIMIT_TAIL)
+    s = _codex_run(orch, wt, tmp_path, stream, rc=1)
+    assert s.backend_error == {"status": 500, "message": "API Error: 500"}
+
+
 # ------------------------------------------------------- the denied action
 #
 # plan 0192. The exact shape twice recorded in production (the 0179 and 0184

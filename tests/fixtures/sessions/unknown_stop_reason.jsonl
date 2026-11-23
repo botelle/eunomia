@@ -1,0 +1,2 @@
+{"type": "user", "message": {"content": "do something unusual"}}
+{"type": "assistant", "message": {"stop_reason": "refusal", "content": [{"type": "text", "text": "I can't help with that."}]}}

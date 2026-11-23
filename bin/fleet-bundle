@@ -15,8 +15,11 @@ never fetched. Ten of eunomia's twelve CLIs pass `description=__doc__` to
 argparse, so `--help` is not a contract artifact — see the ADR. One prose
 document is carried whole and on purpose: `DECLARED_BEHAVIOUR_PATH`, a
 hand-written file this generator does not produce and cannot verify beyond
-byte-identity (plan 0019) — see docs/declared-behaviour.md's own boundaries
-for what keeps that file safe to send.
+byte-identity (plan 0019) — see docs/declared-behaviour/README.md's own
+boundaries for what keeps that document safe to send. It lives either as
+one file, `docs/declared-behaviour.md`, or as a directory of files, one per
+program plus a README and a records file (plan 0221); this builder reads
+whichever layout the repository has and carries it whole either way.
 
 Implementation never appears because no file is copied. Every section is built
 from a parsed AST or from a live parser object, so a function body has no route
@@ -37,12 +40,15 @@ from pathlib import Path
 BUNDLE_VERSION = 1
 SENTINEL = "<<<FLEET-BUNDLE-JSON>>>"
 
-# The one hand-written file this builder carries whole (plan 0019). An
-# allowlist of exactly one path, deliberately: this builder's whole
-# guarantee elsewhere is that nothing enters the bundle unless code put it
-# there on purpose, and a second hand-written path would be a second place
-# that guarantee has to be re-argued.
+# The one hand-written file (or, since plan 0221, directory of files) this
+# builder carries whole (plan 0019). An allowlist of exactly one path,
+# deliberately: this builder's whole guarantee elsewhere is that nothing
+# enters the bundle unless code put it there on purpose, and a second
+# hand-written path would be a second place that guarantee has to be
+# re-argued. The gap target stays this single string in both layouts —
+# `bin/fleet-lane`'s gate 5 matches it and is not part of this plan's lease.
 DECLARED_BEHAVIOUR_PATH = "docs/declared-behaviour.md"
+DECLARED_BEHAVIOUR_DIR = "docs/declared-behaviour"
 
 # The allowlist that makes "no prose" a property of construction. Adding a
 # field here is the only way prose can enter a CLI section, which is what puts
@@ -692,6 +698,64 @@ def _repo_name(root):
     return root.name
 
 
+def _declared_behaviour(root):
+    """The repository's declared-behaviour text, or the gap that explains
+    its absence (plan 0221). Exactly one of the two return values is not
+    `None`.
+
+    The single file, when it is there, as before plan 0221. Otherwise the
+    directory: `README.md`, then every other `*.md` file except
+    `records.md` in byte order of file name, then `records.md`, joined so
+    each part ends with exactly one blank line before the next. A missing
+    `README.md` or `records.md`, a non-`.md` file, or both the file and the
+    directory existing, is the same kind of gap as the single file being
+    absent — this document is read, never required to exist by shape.
+    """
+    single = root / DECLARED_BEHAVIOUR_PATH
+    directory = root / DECLARED_BEHAVIOUR_DIR
+    single_is_file = single.is_file()
+    directory_is_dir = directory.is_dir()
+
+    if single_is_file and directory_is_dir:
+        return None, {"target": DECLARED_BEHAVIOUR_PATH,
+                       "reason": "two declared-behaviour documents"}
+    if single_is_file:
+        return single.read_text(encoding="utf-8"), None
+    if not directory_is_dir:
+        return None, {"target": DECLARED_BEHAVIOUR_PATH,
+                       "reason": "no declared-behaviour document"}
+
+    readme = directory / "README.md"
+    records = directory / "records.md"
+    if not readme.is_file():
+        return None, {"target": DECLARED_BEHAVIOUR_PATH,
+                       "reason": f"{DECLARED_BEHAVIOUR_DIR}/README.md is missing"}
+    if not records.is_file():
+        return None, {"target": DECLARED_BEHAVIOUR_PATH,
+                       "reason": f"{DECLARED_BEHAVIOUR_DIR}/records.md is missing"}
+
+    programs = []
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.name in ("README.md", "records.md"):
+            continue
+        if entry.suffix != ".md":
+            return None, {"target": DECLARED_BEHAVIOUR_PATH,
+                           "reason": f"{DECLARED_BEHAVIOUR_DIR}/{entry.name} "
+                                     "is not a .md file"}
+        programs.append(entry)
+
+    parts = [readme.read_text(encoding="utf-8")]
+    parts += [p.read_text(encoding="utf-8") for p in programs]
+    parts.append(records.read_text(encoding="utf-8"))
+
+    joined = []
+    for i, text in enumerate(parts):
+        if i < len(parts) - 1:
+            text = text.rstrip("\n") + "\n\n"
+        joined.append(text)
+    return "".join(joined), None
+
+
 def build(root):
     root = Path(root).resolve()
     gaps, clis, vocabularies, config_keys = [], [], [], {}
@@ -743,13 +807,9 @@ def build(root):
         gaps.append({"target": f"{lang} sources",
                      "reason": f"{count} file(s); no extractor for this language{detail}"})
 
-    db_path = root / DECLARED_BEHAVIOUR_PATH
-    if db_path.is_file():
-        declared_behaviour = db_path.read_text(encoding="utf-8")
-    else:
-        declared_behaviour = None
-        gaps.append({"target": DECLARED_BEHAVIOUR_PATH,
-                     "reason": "no declared-behaviour document"})
+    declared_behaviour, declared_gap = _declared_behaviour(root)
+    if declared_gap is not None:
+        gaps.append(declared_gap)
 
     doc = {
         "bundle_version": BUNDLE_VERSION,

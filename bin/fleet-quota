@@ -8,6 +8,11 @@
   fleet-quota probe-review-path REPO   exit 0 fine, 75 broken, 1 cannot judge
   fleet-quota check [--scope S]  exit 0 open, 75 closed, 1 unknown
   fleet-quota status --json
+  fleet-quota qualify REPO POSITION RUNNER [--json]   plan 0236: may this seat's
+                 subscription take new Auto work now? Read-only, from the cached
+                 UsageBar snapshot and the gate rows alone — no inference, no
+                 probe, and nothing routes on the answer. Exit 0 qualifies, 75
+                 does not, 1 cannot be judged (docs/auto-quota.md).
 
 One row per scope in `quota_gate` (fleet.db): `session`, `weekly` (the CLAUDE
 account's meter only), `vendor:<account>` (`vendor:codex`, `vendor:gemini`,
@@ -110,6 +115,25 @@ MODEL_BUCKETS = ("fable",)
 FRESH = datetime.timedelta(minutes=30)
 # A snapshot dated in the future is a clock fault, not a fresh reading.
 FUTURE_SLACK = datetime.timedelta(minutes=5)
+
+# plan 0236 D2: the UsageBar window key a model-limit gate account (above)
+# actually reads — `MODEL_LIMITS` names the GATE it closes, this names the
+# WINDOW `read_windows` reports it under. `argon-weekly` is Gemini's own.
+MODEL_LIMIT_WINDOW_OF = {acct: f"{token}-weekly"
+                         for toks in MODEL_LIMITS.values()
+                         for token, acct in toks.items()}
+# A subscription's label -> the window keys that are its OWN model buckets
+# (never a whole-subscription window): `fleet-config`'s `expected_windows`
+# may never name one (plan 0236 D1), and `model_use_limit_percent` may name
+# only a bucket that is here, under the subscription being set.
+SUBSCRIPTION_MODEL_WINDOWS = {"claude": MODEL_BUCKETS,
+                              "gemini": tuple(MODEL_LIMIT_WINDOW_OF.values())}
+# Every window key that is SOME model's own bucket, across every subscription
+# — used by `qualify` to tell a genuine inventory gap apart from another
+# model's own bucket reported alongside this seat's (plan 0236 D2): neither
+# a Gemini Flash seat nor a Claude Sonnet one is ever held by a bucket that
+# belongs to a different model on the same subscription.
+_MODEL_BUCKET_WINDOWS = set(MODEL_BUCKETS) | set(MODEL_LIMIT_WINDOW_OF.values())
 
 # Overridable page sender: callers that already hold bin/orchestrator's
 # notify() (mopsus, fleet-watch) set this so every page goes through the one
@@ -482,6 +506,35 @@ def check(scope=None, db=None):
     return EX_UNKNOWN, "unknown " + ",".join(scopes)
 
 
+class GateReadFailed(RuntimeError):
+    """`qualify` (plan 0236 D2) cannot tell a missing or unreadable `fleet.db`
+    apart from `gates()`'s own `[]` for a missing one — and must not: a scope
+    with no row has never been closed and counts as open, but a database that
+    cannot be read says nothing at all, and must never be read as open."""
+
+
+def read_gates_strict(db=None):
+    """[dict, ...] — every recorded gate, raising GateReadFailed when the
+    database is missing or cannot be read, unlike `gates()` (which answers
+    `[]` for both — fine for every OTHER caller, wrong for `qualify`).
+
+    Opened true read-only (`mode=ro`), unlike `_connect`: that one always
+    runs `CREATE TABLE IF NOT EXISTS` on whatever it opens, which is a write
+    `qualify` must never make — it is documented to write nothing."""
+    path = Path(db) if db else db_path()
+    if not path.exists():
+        raise GateReadFailed(f"{path} does not exist")
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        con.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in con.execute("SELECT * FROM quota_gate ORDER BY scope")]
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise GateReadFailed(str(e)) from None
+
+
 # --- observe ------------------------------------------------------------------
 
 
@@ -571,6 +624,37 @@ def read_snapshot(now=None, path=None):
             if cur is None or pct > cur[0]:
                 scopes[scope] = (float(pct), lib.ts(reset) if reset else None, seen)
     return scopes
+
+
+def read_windows(account, path=None):
+    """{key: (percent, resets_at ts|None, as_of datetime|None)} for every
+    quota key of one account's own snapshot entry (plan 0236 D3) — unlike
+    `read_snapshot`, this never folds a vendor account's windows into one
+    scope, never drops a Claude key `read_snapshot` does not know, and never
+    falls back to the snapshot-wide `dataAsOf`.
+
+    `as_of` is the account's own freshness: its `dataAsOf` when present, else
+    its `lastSuccessAt`; `None` when it has neither, which `qualify` then
+    reads as unknown rather than guessing a time."""
+    try:
+        data = json.loads(Path(path or latest_path()).read_text())
+    except (OSError, ValueError):
+        return {}
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(accounts, dict):
+        return {}
+    acct = accounts.get(account)
+    if not isinstance(acct, dict) or not isinstance(acct.get("quotas"), dict):
+        return {}
+    as_of = parse_iso(acct.get("dataAsOf") or acct.get("lastSuccessAt"))
+    out = {}
+    for key, q in acct["quotas"].items():
+        pct = q.get("percent") if isinstance(q, dict) else None
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            continue
+        reset = parse_iso(q.get("resetsAt"))
+        out[key] = (float(pct), lib.ts(reset) if reset else None, as_of)
+    return out
 
 
 def observe(now=None, path=None, db=None):
@@ -821,6 +905,263 @@ def review_path_held(repo, db=None):
     return bool(g and g["state"] == "closed")
 
 
+# --- qualify (plan 0236 D3) ----------------------------------------------------
+#
+# `qualify(repo, position, runner)` answers whether that SEAT may take new Auto
+# work now, from the cached UsageBar snapshot and the gate rows alone — no
+# inference, no probe. Nothing here routes on the answer or moves a gate.
+
+_ORCH_MOD = None
+_CONFIG_MOD = None
+
+
+def _orchestrator():
+    global _ORCH_MOD
+    if _ORCH_MOD is None:
+        _ORCH_MOD = _load("fleet_quota_orchestrator", BIN / "orchestrator")
+    return _ORCH_MOD
+
+
+def _config_module():
+    global _CONFIG_MOD
+    if _CONFIG_MOD is None:
+        _CONFIG_MOD = _load("fleet_quota_config", BIN / "fleet-config")
+    return _CONFIG_MOD
+
+
+def _own_model_bucket(runner):
+    """The bare bucket name (`fable`), when `runner`'s model is one of
+    MODEL_BUCKETS — the same name the `model:*` gate scope and the window
+    both use. `None` for a model with no bucket of its own."""
+    parts = (runner.model or "").split("-")
+    if len(parts) >= 2 and parts[0] == "claude" and parts[1] in MODEL_BUCKETS:
+        return parts[1]
+    return None
+
+
+def seat_gate_scopes(runner, repo, position, orch):
+    """(subscription, (scope, ...)) for this seat (plan 0236 D2). `subscription`
+    is `None` (a venture implementer spending its own, unmetered subscription),
+    `orch.SEAT_UNKNOWN`, or the meter account (`claude`, `codex`, `gemini`,
+    `muse`) — never a per-use/local seat, which the caller filters out first."""
+    accounts = orch.runner_accounts(runner, repo, position)
+    first = accounts[0]
+    if first in (None, orch.SEAT_UNKNOWN):
+        return first, ()
+    scopes = []
+    if first == CLAUDE_ACCOUNT:
+        scopes += ["session", "weekly"]
+        bucket = _own_model_bucket(runner)
+        if bucket:
+            scopes.append(f"model:{bucket}")
+        # `credential` and `credential:<principal>` are the Claude account's
+        # token (docs/quota-gate.md D1, D6): they hold a claude-spending seat
+        # only, never a vendor one. A venture implementer's own credential
+        # (plan 0125); the operator's otherwise — reviewer seats always spend
+        # the operator's (runner_account's own docstring), whatever
+        # repository they review.
+        principal = orch.principal_of(repo) if position == "implementer" else None
+        scopes.append(credential_scope(principal))
+    else:
+        scopes += [vendor_scope(a) for a in accounts]
+    return first, tuple(scopes)
+
+
+def seat_windows(runner, repo, position, orch, expected):
+    """The window keys this seat is judged on: `expected` (the subscription's
+    own `expected_windows`), plus the runner's own model-bucket window, where
+    one exists — added here and only here (plan 0236 D2)."""
+    windows = list(expected)
+    bucket = _own_model_bucket(runner)
+    if bucket and bucket not in windows:
+        windows.append(bucket)
+    for acct in orch.runner_accounts(runner, repo, position)[1:]:
+        w = MODEL_LIMIT_WINDOW_OF.get(acct)
+        if w and w not in windows:
+            windows.append(w)
+    return windows
+
+
+def _fresh(as_of, now):
+    return as_of is not None and now - as_of < FRESH and as_of - now <= FUTURE_SLACK
+
+
+def is_weekly_type(key):
+    return key == "weekly" or key.endswith("-weekly")
+
+
+_WEEKDAY_INDEX = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3,
+                  "Friday": 4, "Saturday": 5, "Sunday": 6}
+
+
+def _next_weekly_occurrence(weekday, time_s, zone, after):
+    """The first `weekday HH:MM` (that zone) strictly after `after`, as a ts
+    string, rolling a past occurrence into the next week — never into the
+    past (`resolve_reset`'s own reasoning, for a configured schedule instead
+    of a parsed failure reason)."""
+    target = _WEEKDAY_INDEX.get(weekday)
+    if target is None:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(zone)
+    except Exception:
+        return None
+    hour, minute = (int(x) for x in time_s.split(":"))
+    local_after = after.astimezone(tz)
+    for days_ahead in range(8):
+        day = local_after.date() + datetime.timedelta(days=days_ahead)
+        if day.weekday() != target:
+            continue
+        cand = datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+        cand_utc = cand.astimezone(datetime.timezone.utc)
+        if cand_utc > after:
+            return lib.ts(cand_utc)
+    return None
+
+
+def _next_reset(windows, readings, reset_schedule, now):
+    """The earliest future reset among `windows`' weekly-type keys (plan 0236
+    D3): the configured `reset_schedule`'s next occurrence when one is set for
+    that key, else the snapshot's own `resetsAt`, else nothing for that key.
+    Never part of `qualifies` — an ordering hint only."""
+    candidates = []
+    for key in windows:
+        if not is_weekly_type(key):
+            continue
+        if key in reset_schedule:
+            weekday, time_s, zone = reset_schedule[key]
+            ts = _next_weekly_occurrence(weekday, time_s, zone, now)
+        else:
+            reading = readings.get(key)
+            ts = reading[1] if reading else None
+        if ts:
+            candidates.append(ts)
+    return min(candidates) if candidates else None
+
+
+def _subscription_config(subscription, db=None):
+    """{"auto_limit", "expected_windows", "model_limits", "reset_schedule"} —
+    `fleet-config`'s own resolution (`resolve_subscription_setting`), parsed.
+    Raises `cfg.ReadFailed` on an unreadable or invalid database row, which
+    `qualify` reads as 'cannot judge' (plan 0236 D3)."""
+    cfg = _config_module()
+    auto_limit, _s, _c = cfg.resolve_subscription_setting(
+        "auto_use_limit_percent", subscription, db_path=db)
+    expected_raw, _s, _c = cfg.resolve_subscription_setting(
+        "expected_windows", subscription, db_path=db)
+    model_raw, _s, _c = cfg.resolve_subscription_setting(
+        "model_use_limit_percent", subscription, db_path=db)
+    reset_raw, _s, _c = cfg.resolve_subscription_setting(
+        "reset_schedule", subscription, db_path=db)
+    return {
+        "auto_limit": auto_limit,
+        "expected_windows": cfg.parse_expected_windows(expected_raw),
+        "model_limits": cfg.parse_model_use_limit_percent(model_raw),
+        "reset_schedule": cfg.parse_reset_schedule(reset_raw),
+    }
+
+
+def qualify(repo, position, runner_name, now=None, latest_path=None,
+            config_db=None, gate_db=None):
+    """(result dict, exit code) — plan 0236 D3. Read-only: the cached UsageBar
+    snapshot and the gate rows only, no inference, no probe. Exit 0 qualifies,
+    75 does not, 1 cannot be judged."""
+    now = now or lib.now_utc()
+    orch = _orchestrator()
+    runner = orch.RUNNERS.get(runner_name)
+    if runner is None:
+        return {"qualifies": False,
+                "reason": f"unknown runner {runner_name!r}"}, EX_UNKNOWN
+
+    if runner.needs is None or runner.needs == "api_key":
+        return {"qualifies": True, "billing": "per-use", "next_reset": None}, 0
+
+    try:
+        subscription, scopes = seat_gate_scopes(runner, repo, position, orch)
+    except orch.Stop as e:
+        return {"qualifies": False, "reason": f"cannot resolve seat ({e})"}, EX_UNKNOWN
+    if subscription is orch.SEAT_UNKNOWN:
+        return {"qualifies": False, "reason": "seat unknown"}, EX_UNKNOWN
+    if subscription is None:
+        # A venture implementer spends its OWN subscription (plan 0236 D2):
+        # UsageBar does not meter it, so this is never read as per-use.
+        return {"qualifies": False, "reason": "unmetered subscription"}, EX_CLOSED
+
+    try:
+        gate_rows = {g["scope"]: g for g in read_gates_strict(db=gate_db)}
+    except GateReadFailed as e:
+        return {"qualifies": False, "reason": f"gates unreadable ({e})"}, EX_UNKNOWN
+
+    for scope in scopes:
+        g = gate_rows.get(scope)
+        if g is not None and g["state"] == "closed":
+            return {"qualifies": False, "reason": f"gate {scope} closed"}, EX_CLOSED
+
+    try:
+        cfg = _subscription_config(subscription, db=config_db)
+    except Exception as e:                               # noqa: BLE001
+        return {"qualifies": False,
+                "reason": f"config unreadable ({e.__class__.__name__}: {e})"}, EX_UNKNOWN
+
+    windows = seat_windows(runner, repo, position, orch, cfg["expected_windows"])
+    readings = read_windows(subscription, path=latest_path)
+
+    per_window = {}
+    reason = None
+    for key in windows:
+        limit = cfg["model_limits"].get(key, cfg["auto_limit"])
+        reading = readings.get(key)
+        if reading is None:
+            per_window[key] = {"state": "unknown", "percent": None,
+                               "limit": limit, "as_of": None}
+            reason = reason or f"{key} unknown: not reported"
+            continue
+        pct, _resets_at, as_of = reading
+        if not _fresh(as_of, now):
+            per_window[key] = {"state": "unknown", "percent": pct, "limit": limit,
+                               "as_of": lib.ts(as_of) if as_of else None}
+            reason = reason or f"{key} unknown: stale or missing reading"
+            continue
+        state = "at_or_above" if pct >= limit else "below"
+        per_window[key] = {"state": state, "percent": pct, "limit": limit,
+                           "as_of": lib.ts(as_of)}
+        if state == "at_or_above":
+            reason = reason or f"{key} at {pct}% >= limit {limit}%"
+
+    # A reported window outside the expected set is logged as an inventory
+    # gap, every one of them, whether or not it crosses the limit — UNLESS it
+    # is already handled elsewhere (plan 0236 D2): a `3p-*` quota (no runner
+    # spends one) or another model's own bucket (`argon-weekly` for a Flash
+    # runner, `fable` for an Opus or Sonnet one) is neither this seat's
+    # problem nor a gap. It still disqualifies only when fresh and at or
+    # above the limit, same as any other window.
+    inventory_gap = []
+    for key, reading in readings.items():
+        if key in windows or key.startswith("3p-") or key in _MODEL_BUCKET_WINDOWS:
+            continue
+        inventory_gap.append(key)
+        pct, _resets_at, as_of = reading
+        limit = cfg["model_limits"].get(key, cfg["auto_limit"])
+        if not _fresh(as_of, now):
+            per_window[key] = {"state": "unknown", "percent": pct, "limit": limit,
+                               "as_of": lib.ts(as_of) if as_of else None}
+            continue
+        state = "at_or_above" if pct >= limit else "below"
+        per_window[key] = {"state": state, "percent": pct, "limit": limit,
+                           "as_of": lib.ts(as_of)}
+        if state == "at_or_above":
+            reason = reason or f"{key} (unexpected) at {pct}% >= limit {limit}%"
+
+    next_reset = _next_reset(windows, readings, cfg["reset_schedule"], now)
+
+    if reason:
+        return {"qualifies": False, "reason": reason, "windows": per_window,
+                "next_reset": next_reset, "inventory_gap": inventory_gap}, EX_CLOSED
+    return {"qualifies": True, "windows": per_window, "next_reset": next_reset,
+            "inventory_gap": inventory_gap}, 0
+
+
 # --- CLI ----------------------------------------------------------------------
 
 
@@ -847,6 +1188,11 @@ def main(argv=None):
     k.add_argument("--scope")
     s = sub.add_parser("status")
     s.add_argument("--json", action="store_true")
+    q = sub.add_parser("qualify")
+    q.add_argument("repo")
+    q.add_argument("position")
+    q.add_argument("runner")
+    q.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
     if args.cmd == "observe":
@@ -887,6 +1233,18 @@ def main(argv=None):
             ap.error(f"unknown scope {args.scope!r}")
         code, line = check(args.scope)
         print(line)
+        return code
+    if args.cmd == "qualify":
+        result, code = qualify(args.repo, args.position, args.runner)
+        if args.json:
+            print(json.dumps(result, indent=1, sort_keys=True))
+        elif code == 0:
+            suffix = f" ({result['billing']})" if result.get("billing") else ""
+            print(f"qualifies{suffix}")
+        elif code == EX_CLOSED:
+            print(f"does not qualify: {result.get('reason')}")
+        else:
+            print(f"cannot judge: {result.get('reason')}")
         return code
     print(json.dumps({"gates": gates()}, indent=1, sort_keys=True) if args.json
           else "\n".join(f"{g['scope']}\t{g['state']}\t{g['resets_at'] or '-'}"

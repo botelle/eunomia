@@ -987,3 +987,130 @@ def test_lane_run_cap_is_reconstructed_from_the_ledger(tmp_path, monkeypatch):
     assert mod.reconstruct_fleet_setting(con)["action"] == "reconstructed"
     assert con.execute("SELECT value FROM fleet_setting WHERE key='lane_run_cap'"
                        ).fetchall() == [("sub-opus=4",)]
+
+
+# --------------------------------------------- plan 0227 D1: main_tests_contexts
+
+
+def _get_contexts(mod, repo, capsys):
+    capsys.readouterr()
+    rc = mod.main(["get", "main_tests_contexts", "--repo", repo, "--json"])
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+def test_main_tests_contexts_set_writes_the_canonical_form(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod.main(["set", "main_tests_contexts",
+                     " ci / scenarios | ci / firmware ", "--repo", "operator/x"]) == 0
+    con = sqlite3.connect(tmp_path / "fleet.db")
+    assert con.execute(
+        "SELECT value FROM repo_setting WHERE repo='operator/x' AND "
+        "key='main_tests_contexts'").fetchone() == ("ci / scenarios|ci / firmware",)
+    rc = mod.main(["get", "main_tests_contexts", "--repo", "operator/x", "--json"])
+    assert rc == 0
+    assert mod.parse_main_tests_contexts("ci / scenarios|ci / firmware") == [
+        "ci / scenarios", "ci / firmware"]
+
+
+@pytest.mark.parametrize("bad", [
+    3, "", "a\nb", "a\rb", "x" * 101,
+    "a|a", "|".join(f"p{i}" for i in range(9)),
+])
+def test_main_tests_contexts_refusals_write_nothing(tmp_path, monkeypatch, bad):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    with pytest.raises(ValueError):
+        mod.set_repo_value(con, "main_tests_contexts", "operator/x", bad)
+    assert con.execute("SELECT COUNT(*) FROM repo_setting").fetchone()[0] == 0
+    assert _events(tmp_path) == []
+
+
+def test_main_tests_contexts_first_set_refusal_creates_no_database_file(
+        tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod.main(["set", "main_tests_contexts", "", "--repo", "operator/x"]) == 1
+    assert not (tmp_path / "fleet.db").exists()
+
+
+def test_main_tests_contexts_with_no_row_reads_unset(tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    mod.connect().close()
+    rc, out, _ = _get_contexts(mod, "operator/x", capsys)
+    assert rc == 0
+    d = json.loads(out)
+    assert d == {"key": "main_tests_contexts", "repo": "operator/x", "value": None,
+                 "layer": "builtin", "source": "builtin", "changed_at": None}
+    assert mod.main(["get", "main_tests_contexts", "--repo", "operator/x"]) == 0
+    assert "main_tests_contexts = unset  [builtin]" in capsys.readouterr().out
+    assert mod.main(["unset", "main_tests_contexts", "--repo", "operator/x"]) == 0
+
+
+def test_main_tests_contexts_refuses_the_default_layer_and_names_the_fleet_key(
+        tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod.main(["set", "main_tests_contexts", "CI / tests", "--repo", "default"]) == 1
+    assert "main_tests_context_prefix" in capsys.readouterr().err
+    assert not (tmp_path / "fleet.db").exists()
+    # autonomy/intakebot_filing/review_bar still accept what they always did
+    assert mod.main(["set", "autonomy", "critical", "--repo", "default"]) == 0
+    assert mod.main(["set", "intakebot_filing", "disabled", "--repo", "default"]) == 0
+    assert mod.main(["set", "review_bar", "low", "--repo", "default"]) == 0
+
+
+def test_a_default_row_for_main_tests_contexts_is_refused_on_read(tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    con.execute(
+        "INSERT INTO repo_setting (repo, key, value, changed_at) VALUES (?,?,?,?)",
+        ("default", "main_tests_contexts", "CI / tests", "2026-01-01T00:00:00Z"))
+    con.commit()
+    con.close()
+    with pytest.raises(mod.ReadFailed):
+        mod.resolve_repo_setting("main_tests_contexts", "operator/anything",
+                                 db_path=tmp_path / "fleet.db")
+    rc, out, err = _get_contexts(mod, "operator/anything", capsys)
+    assert rc != 0 and out == "" and err
+
+
+def test_main_tests_contexts_change_emits_one_event_and_rebuilds(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod.main(["set", "main_tests_contexts", "CI / kit", "--repo", "operator/deployplane"]) == 0
+    evs = _events(tmp_path, "fleet-setting-changed")
+    assert evs[-1]["detail"] == {
+        "key": "main_tests_contexts", "repo": "operator/deployplane",
+        "old": None, "new": "CI / kit"}
+    assert all(set(e["detail"]) == set(mod.REPO_EVENT_DETAIL_KEYS) for e in evs)
+    (tmp_path / "fleet.db").unlink()
+    for ext in ("-wal", "-shm"):
+        (tmp_path / f"fleet.db{ext}").unlink(missing_ok=True)
+    _collect_events(tmp_path, monkeypatch)
+    con = sqlite3.connect(tmp_path / "fleet.db")
+    assert con.execute(
+        "SELECT repo, key, value FROM repo_setting").fetchall() == [
+        ("operator/deployplane", "main_tests_contexts", "CI / kit")]
+
+
+def test_main_tests_contexts_stored_value_that_no_longer_validates_fails_get(
+        tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    con.execute(
+        "INSERT INTO repo_setting (repo, key, value, changed_at) VALUES (?,?,?,?)",
+        ("operator/x", "main_tests_contexts", "a|a", "2026-01-01T00:00:00Z"))
+    con.commit()
+    con.close()
+    rc, out, err = _get_contexts(mod, "operator/x", capsys)
+    assert rc != 0 and out == "" and err
+
+
+def test_main_tests_context_prefix_still_gets_sets_and_defaults(tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod.cmd_show(_ns(key="main_tests_context_prefix", json=True, repo=None)) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "key": "main_tests_context_prefix", "value": "CI / tests",
+        "source": "default", "changed_at": None}
+    assert mod.main(["set", "main_tests_context_prefix", "CI / x"]) == 0
+    capsys.readouterr()
+    assert mod.cmd_show(_ns(key="main_tests_context_prefix", json=True, repo=None)) == 0
+    assert json.loads(capsys.readouterr().out)["value"] == "CI / x"

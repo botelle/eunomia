@@ -19,6 +19,10 @@ POSITIONS = (
 )
 REVIEWERS = ('plan_reviewer', 'code_reviewer')
 VENDORS = ('sub-codex', 'sub-antigravity')
+# Codex is not eligible as a tester (owner, 2026-11-16; plan 0240), so only the
+# other vendor runners are expected to be accepted there. Codex keeps its
+# reviewer seats (test_subscription_runners_hold_reviewer_seats).
+TESTER_VENDORS = tuple(r for r in VENDORS if r != 'sub-codex')
 SPAWN_REASON = 'no review spawn path yet for its harness'
 
 
@@ -86,7 +90,7 @@ def test_claude_runner_can_be_configured_and_resolved(cli, runner, position):
 
 
 @pytest.mark.covers('D3', 'D5')
-@pytest.mark.parametrize('runner', VENDORS)
+@pytest.mark.parametrize('runner', TESTER_VENDORS)
 def test_non_claude_runner_is_accepted_at_tester(cli, runner):
     result = cli('set', 'default', 'tester', runner, '--actor', 'lane-0153')
     succeeds(result)

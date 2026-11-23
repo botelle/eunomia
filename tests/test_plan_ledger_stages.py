@@ -96,7 +96,8 @@ class Db:
         self.con.executescript(fc.DISPATCH_COST_VIEW)
         self.con.execute("""CREATE TABLE review (
             forgejo_id INTEGER PRIMARY KEY, repo TEXT, pr INTEGER, round INTEGER,
-            reviewer TEXT, verdict TEXT, submitted_at TEXT, session_uuid TEXT)""")
+            reviewer TEXT, verdict TEXT, submitted_at TEXT, session_uuid TEXT,
+            findings_high INTEGER)""")
         self.con.execute("""CREATE TABLE review_attempt (
             repo TEXT, pr INTEGER, head_sha TEXT, model TEXT, outcome TEXT,
             session_uuid TEXT, started_at TEXT, stopped_at TEXT, ordinal INTEGER,
@@ -104,15 +105,24 @@ class Db:
         self.con.execute("""CREATE TABLE lane_run (
             run_id TEXT PRIMARY KEY, repo TEXT, plan TEXT, runner TEXT,
             started_at TEXT, ended_at TEXT, spawned INTEGER, outcome TEXT,
-            usage_json TEXT)""")
+            usage_json TEXT, pr INTEGER)""")
         self._line = 0
         self._review_id = 0
 
-    def _phase(self, lease, seq, ts, phase, pr=None, seconds=None, **facts):
+    def _phase(self, lease, seq, ts, phase, pr=None, seconds=None, rc=None,
+              timed_out=None, **facts):
+        """`rc`/`timed_out` are lifted columns (plan 0225): a real
+        `implementer-exit` always carries them, so this defaults `rc=0`,
+        `timed_out=0` for that phase when the caller does not say
+        otherwise — a session that is not DELIBERATELY shaped as a failure
+        here reads as one it was not."""
+        if phase == "implementer-exit":
+            rc = 0 if rc is None else rc
+            timed_out = 0 if timed_out is None else timed_out
         self._line += 1
         self.con.execute(
             "INSERT INTO dispatch_phase VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (lease, seq, ts, phase, pr, None, None, seconds, None, None, None,
+            (lease, seq, ts, phase, pr, rc, timed_out, seconds, None, None, None,
              json.dumps(facts), f"logs/{lease}.log", self._line))
 
     def _event(self, ts, etype, lease, repo, **detail):
@@ -151,13 +161,14 @@ class Db:
                         reason=reason or "boom")
         return self
 
-    def review_round(self, pr, round_n, verdict, submitted_at, repo=REPO, session_uuid=None):
+    def review_round(self, pr, round_n, verdict, submitted_at, repo=REPO, session_uuid=None,
+                     findings_high=0):
         self._review_id += 1
         self.con.execute(
             "INSERT INTO review (forgejo_id, repo, pr, round, reviewer, verdict, "
-            "submitted_at, session_uuid) VALUES (?,?,?,?,?,?,?,?)",
+            "submitted_at, session_uuid, findings_high) VALUES (?,?,?,?,?,?,?,?,?)",
             (self._review_id, repo, pr, round_n, "revbot", verdict, submitted_at,
-             session_uuid))
+             session_uuid, findings_high))
         return self
 
     def review_attempt(self, pr, outcome, started_at, stopped_at, ordinal=1, repo=REPO):
@@ -170,12 +181,12 @@ class Db:
         return self
 
     def lane_run(self, plan, runner, outcome, started_at, ended_at=None,
-                usage_json=None, repo=REPO):
+                usage_json=None, repo=REPO, pr=None):
         self.con.execute(
             "INSERT INTO lane_run (run_id, repo, plan, runner, started_at, "
-            "ended_at, spawned, outcome, usage_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            "ended_at, spawned, outcome, usage_json, pr) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (str(uuid.uuid4()), repo, plan, runner, started_at, ended_at, 1,
-             outcome, usage_json))
+             outcome, usage_json, pr))
         return self
 
     def commit(self):
@@ -257,18 +268,20 @@ def _stages(data, pid):
 
 # --------------------------------------------------------------------- D2/D3
 
-def test_a_plan_through_all_six_stages_completed(tmp_path):
+def test_a_plan_through_all_seven_stages_completed(tmp_path):
     db = Db(tmp_path)
     db.run("0001-a", "merged", pr=10, rounds=1, impl=(1000,), day="2026-09-10")
     db.review_round(10, 1, "APPROVED", "2026-09-10T10:30:00Z")
     data = _ledger(tmp_path, [("0001-a", "done")], db.commit())
     stages = _stages(data, "0001-a")
     assert [stages[n]["state"] for n in fp.STAGE_NAMES] == \
-        ["unknown", "completed", "completed", "completed", "empty", "completed"]
+        ["unknown", "completed", "empty", "completed", "empty", "completed", "completed"]
     assert stages["approved"]["started_at"] == stages["approved"]["completed_at"]
     assert stages["implementation"]["attempts"] == 1
     assert stages["review"]["completed_at"] is not None
     assert stages["merged"]["completed_at"] is not None
+    for name in fp.STAGE_NAMES:
+        assert {"failures", "pr", "note"} <= set(stages[name])
 
 
 def test_a_plan_failed_at_implementation_with_no_pr_names_the_reason(tmp_path):
@@ -497,13 +510,20 @@ def test_a_claude_lane_parses_its_own_usage_shape(tmp_path):
 
 
 def test_a_ledger_run_without_forge_flags_leaves_submitted_unknown(tmp_path):
+    """Plan 0224 D4: with neither `--verdict` nor `--with-filings`, `submitted`
+    is read from the pull-request index instead of the forge. This fixture's
+    `Db` runs `fc.SCHEMA` in full, so the `pull_request`/`pull_request_sync`
+    tables exist but carry no sync row yet — the index's own `unread` state,
+    not `absent` (that needs the tables to not exist at all, covered in
+    tests/test_plan_ledger_filings.py)."""
     db = Db(tmp_path)
     db.run("0013-a", "merged", pr=19)
     data = _ledger(tmp_path, [("0013-a", "done")], db.commit())
     submitted = _stages(data, "0013-a")["submitted"]
     assert submitted["state"] == "unknown"
-    assert submitted["reason"] == "forge not read"
+    assert submitted["reason"] == "the pull-request index has not finished its first read"
     assert _rows(data)["0013-a"]["submitted_by"] is None
+    assert data["pull_index"]["state"] == "unread"
 
 
 def test_verdict_confirmed_merged_stage_reads_the_forges_merge_time(tmp_path):

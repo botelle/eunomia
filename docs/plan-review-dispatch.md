@@ -132,11 +132,15 @@ Eligibility for THIS queue is exactly talos's own plan-vs-code split, so a
 job accepted here is a job `dispatch-review.py` would also have resolved to
 `plan_reviewer` had it run by hand. `bin/fleet-plan-review` ports three
 pieces of talos `dispatch-review.py` (operator/talos, read from `~/agent` at
-commit `2db65f5`, 2026-11-04):
+commit `2ded220`, 2026-11-19, talos plan 0062):
 
 - `_is_prose_path` / `reviewer_position` — the allowlist: `plan_reviewer`
   only when every changed path is prose under `plans/` or `docs/`, else
   `code_reviewer`. Ported verbatim, with the citation beside it in the code.
+  A PNG or JPEG under `docs/screenshots/` counts as prose too (talos plan
+  0062): a plan's mark-done PR carries its live-check screenshots, and
+  eunomia plan 0211's own mark-done PR is exactly that shape, so skipping it
+  for "touches more than prose" left it reviewed only by hand.
 - the rename-pairing rule from `changed_files_for_position` — a renamed
   entry contributes BOTH its new filename and its `previous_filename`, so a
   file moved into or out of `plans/`/`docs/` is judged by what it used to be

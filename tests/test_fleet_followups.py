@@ -26,6 +26,14 @@ AT = None  # set from the module in _mod()
 
 def _mod(monkeypatch, tmp_path):
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path / "fleet"))
+    # `connect_db()`'s default resolution tries `FLEET_DB` before
+    # `EUNOMIA_FLEET_DIR` (bin/fleet-followups `_db_path`) — an
+    # ambient `FLEET_DB` left set in the runner's own environment (this
+    # file is the only caller of `triage_run` that never names a `db_path`)
+    # would point every test at one shared file instead of this test's own
+    # `tmp_path`. `test_fleet_depsd_followups.py` already pins this
+    # explicitly; this file did not.
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet" / "fleet.db"))
     monkeypatch.setenv("FLEET_GIT_SSH_BASE", f"file://{tmp_path / 'base'}")
     monkeypatch.setenv("FLEET_SECRET_GUARD_CMD",
                        f"python3 {tmp_path / 'libexec' / 'fleet-secret-guard'}")
@@ -74,6 +82,7 @@ class FakeForge:
         self.next_id = 100
         self.reads = []         # every (verb, repo, n) read
         self.pr_heads = {}
+        self.timelines = {}     # (repo, n) -> [timeline event]
         self.clock = "2026-09-27T00:00:00Z"
 
     def add_issue(self, n, pr, items, author="implbot", uid=5, created="2026-09-01T00:00:00Z",
@@ -123,6 +132,16 @@ class FakeForge:
         self.reads.append(("pull", repo, n))
         return self.pr_heads.get(n)
 
+    def get_issue(self, repo, n):
+        self.reads.append(("issue", repo, n))
+        issue = self.issues.get((repo, n))
+        if issue is None:
+            return 404, None
+        return 200, dict(issue)
+
+    def list_timeline(self, repo, n):
+        return list(self.timelines.get((repo, n), []))
+
 
 def reply(*rows):
     return "```json\n" + json.dumps({"items": list(rows)}) + "\n```"
@@ -168,7 +187,7 @@ def failed_comments(forge, n):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     mod = _mod(monkeypatch, tmp_path)
-    monkeypatch.setattr(mod.orch, "claude_token", lambda principal="operator": "claude-tok")
+    monkeypatch.setattr(mod._orch_mod(), "claude_token", lambda principal="operator": "claude-tok")
     make_origin(tmp_path, {"src/a.py": "def keep():\n    return compute_value(x)\n"})
     return mod, FakeForge()
 
@@ -320,16 +339,18 @@ def test_a_run_takes_only_due_repos_and_records_them(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "ForgeIO", lambda t: object())
     calls = []
     monkeypatch.setattr(mod, "triage_run",
-                        lambda forge, rs, *a, **k: calls.append(list(rs)) or {"n": 0})
+                        lambda forge, rs, *a, **k: calls.append(
+                            (list(rs), list(k.get("due_repos") or []))) or {"n": 0})
 
     assert mod.main(["triage", "--conf", str(conf)]) == 0
-    assert calls == [["operator/on"]]
+    assert calls == [(["operator/on"], ["operator/on"])]
     assert set(mod.read_last_runs()) == {"operator/on"}
 
-    # Straight away again: not due, nothing read.
-    monkeypatch.setattr(mod, "_token", lambda: pytest.fail("token fetched"))
+    # Straight away again: not due for a fresh triage, but plan 0241 D3
+    # still acts on any pending decision — `enabled` repos are still read.
     assert mod.main(["triage", "--conf", str(conf)]) == 0
-    assert calls == [["operator/on"]]
+    assert calls[-1] == (["operator/on"], [])
+    assert set(mod.read_last_runs()) == {"operator/on"}
 
 
 def test_a_refused_run_does_not_reset_the_timer(tmp_path, monkeypatch):
@@ -450,7 +471,7 @@ def test_recommendation_rules(env):
 @pytest.fixture
 def absent_env(tmp_path, monkeypatch):
     mod = _mod(monkeypatch, tmp_path)
-    monkeypatch.setattr(mod.orch, "claude_token", lambda principal="operator": "claude-tok")
+    monkeypatch.setattr(mod._orch_mod(), "claude_token", lambda principal="operator": "claude-tok")
     _, pr_sha = make_origin(tmp_path, {"src/keep.py": "x = 1\n"},
                             pr_files={"src/old.py": "y = 2\n", "src/keep.py": "x = 1\n"})
     forge = FakeForge()
@@ -587,20 +608,79 @@ def test_two_verbs_in_one_comment_are_reported_by_the_next_triage(env):
         triage_comments(forge, 1)[-1]["body"]
 
 
-def test_keep_does_nothing_and_fix_says_so_once(env):
+def test_keep_comments_once_and_fix_notes_once(env):
     mod, forge = env
     triaged_issue(mod, forge)
     forge.add_comment(1, "keep", uid=1, login="operator")
-    n = len(forge.comments[(REPO, 1)])
-    run(mod, forge)
-    assert len(forge.comments[(REPO, 1)]) == n
-    forge.add_comment(1, "fix", uid=1, login="operator")
     sess = Session(all_unclear)
     run(mod, forge, spawn=sess)
     run(mod, forge, spawn=sess)
-    notes = [c for c in forge.comments[(REPO, 1)] if "fix-pending" in c["body"]]
-    assert len(notes) == 1 and not sess.prompts
+    keep_notes = [c for c in forge.comments[(REPO, 1)] if "Keeping this open" in c["body"]]
+    assert len(keep_notes) == 1
+    forge.add_comment(1, "fix", uid=1, login="operator")
+    run(mod, forge, spawn=sess)
+    run(mod, forge, spawn=sess)
+    fix_notes = [c for c in forge.comments[(REPO, 1)] if "`fix` is recorded" in c["body"]]
+    assert len(fix_notes) == 1 and not sess.prompts
     assert forge.issues[(REPO, 1)].get("state") != "closed"
+
+
+def test_a_close_whose_note_fails_is_still_marked_acted_once_closed(env):
+    """Integration-level: `matching_issues` only returns OPEN issues, so a
+    close whose note failed to post must still reach `act_decision` again on
+    a later run even though the issue has dropped out of `list_open_issues`
+    (review of #1582, LOW)."""
+    mod, forge = env
+    triaged_issue(mod, forge)
+    forge.add_comment(1, "close", uid=1, login="operator")
+
+    calls = {"n": 0}
+    orig_post = forge.post_comment
+
+    def flaky_post(repo, n, body):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return orig_post(repo, n, body)
+    forge.post_comment = flaky_post
+
+    sess = Session(all_unclear)
+    run(mod, forge, spawn=sess)
+    assert forge.issues[(REPO, 1)]["state"] == "closed"
+    assert not any("Closed on the owner's" in c["body"] for c in forge.comments[(REPO, 1)])
+    con = mod.connect_db(os.environ["FLEET_DB"])
+    decision = mod.current_decision(con, REPO, 1)
+    con.close()
+    assert decision["acted_at"] is None and decision["act_attempts"] == 1
+
+    run(mod, forge, spawn=sess)       # the issue is closed; list_open_issues excludes it
+    con = mod.connect_db(os.environ["FLEET_DB"])
+    decision = mod.current_decision(con, REPO, 1)
+    con.close()
+    assert decision["acted_at"] is not None
+    assert not any("Closed on the owner's" in c["body"] for c in forge.comments[(REPO, 1)])
+
+
+def test_an_unreadable_issue_list_does_not_mark_tracked_issues_closed(env):
+    """review of #1582, MEDIUM: a failed `list_open_issues` must never be
+    read as "nothing is open" — that would mark every tracked open issue
+    closed, silently emptying `/api/v1/followups`."""
+    mod, forge = env
+    triaged_issue(mod, forge)
+    orig_list = forge.list_open_issues
+    forge.list_open_issues = lambda repo: None
+    run(mod, forge)
+    con = mod.connect_db(os.environ["FLEET_DB"])
+    state = con.execute(
+        "SELECT issue_state FROM followup_issue WHERE repo=? AND issue=?",
+        (REPO, 1)).fetchone()
+    con.close()
+    assert state == ("open",)
+
+    forge.list_open_issues = orig_list
+    forge.add_comment(1, "close", uid=1, login="operator")
+    run(mod, forge, spawn=Session(all_unclear))
+    assert forge.issues[(REPO, 1)]["state"] == "closed"
 
 
 # --------------------------------------------------------------- D3 the spawn

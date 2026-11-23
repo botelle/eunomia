@@ -47,7 +47,7 @@ must pass or how a caller must read what comes back:
 | `get_commit_status(repo, sha)` | `GET /repos/{owner}/{repo}/commits/{sha}/status` | `GET /repos/{owner}/{repo}/commits/{sha}/status` |
 | `get_repo(repo)` | `GET /repos/{owner}/{repo}` | `GET /repos/{owner}/{repo}` |
 | `list_branches(repo, page=1, limit=50)` | `GET /repos/{owner}/{repo}/branches?page=&limit=` | `GET /repos/{owner}/{repo}/branches?page=&per_page=` |
-| `list_commits(repo, sha=None, path=None, page=1, limit=50)` | `GET /repos/{owner}/{repo}/commits?sha=&path=&limit=&page=` | `GET /repos/{owner}/{repo}/commits?sha=&path=&per_page=&page=` |
+| `list_commits(repo, sha=None, path=None, page=1, limit=50, stat=None, verification=None, files=None)` | `GET /repos/{owner}/{repo}/commits?sha=&path=&limit=&page=[&stat=&verification=&files=]` | `GET /repos/{owner}/{repo}/commits?sha=&path=&per_page=&page=` — the three switches send nothing; `files=True` is **unsupported**, `(0, None)` with no request made |
 | `search_repos(page=1, limit=50)` | `GET /repos/search?page=&limit=` — rows under `data` | `GET /search/repositories?q=&page=&per_page=` — rows under `items` |
 
 `get_repo`, `list_branches`, `list_commits` and `search_repos` (plan 0057) were
@@ -83,6 +83,21 @@ already carry. The divergences that do exist:
   `Paged`/`paged()` further down — but its own local loop calls
   `list_branches`/`list_commits` the same way, so the same translation
   applies.)
+- **`list_commits`'s `stat`, `verification` and `files`.** Forgejo computes
+  three optional parts for every commit it lists — diff stats, a signature
+  check, the list of files the commit changed — unless the request switches
+  one off, and they are most of the cost: one 50-commit page of
+  operator/eunomia's `main` took 11.5 s with all three and 0.8 s with none
+  (measured 2026-11-18, eunomia issue 1618). Each switch is `None` by
+  default, which sends nothing and leaves every earlier caller's request
+  what it was; `True`/`False` reaches Forgejo as `true`/`false`. A `files`
+  that was switched off comes back `null`, and one that was asked for is a
+  list even for a commit that changed nothing. GitHub's commit list has no
+  such parts and no switch for them, so `_GithubBackend` sends nothing for
+  any of the three — and answers `files=True` with `(0, None)`, no request
+  made, because its listing cannot carry a file list and a body without one
+  would read as "this commit changed no file". `bin/fleet-orphans` is the
+  one caller that sets them.
 - **`list_pulls`'s `sort="oldest"`.** The one value `bin/fleet-watch` sends
   (fleet-watch:734-740, for dedupe). GitHub has no `oldest` keyword; the same
   ordering is `sort=created&direction=asc`, and `_GithubBackend` makes that
@@ -274,6 +289,16 @@ more legible option: one file's pagination boundary stays visible in that
 file, instead of a second, stricter mode threaded through `Paged` that only
 one caller would ever set.
 
+Since eunomia issue 1618 the same loop reads the pull requests through
+`list_pull_issues`, not `list_pulls`: one page of `/pulls?state=all` did not
+answer within the client's timeout on fifteen repositories, and each of them
+was skipped whole every day. The index carries no `head`, so the tool then
+reads `get_pull` for each pull request that is open or closed without a
+merge, the only ones that can cover a branch. Its history reads pass
+`stat=False, verification=False, files=False` (see the divergences above),
+and it reads one commit's file list at a time, with `limit=1, files=True`,
+for the commits a branch has that the default branch does not.
+
 ## Migrated consumers
 
 `bin/fleet-reviews` and `bin/fleet-candidate` migrated fully in this plan.
@@ -368,11 +393,12 @@ alongside `list_pulls`/`get_contents`, which already existed but were left
 unmigrated because the tool's own confirmed-empty-page pagination boundary
 (plan 0020 §3) is stricter than `paged()`'s short-page-ends shortcut. That
 boundary is unchanged: `bin/fleet-orphans` still pages with its own local
-loop (`_paginate`, `_commit_pages`), it just calls the six `Forge` verbs
-underneath it instead of a raw `_get` (see "`bin/fleet-orphans` does not use
-`paged()`" above). What is left in the ledger above for this file is the
-`ntfy` notification call site, the same non-forge exception every other tool
-here gets.
+loop (`_paginate`, `_commit_pages`), it just calls `Forge` verbs underneath
+it instead of a raw `_get` (see "`bin/fleet-orphans` does not use `paged()`"
+above). There are seven of them today: `list_pulls` gave way to
+`list_pull_issues` and `get_pull` (eunomia issue 1618). What is left in the
+ledger above for this file is the `ntfy` notification call site, the same
+non-forge exception every other tool here gets.
 
 `tests/test_fleetforge.py` greps this same pattern set on every run and
 fails if the live hit set and this table ever diverge in either direction: a

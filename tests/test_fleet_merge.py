@@ -8,6 +8,7 @@ import base64
 import importlib.machinery
 import importlib.util
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,8 @@ PLAN = "0105-a-thing"
 HEAD = "a" * 40
 BASE = "b" * 40
 OWN = f"plans/{PLAN}.md"
+TIP = "e" * 40          # main's tip, before mergebot's own merge
+NEW_TIP = "f" * 40      # what the fake forge moves main's tip to on a merge
 
 
 def plan_text(status="ready", body="# plan\n"):
@@ -54,10 +57,12 @@ class FakeForge:
             {"id": 1, "context": "eunomia/deps", "status": "success", "creator": {"login": "mergebot"}},
             {"id": 2, "context": "CI / tests", "status": "success", "creator": {"login": "ci"}}]
         self.branch = {"enable_status_check": True,
-                       "status_check_contexts": ["CI / tests", "eunomia/deps"]}
+                       "status_check_contexts": ["CI / tests", "eunomia/deps"],
+                       "commit": {"id": TIP}}
         self.merges = []
         self.merge_status = 200
         self.writes = 0
+        self.next_tip = NEW_TIP   # what a successful merge moves main's tip to
 
     def get_user(self):
         return 200, {"login": self.login}
@@ -92,14 +97,16 @@ class FakeForge:
     def merge_pull(self, repo, n, head_sha):
         self.writes += 1
         self.merges.append((n, head_sha))
+        if self.merge_status in (200, 201, 204):
+            self.branch = dict(self.branch, commit={"id": self.next_tip})
         return self.merge_status, {}
 
 
-def findings(tests=("pass",), head=HEAD, plan=PLAN, all_passed=True):
+def findings(tests=("pass",), head=HEAD, plan=PLAN, all_passed=True, pr=7):
     return {
         "schema": "meeting-findings/1", "repo": REPO, "plan": plan,
         "generated_at": "2026-10-19T00:00:00Z",
-        "impl": {"pr": 7, "head_sha": head},
+        "impl": {"pr": pr, "head_sha": head},
         "lanes": [{
             "pr": 8, "head_sha": "c" * 40, "branch": "agent/tests/x/y", "runner": "r",
             "dispatch_sha": None, "prompt_sha256": None, "prompt_sha256_source": None,
@@ -127,6 +134,19 @@ def put_findings(tmp_path, doc, plan=PLAN, head=HEAD):
     p.write_text(json.dumps(doc))
 
 
+def write_main_health(tmp_path, repo=REPO, tip=TIP, state="green", sha=None,
+                      failing=None, written_at=None):
+    """A record `bin/fleet-watch` would have written for `repo` (plan 0228
+    D1), at the path `watch.main_health_path` builds — `EUNOMIA_FLEET_DIR` is
+    `tmp_path`, the same local file `merge._main_health` reads."""
+    path = tmp_path / "main-health" / (repo.replace("/", "__") + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"tip": tip, "state": state, "sha": tip if sha is None else sha,
+          "failing": failing or [],
+          "written_at": time.time() if written_at is None else written_at}
+    path.write_text(json.dumps(rec))
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
@@ -143,6 +163,7 @@ def env(tmp_path, monkeypatch, capsys):
     fake.tmp = tmp_path
     fake.out = capsys
     put_findings(tmp_path, findings())
+    write_main_health(tmp_path)
     return fake
 
 
@@ -398,6 +419,8 @@ def tests_pr(env):
     env.pr["body"] = f"Tests-for: {PLAN}\n\nrunner: x\n"
     env.files = [{"filename": "tests/lane/test_a.py"}]
     env.statuses = [s for s in env.statuses if s["context"] != "eunomia/deps"]
+    env.statuses.append({"id": 3, "context": "eunomia/meeting", "status": "success",
+                         "creator": {"login": "mergebot"}, "description": "met: 1 passed"})
     env.branch["status_check_contexts"] = ["CI / tests"]
     for p in (env.tmp / "work").rglob("findings.json"):
         p.unlink()          # a tests PR needs no integration findings
@@ -453,7 +476,7 @@ def test_tests_pr_ci_red_does_not_merge(env):
 
 
 def test_enforcing_names_the_plan_list():
-    assert "bin/fleet-merge" in merge.ENFORCING and len(merge.ENFORCING) == 13
+    assert "bin/fleet-merge" in merge.ENFORCING and len(merge.ENFORCING) == 18
 
 
 def test_token_command_with_arguments_runs_through_a_shell(monkeypatch):

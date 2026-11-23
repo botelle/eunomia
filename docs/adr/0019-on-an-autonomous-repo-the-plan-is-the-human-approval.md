@@ -13,6 +13,10 @@
 - **Amended by:** [ADR-0024](0024-no-review-requires-a-named-model.md) — §3's
   two reviewers need not run different models; §4's merger check names no
   model.
+- **Amended by:** plan 0233, 2026-11-15 — §4's "CI is green": a repository
+  may name its tests contexts in `fleet-config` instead of requiring them on
+  `main`, so that its test lanes can land; and the consequence that lane files
+  "still execute in CI" before merging no longer holds there.
 - **Relates:** [ADR-0002](0002-candidate-green.md) (a failing context blocks
   review; accepted here for `eunomia/deps`); `bin/fleet-watch`
   `main_is_protected()`.
@@ -81,6 +85,16 @@ merges a `src` PR only when all of these hold:
   Opus reviewer")*
 - CI is green at the head: every required context other than
   `eunomia/deps` is `success`;
+  *(amended by plan 0233, 2026-11-15: where the repository's
+  `main_tests_contexts` (`fleet-config`, plan 0227) is set, CI is green only
+  when, in addition, every prefix it names matches at least one context at the
+  head and every matching context is `success`. Such a repository may drop its
+  CI contexts from `main`'s rule. The owner chose this on 2026-11-15 for
+  intakeapp, intakebot and lynceus. Their CI skips `agent/tests/**`, because
+  ADR-0006 forbids running vendor files before they are read, so a required CI
+  context could never reach a test lane's head, and no lane could land. Running
+  CI on a lane after its reviews was planned and withdrawn after four review
+  rounds (eunomia#1538).)*
 - the plan's integration tests pass at the head, including every test added
   for this plan, whether by the implementer or the test lane;
 - `eunomia/deps` (§5) is `success` and was created by the poster's identity.
@@ -89,7 +103,10 @@ It merges a `tests` PR (ADR-0014, under `tests/lane/**`) when the repository is
 autonomous, the PR carries `Tests-for: <id>` naming a plan on `main`, CI is
 green, it touches no path of a `critical` repository group in the model policy
 (ADR-0031 §6), and both reviewers of §3 have approved it at the head.
-*(Amended by ADR-0031, 2026-11-03: the critical-group clause was added.)* Each of those
+*(Amended by ADR-0031, 2026-11-03: the critical-group clause was added.)* *(Amended by plan 0233, 2026-11-15: in a repository whose
+`main_tests_contexts` is set and whose `main` rule lists only `eunomia/*`
+contexts, "CI is green" for a `tests` PR means those contexts, in practice
+`eunomia/meeting`, the run of the lane's own files in its meeting.)* Each of those
 reviews is dispatched without shell or write tools, so no reviewer session
 executes vendor-written files.
 
@@ -121,7 +138,12 @@ review of that head would be spent on code about to change (owner,
   count to the merge whitelist.
 - **On an autonomous repository, `tests` PRs merge without the owner.** Their
   vendor-written files still execute in CI, which is where tests are meant
-  to run. ADR-0014 §6's no-shell rule protects the reviewer's session, and
+  to run. *(Amended by plan 0233, 2026-11-15: in a repository that names its
+  tests contexts in `fleet-config` rather than on `main`, a lane's files first
+  execute in its meeting (ADR-0006, plans 0102 and 0145), before merging, and
+  in CI only once they are on `main`. A lane that breaks `main` shows there,
+  and fleet-watch's main-health gate (plan 0227) holds dispatch until it is
+  green again.)* ADR-0014 §6's no-shell rule protects the reviewer's session, and
   §4 keeps it. ADR-0006 §5's human reader is replaced there by the two
   no-tool reviews.
 - **Landing order.** `mergebot` may be added to a rule only after the verdict

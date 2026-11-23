@@ -16,6 +16,7 @@ import ast
 import importlib.machinery
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -99,11 +100,35 @@ def _prose_corpus(fb):
     return corpus
 
 
+# The line breaks the parser counts (\r\n, \r, \n) and nothing else -- the
+# same split ast.get_source_segment uses, so node line numbers line up.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
+
+
+def _segment(lines, node):
+    """ast.get_source_segment over lines split once per file.
+
+    get_source_segment re-splits the whole file on every call, so walking
+    every statement of every bin/ script was quadratic in file size: 185s on
+    opshost, and past the 300s EUNOMIA_TEST_TIMEOUT on cihost's CI once
+    bin/fleet-pulls landed (main red at 860e6497). Same text, one split.
+    """
+    if getattr(node, "end_lineno", None) is None:
+        return None
+    first, last = node.lineno - 1, node.end_lineno - 1
+    if first == last:
+        return lines[first].encode()[node.col_offset:node.end_col_offset].decode()
+    head = lines[first].encode()[node.col_offset:].decode()
+    tail = lines[last].encode()[:node.end_col_offset].decode()
+    return "".join([head, *lines[first + 1:last], tail])
+
+
 def _body_corpus(fb):
     """Every statement inside every function, as source text."""
     corpus = {}
     for path in _sources(fb):
         text = path.read_text(encoding="utf-8", errors="replace")
+        lines = _LINE.findall(text)
         tree = fb._parse(path)
         if tree is None:
             continue
@@ -116,7 +141,7 @@ def _body_corpus(fb):
                     isinstance(body[0].value.value, str):
                 body = body[1:]          # the docstring is the other corpus
             for stmt in body:
-                segment = ast.get_source_segment(text, stmt)
+                segment = _segment(lines, stmt)
                 if not segment:
                     continue
                 for frag in _fragments(segment):
@@ -162,17 +187,21 @@ def test_no_function_body_appears(fb, bundle):
 
 
 # --------------------------------------------------------------------------
-# the one hand-written section (plan 0019)
+# the one hand-written section (plan 0019), either layout (plan 0221)
 
-def test_declared_behaviour_section_is_byte_identical(bundle):
-    """The one file this builder carries whole must arrive unmodified.
+def test_declared_behaviour_section_is_byte_identical(fb, bundle):
+    """The document this builder carries whole must arrive unmodified.
 
     Byte-identity, not "contains" or "matches roughly": anything this
     generator did to the text — even normalisation — would make the bundle
-    a second copy of the document rather than a carrier of it.
+    a second copy of the document rather than a carrier of it. Read through
+    the same `_declared_behaviour` function `build` itself calls, so this
+    pins the wiring rather than retyping the assembly rule: which layout
+    this repository keeps on any given day is not this test's concern.
     """
-    on_disk = (ROOT / "docs" / "declared-behaviour.md").read_text(encoding="utf-8")
-    assert bundle["declared_behaviour"] == on_disk
+    text, gap = fb._declared_behaviour(ROOT)
+    assert gap is None, f"declared-behaviour document unreadable: {gap}"
+    assert bundle["declared_behaviour"] == text
 
 
 def test_declared_behaviour_gap_when_absent(fb, tmp_path):
@@ -183,6 +212,52 @@ def test_declared_behaviour_gap_when_absent(fb, tmp_path):
     assert doc["declared_behaviour"] is None
     gap = next(g for g in doc["gaps"] if g["target"] == "docs/declared-behaviour.md")
     assert gap["reason"] == "no declared-behaviour document"
+
+
+def test_declared_behaviour_single_file(fb, tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "declared-behaviour.md").write_text("### bin/x\n\ndeclared\n")
+    doc = fb.build(tmp_path)
+    assert doc["declared_behaviour"] == "### bin/x\n\ndeclared\n"
+    assert not [g for g in doc["gaps"] if g["target"] == "docs/declared-behaviour.md"]
+
+
+def test_declared_behaviour_directory(fb, tmp_path):
+    d = tmp_path / "docs" / "declared-behaviour"
+    d.mkdir(parents=True)
+    (d / "README.md").write_text("# title\n\n## Programs\n")
+    (d / "a.md").write_text("### bin/a\n\ndeclared\n")
+    (d / "b.md").write_text("### bin/b\n\ndeclared\n")
+    (d / "records.md").write_text("## Records\nstuff\n")
+    doc = fb.build(tmp_path)
+    assert doc["declared_behaviour"] == (
+        "# title\n\n## Programs\n\n### bin/a\n\ndeclared\n\n"
+        "### bin/b\n\ndeclared\n\n## Records\nstuff\n")
+    assert not [g for g in doc["gaps"] if g["target"] == "docs/declared-behaviour.md"]
+
+
+def test_declared_behaviour_gap_when_both_layouts_exist(fb, tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "declared-behaviour.md").write_text("### bin/x\n\ndeclared\n")
+    d = tmp_path / "docs" / "declared-behaviour"
+    d.mkdir()
+    (d / "README.md").write_text("# title\n\n## Programs\n")
+    (d / "records.md").write_text("## Records\n")
+    doc = fb.build(tmp_path)
+    assert doc["declared_behaviour"] is None
+    gap = next(g for g in doc["gaps"] if g["target"] == "docs/declared-behaviour.md")
+    assert gap["reason"] == "two declared-behaviour documents"
+
+
+def test_declared_behaviour_gap_when_directory_missing_readme(fb, tmp_path):
+    d = tmp_path / "docs" / "declared-behaviour"
+    d.mkdir(parents=True)
+    (d / "records.md").write_text("## Records\n")
+    (d / "a.md").write_text("### bin/a\n\ndeclared\n")
+    doc = fb.build(tmp_path)
+    assert doc["declared_behaviour"] is None
+    gap = next(g for g in doc["gaps"] if g["target"] == "docs/declared-behaviour.md")
+    assert gap["reason"] == "docs/declared-behaviour/README.md is missing"
 
 
 def test_workflow_comments_do_not_survive_the_scan(fb, bundle):
@@ -217,7 +292,7 @@ def test_subcommands_built_in_a_loop_are_present(fb, bundle):
     enable = repo_cli["subcommands"]["enable"]
     assert [a["dest"] for a in enable["arguments"]] == ["repo"]
     assert {f for opt in enable["options"] for f in opt["flags"]} == {
-        "--enforce", "--dispatch"}
+        "--enforce", "--dispatch", "--no-orphan-scan"}
 
 
 def test_every_scanned_file_is_reported_once(fb, bundle):

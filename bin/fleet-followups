@@ -27,8 +27,10 @@ records three probes of "was this built" that all produced false positives).
 
 Config (config/followups.conf): a per-repo timer, `<owner/repo|default> =
 <hours>`. `-1` is off, and it is the default for every repo, so a repo is
-triaged only once someone opts it in. The unit fires hourly. A run takes only
-the repos whose interval has elapsed since their last run, and with none due it
+triaged only once someone opts it in. The unit fires hourly. Every run reads
+every ENABLED repo's issues and comments, to act on any pending decision
+(plan 0241 D3) whether or not that repo's own interval has elapsed — only a
+FRESH triage session is withheld until it has. With every repo off, a run
 reads nothing from the forge, fetches no token and starts no session.
 Config (fleet-config): `followup_triage_batch`, 0..50, default 10; 0 pauses the
 job and makes a run read nothing from the forge.
@@ -51,6 +53,7 @@ Config (env):
 import argparse
 import base64
 import collections
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -79,13 +82,42 @@ def _load(name, path):
 lib = _load("fleetlib", BIN / "fleetlib.py")
 fleetforge = _load("fleetforge", BIN / "fleetforge.py")
 repo_mod = _load("fleet_repo", BIN / "fleet-repo")
-orch = _load("orchestrator", BIN / "orchestrator")
 # `_is_implementer` and `_ts_utc` are fleet-watch's, reused so "an implementer
 # account" and "a Forgejo timestamp" mean exactly what they mean there.
 watch = _load("fleet_watch", BIN / "fleet-watch")
 # The `followup_triage` seat (plan 0186) — a position separate from `mediator`,
 # resolved per repo the same way bin/fleet-triage resolves `mediator`.
 models = _load("fleet_models", BIN / "fleet-models")
+
+_ORCH = None
+
+
+def _orch_mod():
+    """`bin/orchestrator`, loaded lazily — plan 0241: `fleet-db-migrate` loads
+    this file eagerly (the same way it loads every other owner) just to read
+    its `SCHEMA`, and `fleet-db-migrate`'s own tests build a bare `bin/` with
+    no sibling `config/` — importing `bin/orchestrator` at module load time
+    reads `config/implementer-sandbox.json` and raises when it is absent.
+    Loading it only when a caller actually needs `claude_token()`/`notify()`/
+    `Stop`/`redact()`/`RUNNERS` keeps this file importable with no fleet
+    environment at all."""
+    global _ORCH
+    if _ORCH is None:
+        _ORCH = _load("orchestrator", BIN / "orchestrator")
+    return _ORCH
+
+
+class _OrchProxy:
+    """`mod.orch` — forwards to `_orch_mod()` on first use, so the module
+    stays importable with no fleet environment (see `_orch_mod()`) while
+    still giving callers (and tests, via `monkeypatch.setattr(mod.orch,
+    ...)`) a stable name to hang an attribute off, same as a plain module."""
+
+    def __getattr__(self, name):
+        return getattr(_orch_mod(), name)
+
+
+orch = _OrchProxy()
 
 FORGEJO_URL = os.environ.get("FLEET_FORGEJO_URL", "http://forge.example:3000")
 TOKEN_CMD = os.environ.get("FLEET_TOKEN_CMD",
@@ -108,11 +140,16 @@ VERB_RE = re.compile(r"(?im)^\s*`?(close|keep|fix)`?\s*$")
 TRIAGE_MARK_RE = re.compile(r"<!-- fleet-followups triage sha=([0-9a-f]{7,64}) -->")
 DATA_MARK_RE = re.compile(r"<!-- fleet-followups data=([A-Za-z0-9+/=]*) -->")
 FAILED_MARK = "<!-- fleet-followups failed -->"
-FIX_NOTE_MARK = "<!-- fleet-followups fix-pending -->"
 CITE_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<line>\d+)(?:-\d+)?$")
 FENCE_RE = re.compile(r"```(?:json)?[ \t]*\n(.*?)```", re.S | re.I)
 
 VERDICTS = ("holds", "gone", "unclear")
+SEVERITIES = ("high", "medium", "low", "unknown")
+SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
+SEVERITY_RE = re.compile(r"^\*\*(HIGH|MEDIUM|LOW)\*\*\s*")
+MINOS_LINK = "https://minospr.app/pr/{repo}/{n}"
+DECISIONS = ("close", "keep", "fix")
+ACT_MAX_ATTEMPTS = 3
 RETRIAGE_DAYS = 30
 QUOTE_WINDOW = 5          # "within a few lines of the cited line"
 QUOTE_MAX_LINES = 3
@@ -131,6 +168,541 @@ def warn(msg):
 
 def now():
     return watch._dt.datetime.now(watch._dt.timezone.utc)
+
+
+def minos_link(repo, number):
+    """Plan 0241 D4: the universal link Minos claims, so a tap opens Minos
+    rather than the forge. Every pull request this program shows — in a
+    comment or an API field — goes through this one function."""
+    return MINOS_LINK.format(repo=repo, n=number)
+
+
+# --------------------------------------------------------------- the database
+
+# `followup_item` (D1): one row per finding, keyed so the same finding keeps
+# its key across triages even though `item_text` can drift. `current=1` marks
+# the rows from an issue's LATEST triage; every reader (the D5 routes,
+# `agreement`) reads `current=1` only, so a finding a later triage dropped is
+# never acted on again.
+#
+# `followup_issue` (D1): one row per follow-up issue, its forge state
+# (`open`/`closed`) and the pull request it reviews — read by `/api/v1/
+# followups`, which answers from the database alone, never a forge read.
+#
+# `followup_decision` (D2): one row per issue, the CURRENT decision — the
+# event (`source`, `source_ref`) currently in force, when it was acted on
+# (`acted_at`, null until then) and how many acts have failed
+# (`act_attempts`). `followup_decision_change` is the append-only history
+# every write appends to, unique on (source, source_ref) so re-reading the
+# same forge comment, or re-posting the same `request_id`, records nothing
+# new.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS followup_item (
+  repo        TEXT NOT NULL,
+  issue       INTEGER NOT NULL,
+  item_key    TEXT NOT NULL,
+  item_text   TEXT NOT NULL,
+  severity    TEXT NOT NULL,
+  verdict     TEXT NOT NULL,
+  evidence    TEXT,
+  triage_sha  TEXT NOT NULL,
+  runner      TEXT,
+  current     INTEGER NOT NULL,
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL,
+  PRIMARY KEY (repo, issue, item_key)
+);
+CREATE INDEX IF NOT EXISTS followup_item_current
+  ON followup_item(repo, issue, current);
+
+CREATE TABLE IF NOT EXISTS followup_issue (
+  repo        TEXT NOT NULL,
+  issue       INTEGER NOT NULL,
+  reviewed_pr INTEGER,
+  issue_state TEXT NOT NULL,
+  triaged_at  REAL,
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL,
+  PRIMARY KEY (repo, issue)
+);
+
+CREATE TABLE IF NOT EXISTS followup_decision (
+  repo          TEXT NOT NULL,
+  issue         INTEGER NOT NULL,
+  decision      TEXT NOT NULL,
+  source        TEXT NOT NULL,
+  source_ref    TEXT NOT NULL,
+  decided_at    REAL NOT NULL,
+  acted_at      REAL,
+  act_attempts  INTEGER NOT NULL DEFAULT 0,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL,
+  PRIMARY KEY (repo, issue)
+);
+
+CREATE TABLE IF NOT EXISTS followup_decision_change (
+  id            TEXT NOT NULL PRIMARY KEY,
+  repo          TEXT NOT NULL,
+  issue         INTEGER NOT NULL,
+  decision      TEXT NOT NULL,
+  source        TEXT NOT NULL,
+  source_ref    TEXT NOT NULL,
+  principal     TEXT NOT NULL,
+  decided_at    REAL NOT NULL,
+  holds_count   INTEGER NOT NULL,
+  gone_count    INTEGER NOT NULL,
+  unclear_count INTEGER NOT NULL,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL,
+  UNIQUE (source, source_ref)
+);
+CREATE INDEX IF NOT EXISTS followup_decision_change_repo_issue
+  ON followup_decision_change(repo, issue, decided_at);
+"""
+
+
+def _db_path(db_path=None):
+    return db_path or os.environ.get("FLEET_DB") or str(lib.fleet_dir() / "fleet.db")
+
+
+def connect_db(db_path=None, set_wal=True):
+    """The one connection every write below shares — same shape as
+    `fleet-depsd._connect_rw`: WAL set at every open (never a one-off
+    pragma), schema applied before any write."""
+    path = _db_path(db_path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    con = sqlite3.connect(path)
+    if set_wal:
+        try:
+            con.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as e:
+            warn(f"could not switch to WAL ({e}) — continuing in the current journal mode")
+    con.executescript(SCHEMA)
+    return con
+
+
+class StoreUnreadable(Exception):
+    """`agreement` is read-only (Boundaries) — it must not create the
+    database or a missing table, so it raises here instead of calling
+    `connect_db`."""
+
+
+def connect_db_ro(db_path=None):
+    path = _db_path(db_path)
+    if not os.path.exists(path):
+        raise StoreUnreadable(f"no database at {path}")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    have = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "followup_decision_change" not in have:
+        con.close()
+        raise StoreUnreadable(f"{path} has no followup_decision_change table")
+    return con
+
+
+def parse_severity(text):
+    """(severity, text-with-the-marker-stripped). `unknown` when the item
+    line carries no `**HIGH**`/`**MEDIUM**`/`**LOW**` marker."""
+    text = text or ""
+    m = SEVERITY_RE.match(text)
+    if not m:
+        return "unknown", text.strip()
+    return m.group(1).lower(), text[m.end():].strip()
+
+
+def item_key_of(text, dup_index=0):
+    """The SHA-256 of the item line's text after its checkbox (already
+    stripped by `unchecked_items`) and severity marker — so the same finding
+    keeps its key across triages even though the rest of the line can drift.
+    `dup_index` distinguishes the 2nd, 3rd, ... unchecked item in the same
+    issue that shares this exact text: the first occurrence of any text keeps
+    this key (text alone), so the common case — a unique text — is untouched,
+    and two items with identical text no longer collapse into one row."""
+    _sev, stripped = parse_severity(text)
+    if dup_index:
+        stripped = f"{stripped}\x00{dup_index}"
+    return hashlib.sha256(stripped.encode()).hexdigest()
+
+
+def stamp_items(con, repo, issue, triage_sha, runner, rows, at):
+    """D1's one stamping helper: every row this triage judged is written
+    `current=1`; every other row already on file for this issue is set
+    `current=0`. One transaction, so a reader never sees a half-stamped
+    triage."""
+    keys = []
+    seen = collections.Counter()
+    for r in rows:
+        severity, stripped = parse_severity(r["text"])
+        key = item_key_of(r["text"], seen[stripped])
+        seen[stripped] += 1
+        keys.append(key)
+        evidence = r.get("evidence")
+        if evidence is not None:
+            evidence = str(evidence)[:500]
+        con.execute(
+            "INSERT INTO followup_item (repo, issue, item_key, item_text, "
+            "severity, verdict, evidence, triage_sha, runner, current, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,1,?,?) "
+            "ON CONFLICT(repo, issue, item_key) DO UPDATE SET "
+            "item_text=excluded.item_text, severity=excluded.severity, "
+            "verdict=excluded.verdict, evidence=excluded.evidence, "
+            "triage_sha=excluded.triage_sha, runner=excluded.runner, "
+            "current=1, updated_at=excluded.updated_at",
+            (repo, issue, key, stripped, severity, r["verdict"], evidence,
+             triage_sha, runner, at, at))
+    if keys:
+        placeholders = ",".join("?" * len(keys))
+        con.execute(
+            f"UPDATE followup_item SET current=0, updated_at=? WHERE repo=? "
+            f"AND issue=? AND item_key NOT IN ({placeholders})",
+            (at, repo, issue, *keys))
+    else:
+        con.execute(
+            "UPDATE followup_item SET current=0, updated_at=? WHERE repo=? "
+            "AND issue=?", (at, repo, issue))
+    con.commit()
+
+
+def current_item_counts(con, repo, issue):
+    """{"holds", "gone", "unclear"} counts among this issue's `current=1`
+    rows — the counts D2's history records beside a decision."""
+    counts = {v: 0 for v in VERDICTS}
+    for verdict, n in con.execute(
+            "SELECT verdict, COUNT(*) FROM followup_item WHERE repo=? AND "
+            "issue=? AND current=1 GROUP BY verdict", (repo, issue)):
+        counts[verdict] = n
+    return counts
+
+
+def current_items(con, repo, issue):
+    """[{"severity", "verdict", "text", "evidence"}] for this issue's
+    `current=1` rows, highest severity first — D5's GET route."""
+    rows = con.execute(
+        "SELECT severity, verdict, item_text, evidence FROM followup_item "
+        "WHERE repo=? AND issue=? AND current=1 ORDER BY severity, item_key",
+        (repo, issue)).fetchall()
+    out = [{"severity": s, "verdict": v, "text": t, "evidence": e}
+           for s, v, t, e in rows]
+    out.sort(key=lambda i: SEVERITY_RANK.get(i["severity"], len(SEVERITIES)))
+    return out
+
+
+_ROW_RE = re.compile(
+    r"^\|\s*(\d+)\s*\|\s*(.*?)\s*\|\s*(holds|gone|unclear)\s*\|\s*(.*?)\s*\|\s*$")
+
+
+def parse_triage_table(body):
+    """[{"text", "verdict", "evidence"}] parsed back out of a POSTED triage
+    comment's own markdown table (`render_triage`'s own shape) — D1's
+    backfill, so an issue triaged before this plan shipped gets
+    `followup_item` rows with no model session. Lossy on the exact original
+    item text (`_cell` already folded backticks and escaped pipes when the
+    table was rendered), which only matters if a LATER live triage of the
+    same issue re-derives a slightly different `item_key` for that one
+    finding — an acceptable seam for a one-time migration aid, not a path any
+    future triage of a NEWLY-triaged issue goes through."""
+    rows = []
+    for line in (body or "").splitlines():
+        m = _ROW_RE.match(line)
+        if not m:
+            continue
+        _rid, text, verdict, evidence = m.groups()
+        rows.append({"text": text.replace("\\|", "|"), "verdict": verdict,
+                     "evidence": evidence.replace("\\|", "|") or None})
+    return rows
+
+
+def backfill_items(con, st, at):
+    """D1: an issue with a triage comment but no `current` items yet (triaged
+    before this plan shipped, or whose stamping failed) is stamped from its
+    latest triage comment's own table — no model session."""
+    if st.triage is None:
+        return
+    has_current = con.execute(
+        "SELECT 1 FROM followup_item WHERE repo=? AND issue=? AND current=1 "
+        "LIMIT 1", (st.repo, st.num)).fetchone()
+    if has_current:
+        return
+    rows = parse_triage_table(st.triage.get("body") or "")
+    if not rows:
+        return
+    m = TRIAGE_MARK_RE.search(st.triage.get("body") or "")
+    sha = m.group(1) if m else "unknown"
+    stamp_items(con, st.repo, st.num, sha, None, rows, at)
+
+
+def record_followup_issue(con, repo, issue, reviewed_pr, triaged_at, at):
+    con.execute(
+        "INSERT INTO followup_issue (repo, issue, reviewed_pr, issue_state, "
+        "triaged_at, created_at, updated_at) VALUES (?,?,?,'open',?,?,?) "
+        "ON CONFLICT(repo, issue) DO UPDATE SET "
+        "reviewed_pr=excluded.reviewed_pr, issue_state='open', "
+        "triaged_at=COALESCE(?, followup_issue.triaged_at), updated_at=?",
+        (repo, issue, reviewed_pr, triaged_at, at, at, triaged_at, at))
+    con.commit()
+
+
+def sync_issue_states(con, repo, open_issue_numbers, at):
+    """D1 "Open or closed": an issue this run's `list_open_issues` no longer
+    names — closed by hand, by a PR keyword, or by this program's own
+    `close` act — is marked closed, which is also what drops it out of
+    `/api/v1/followups` (the GET route reads `issue_state='open'` only)."""
+    tracked_open = {n for (n,) in con.execute(
+        "SELECT issue FROM followup_issue WHERE repo=? AND issue_state='open'",
+        (repo,))}
+    for n in tracked_open - set(open_issue_numbers):
+        con.execute(
+            "UPDATE followup_issue SET issue_state='closed', updated_at=? "
+            "WHERE repo=? AND issue=?", (at, repo, n))
+    con.commit()
+
+
+def _event_wins(new_decided_at, new_source, new_source_ref,
+                old_decided_at, old_source, old_source_ref):
+    """True when the new event is LATER than the old one (D2): `decided_at`
+    first; on an exact tie an API event beats a comment (a tap in the app is
+    the more deliberate act); two comments tie-break on comment id (the
+    forge assigns those in order); two API events tie-break on `source_ref`
+    (the request id) — `decided_at` for an API event is already the
+    microsecond-precision time this process received it, so two API events
+    can only tie here on a `source_ref` collision, which the caller's own
+    `(source, source_ref)` uniqueness never allows in the first place."""
+    if new_decided_at != old_decided_at:
+        return new_decided_at > old_decided_at
+    if new_source != old_source:
+        return new_source == "api"
+    if new_source == "comment":
+        return int(new_source_ref) > int(old_source_ref)
+    return new_source_ref > old_source_ref
+
+
+def record_decision(con, repo, issue, decision, source, source_ref, principal,
+                    decided_at, counts):
+    """D2's one writer of `followup_decision`/`_change`. Appends the history
+    row first (a no-op, by the UNIQUE constraint, if `(source, source_ref)`
+    was already recorded — so re-reading the same comment, or re-POSTing the
+    same `request_id`, records nothing new) and, only when this event is
+    LATER than the issue's current one (`_event_wins`), makes it current —
+    resetting `acted_at` and `act_attempts`, so a fresh decision is always
+    acted on again. Returns whether it became current."""
+    now_ts = time.time()
+    change_id = watch.fleetconfig._ulid()
+    cur = con.execute(
+        "INSERT OR IGNORE INTO followup_decision_change (id, repo, issue, "
+        "decision, source, source_ref, principal, decided_at, holds_count, "
+        "gone_count, unclear_count, created_at, updated_at) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (change_id, repo, issue, decision, source, source_ref, principal,
+         decided_at, counts.get("holds", 0), counts.get("gone", 0),
+         counts.get("unclear", 0), now_ts, now_ts))
+    if cur.rowcount == 0:
+        con.commit()
+        return False
+    existing = con.execute(
+        "SELECT source, source_ref, decided_at FROM followup_decision "
+        "WHERE repo=? AND issue=?", (repo, issue)).fetchone()
+    won = existing is None or _event_wins(
+        decided_at, source, source_ref, existing[2], existing[0], existing[1])
+    if won:
+        con.execute(
+            "INSERT INTO followup_decision (repo, issue, decision, source, "
+            "source_ref, decided_at, acted_at, act_attempts, created_at, "
+            "updated_at) VALUES (?,?,?,?,?,?,NULL,0,?,?) ON CONFLICT(repo, "
+            "issue) DO UPDATE SET decision=excluded.decision, "
+            "source=excluded.source, source_ref=excluded.source_ref, "
+            "decided_at=excluded.decided_at, acted_at=NULL, act_attempts=0, "
+            "updated_at=excluded.updated_at",
+            (repo, issue, decision, source, source_ref, decided_at, now_ts, now_ts))
+    con.commit()
+    return won
+
+
+def current_decision(con, repo, issue):
+    row = con.execute(
+        "SELECT decision, source, source_ref, decided_at, acted_at, "
+        "act_attempts FROM followup_decision WHERE repo=? AND issue=?",
+        (repo, issue)).fetchone()
+    if row is None:
+        return None
+    return {"decision": row[0], "source": row[1], "source_ref": row[2],
+            "decided_at": row[3], "acted_at": row[4], "act_attempts": row[5]}
+
+
+def mark_acted(con, repo, issue, source, source_ref):
+    """Only `WHERE source=? AND source_ref=?` of the event just acted on
+    (Boundaries): if a newer event replaced the row meanwhile, this touches
+    nothing, and the newer event is acted on by its own run."""
+    now_ts = time.time()
+    con.execute(
+        "UPDATE followup_decision SET acted_at=?, updated_at=? WHERE repo=? "
+        "AND issue=? AND source=? AND source_ref=?",
+        (now_ts, now_ts, repo, issue, source, source_ref))
+    con.commit()
+
+
+def bump_act_attempts(con, repo, issue, source, source_ref):
+    """The new `act_attempts` count, or None when the row was no longer the
+    event being acted on (a newer event already replaced it)."""
+    now_ts = time.time()
+    cur = con.execute(
+        "UPDATE followup_decision SET act_attempts=act_attempts+1, "
+        "updated_at=? WHERE repo=? AND issue=? AND source=? AND source_ref=?",
+        (now_ts, repo, issue, source, source_ref))
+    con.commit()
+    if cur.rowcount == 0:
+        return None
+    row = con.execute(
+        "SELECT act_attempts FROM followup_decision WHERE repo=? AND issue=?",
+        (repo, issue)).fetchone()
+    return row[0] if row else None
+
+
+def agreement(con, repo=None):
+    """How often the owner's decision agrees with the triage's own verdict
+    counts, read from `followup_decision_change` — a decision AGREES when
+    `close` was made on counts with gone > holds, or `fix`/`keep` with
+    holds >= gone; `unclear` is never counted."""
+    q = "SELECT decision, holds_count, gone_count FROM followup_decision_change"
+    args = ()
+    if repo:
+        q += " WHERE repo=?"
+        args = (repo,)
+    decisions, agreed = 0, 0
+    for decision, holds, gone in con.execute(q, args):
+        decisions += 1
+        if decision == "close" and gone > holds:
+            agreed += 1
+        elif decision in ("fix", "keep") and holds >= gone:
+            agreed += 1
+    rate = (agreed / decisions) if decisions else None
+    return {"decisions": decisions, "agreements": agreed, "rate": rate}
+
+
+# -------------------------------------------------------------------- D5 wire
+
+
+def _decision_wire(decision):
+    """The decision field D5's GET/POST/agreement routes share — None when
+    the issue has never been decided."""
+    if decision is None:
+        return None
+    return {"decision": decision["decision"], "source": decision["source"],
+            "decided_at": decision["decided_at"], "acted_at": decision["acted_at"],
+            "act_attempts": decision["act_attempts"]}
+
+
+def followup_obj(con, repo, issue):
+    """The D5 `<issue>` object, or None when `repo`/`issue` has no
+    `followup_issue` row (GET lists `open` rows only; POST requires one with
+    a current triage before it ever reaches here)."""
+    row = con.execute(
+        "SELECT reviewed_pr, triaged_at FROM followup_issue WHERE repo=? "
+        "AND issue=?", (repo, issue)).fetchone()
+    if row is None:
+        return None
+    reviewed_pr, triaged_at = row
+    return {
+        "repo": repo, "issue": issue, "reviewed_pr": reviewed_pr,
+        "reviewed_pr_url": minos_link(repo, reviewed_pr) if reviewed_pr else None,
+        "triaged_at": triaged_at, "items": current_items(con, repo, issue),
+        "decision": _decision_wire(current_decision(con, repo, issue))}
+
+
+def api_followups(con):
+    """D5 GET: one object per open follow-up issue with `current` items,
+    from the database alone — no forge read. Ordered by highest current
+    severity, then latest `triaged_at`."""
+    rows = con.execute(
+        "SELECT fi.repo, fi.issue FROM followup_issue fi WHERE "
+        "fi.issue_state='open' AND EXISTS (SELECT 1 FROM followup_item it "
+        "WHERE it.repo=fi.repo AND it.issue=fi.issue AND it.current=1)"
+        ).fetchall()
+    out = []
+    for repo, issue in rows:
+        obj = followup_obj(con, repo, issue)
+        top = min((SEVERITY_RANK.get(i["severity"], len(SEVERITIES))
+                   for i in obj["items"]), default=len(SEVERITIES))
+        out.append((top, -(obj["triaged_at"] or 0), obj))
+    out.sort(key=lambda t: (t[0], t[1]))
+    return [o for _t, _s, o in out]
+
+
+def verify_followup_issue(forge, repo, issue, repos):
+    """(status, reviewed_pr). status is "ok", "not_found", "not_covered" or
+    "unreadable" (D5 POST) — `reviewed_pr` is only meaningful when status is
+    "ok". A mistyped number must never close an unrelated issue or pull
+    request: the title, the author and the open state are all re-checked
+    here, fresh, even though `repo`/`issue` may already have a
+    `followup_issue` row."""
+    if repo not in repos:
+        return "not_covered", None
+    st, body = forge.get_issue(repo, issue)
+    if st == 404:
+        return "not_found", None
+    if st != 200 or not isinstance(body, dict):
+        return "unreadable", None
+    if body.get("pull_request"):
+        return "not_found", None
+    if body.get("state") != "open":
+        return "not_found", None
+    m = TITLE_RE.match(body.get("title") or "")
+    if not m:
+        return "not_found", None
+    if not watch._is_implementer(body.get("user") or {}):
+        return "not_found", None
+    return "ok", int(m.group(1))
+
+
+def record_api_decision(con, forge_factory, repo, issue, decision, request_id, repos):
+    """D5 POST's one entry point. Returns (status, body_dict). `repos` is
+    the set of repos `fleet-followups triage` actually visits — enabled in
+    `config/followups.conf`, not merely listed in `config/repos.conf` — the
+    same "covers" `verify_followup_issue` checks against, so a decision is
+    never recorded for a repo that would sit un-acted forever (the caller,
+    `bin/fleet-depsd`'s `_followups_repos()`, computes this). `forge_factory`
+    is called at most once, and only once a repeated `request_id` is ruled
+    out — a retried POST for an already-recorded event never needs a forge
+    read."""
+    if not request_id or not isinstance(request_id, str):
+        return 400, {"error": "request_id is required"}
+    if decision not in DECISIONS:
+        return 422, {"error": f"decision must be one of {', '.join(DECISIONS)}"}
+    if not isinstance(repo, str) or not repo:
+        return 422, {"error": "repo is required"}
+    try:
+        issue_n = int(issue)
+    except (TypeError, ValueError):
+        return 422, {"error": "issue must be an integer"}
+    existing = con.execute(
+        "SELECT repo, issue, decision FROM followup_decision_change WHERE "
+        "source='api' AND source_ref=?", (request_id,)).fetchone()
+    if existing is not None:
+        if existing != (repo, issue_n, decision):
+            return 409, {"error": "request_id already used for a different decision"}
+        obj = followup_obj(con, repo, issue_n)
+        if obj is None:
+            return 404, {"error": "not found"}
+        return 200, {"followup": obj}
+    forge = forge_factory()
+    if forge is None:
+        return 503, {"error": "the forge could not be read"}
+    result, reviewed_pr = verify_followup_issue(forge, repo, issue_n, repos)
+    if result == "unreadable":
+        return 503, {"error": "the forge could not be read"}
+    if result != "ok":
+        return 404, {"error": "not an open follow-up issue"}
+    # The issue has just been confirmed open, on-title and implementer-
+    # authored, fresh from the forge — ensure its `followup_issue` row
+    # exists so the response below is never `"followup": null` for an
+    # issue `fleet-followups`'s own next run has not reached yet.
+    record_followup_issue(con, repo, issue_n, reviewed_pr, None, time.time())
+    counts = current_item_counts(con, repo, issue_n)
+    if not any(counts.values()):
+        return 409, {"error": "not triaged"}
+    record_decision(con, repo, issue_n, decision, "api", request_id, "lynceus",
+                    time.time(), counts)
+    obj = followup_obj(con, repo, issue_n)
+    return 201, {"followup": obj}
 
 
 # ------------------------------------------------------------------ the forge
@@ -228,6 +800,28 @@ class ForgeIO:
         if st != 200 or not isinstance(body, dict):
             return None
         return ((body.get("head") or {}).get("sha")) or None
+
+    def get_issue(self, repo, n):
+        """(status, body) — D5's "one issue read" and D3's "close is final"
+        both read a single issue this way, never raising, so a 404 (no such
+        issue) and an unreadable forge (any other non-200) are told apart by
+        the caller."""
+        seg = self._seg(repo)
+        if seg is None:
+            return None, None
+        st, body = self._f._request(
+            "GET", f"/repos/{seg[0]}/{seg[1]}/issues/{int(n)}")
+        return st, body
+
+    def list_timeline(self, repo, n):
+        """The issue's timeline events, or None when unreadable — D3's
+        reopen check reads this for a `close` decision's own issue only."""
+        seg = self._seg(repo)
+        if seg is None:
+            return None
+        st, body = self._f._request(
+            "GET", f"/repos/{seg[0]}/{seg[1]}/issues/{int(n)}/timeline")
+        return body if st == 200 and isinstance(body, list) else None
 
 
 # ---------------------------------------------------------------- the checkout
@@ -355,15 +949,19 @@ def _has_failed(comments):
 
 
 def matching_issues(forge, repo):
-    """[IssueState] for the repo's follow-up issues; the title regex plus
-    implementer authorship IS the scope (a person's issue with the same title
-    is not follow-up bookkeeping). Empty and warned when the forge could not
-    be read."""
+    """([IssueState], open_nums) for the repo's follow-up issues; the title
+    regex plus implementer authorship IS the scope (a person's issue with
+    the same title is not follow-up bookkeeping). `open_nums` is every
+    currently open, in-scope issue number — including one whose comments
+    could not be read, so a caller syncing `followup_issue`'s open/closed
+    state never mistakes "comments unreadable" for "closed" — or None when
+    the issue LIST itself could not be read, so a 5xx/timeout is never read
+    as "nothing is open" either (review of #1582)."""
     issues = forge.list_open_issues(repo)
     if issues is None:
         warn(f"{repo}: issue list unreadable — skipped this run")
-        return []
-    out = []
+        return [], None
+    out, open_nums = [], set()
     for issue in issues:
         if issue.get("pull_request"):
             continue
@@ -371,6 +969,7 @@ def matching_issues(forge, repo):
         if not m or not watch._is_implementer(issue.get("user") or {}):
             continue
         num = issue["number"]
+        open_nums.add(num)
         comments = forge.list_comments(repo, num)
         if comments is None:
             warn(f"{repo}#{num}: comments unreadable — skipped this run")
@@ -378,7 +977,40 @@ def matching_issues(forge, repo):
         comments = sorted(comments, key=lambda c: c["id"])
         out.append(IssueState(repo, num, issue, comments, int(m.group(1)),
                               latest_triage(comments), _has_failed(comments)))
-    return out
+    return out, open_nums
+
+
+def _pending_closes(con, repo, open_nums):
+    """Issue numbers in `repo` with a current, un-acted decision whose issue
+    is not among this run's open issues — exactly what a `close` whose note
+    failed to post leaves behind: the issue closed on the forge, the
+    decision still un-acted, and `matching_issues` (open issues only) never
+    surfacing it again for `act_decision`'s own retry to reach (review of
+    #1582)."""
+    rows = con.execute(
+        "SELECT issue FROM followup_decision WHERE repo=? AND acted_at IS NULL",
+        (repo,)).fetchall()
+    return [n for (n,) in rows if n not in open_nums]
+
+
+def _closed_retry_state(forge, repo, num):
+    """A minimal IssueState for an issue `matching_issues` no longer returns
+    because it is closed, read straight from the forge, so a pending
+    decision on it still reaches `act_decision` — which, finding the issue
+    closed, marks the decision acted without posting or closing again. None
+    when the forge can't be read; the retry then simply waits for a later
+    run."""
+    st_issue, issue = forge.get_issue(repo, num)
+    if st_issue != 200 or not isinstance(issue, dict):
+        return None
+    comments = forge.list_comments(repo, num)
+    if comments is None:
+        return None
+    comments = sorted(comments, key=lambda c: c["id"])
+    m = TITLE_RE.match(issue.get("title") or "")
+    pr = int(m.group(1)) if m else None
+    return IssueState(repo, num, issue, comments, pr, latest_triage(comments),
+                      _has_failed(comments))
 
 
 # ---------------------------------------------------------------------- verbs
@@ -434,9 +1066,66 @@ def gone_texts_of(triage_comment):
     return [t for t in data.get("gone", []) if isinstance(t, str)]
 
 
-def act_close(forge, st, verb_comment, emit):
-    """Tick the `gone` items, link the triage, close the issue. True on done."""
-    gone = set(gone_texts_of(st.triage))
+def _decision_marker(source, source_ref):
+    return f"<!-- followup-decision:{source}:{source_ref} -->"
+
+
+# The pre-0241 code's own "say so once" marker on a `fix` note. Deleted along
+# with the rest of that code (`FIX_NOTE_MARK`), but a `fix` comment answered
+# with it before deploy must still count as acted on the first post-deploy
+# run, or that run posts a second note (review of #1582).
+LEGACY_FIX_NOTE_MARK = "<!-- fleet-followups fix-pending -->"
+
+
+def _marker_posted(comments, marker):
+    """D2 "every act is idempotent, checked on the forge": `comments` is the
+    issue's already-read comment list; a comment bearing this exact marker,
+    posted by the fleet's own account, means this event was already acted
+    on — whether or not `followup_decision.acted_at` ever recorded it. A
+    marker in anyone else's comment is ignored."""
+    for c in comments:
+        if marker in (c.get("body") or "") and watch._is_implementer(c.get("user") or {}):
+            return True
+    return False
+
+
+def _legacy_fix_noted(comments, source, source_ref):
+    """True when a `fix` decision's own comment already carries the pre-0241
+    `fix-pending` note after it — the first run after deploy must not post a
+    second note for it (review of #1582)."""
+    if source != "comment":
+        return False
+    try:
+        ref_id = int(source_ref)
+    except (TypeError, ValueError):
+        return False
+    return any(c["id"] > ref_id and LEGACY_FIX_NOTE_MARK in (c.get("body") or "")
+               and watch._is_implementer(c.get("user") or {}) for c in comments)
+
+
+def latest_reopen_at(events):
+    """The latest `reopen`/`reopened` timestamp in an issue's timeline, or
+    None — Gitea/Forgejo lineages are not confirmed to agree on the event's
+    `type` spelling (the same uncertainty `bin/fleet-depsd`'s own
+    `_PR_LIFECYCLE_ACTIONS` documents for `pull_request` deliveries), so both
+    are accepted."""
+    times = []
+    for e in events or []:
+        if isinstance(e, dict) and e.get("type") in ("reopen", "reopened"):
+            t = watch._ts_utc(e.get("created_at"))
+            if t:
+                times.append(t.timestamp())
+    return max(times) if times else None
+
+
+def _do_close(forge, st, vc, source, source_ref, decided_at, emit, marker):
+    """Tick the `gone` items, link the triage, close the issue. True on done.
+    `vc` is the owner's `close` comment when one backs this decision; None
+    for an API decision, or for a comment decision a newer event already
+    replaced before this ran — the note then names the comment id from
+    `source_ref` instead. D3: the note names the decision, its source and
+    the time it was decided."""
+    gone = set(gone_texts_of(st.triage)) if st.triage else set()
     repo, num = st.repo, st.num
     if gone:
         body, changed = tick(st.issue.get("body") or "", gone)
@@ -449,41 +1138,157 @@ def act_close(forge, st, verb_comment, emit):
                 if changed and not forge.edit_comment(repo, c["id"], body):
                     warn(f"{repo}#{num}: could not tick comment {c['id']} — close not done")
                     return False
-    note = (f"Closed on the owner's `close` (comment {verb_comment['id']}), "
-            f"acting on triage comment {st.triage['id']}: "
-            f"{len(gone)} item(s) marked `gone` ticked.")
-    if not forge.post_comment(repo, num, note):
-        warn(f"{repo}#{num}: could not post the close note — close not done")
-        return False
     if not forge.edit_issue(repo, num, state="closed"):
         warn(f"{repo}#{num}: could not close")
         return False
-    emit("followup-closed", repo,
-         {"issue": num, "verb_author": int((verb_comment.get("user") or {}).get("id"))})
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(decided_at))
+    if source == "comment":
+        origin = f"comment {vc['id']}" if vc is not None else f"comment {source_ref}"
+    else:
+        origin = "Lynceus"
+    note = (f"{marker}\nClosed on the owner's `close` decision, from {origin} "
+            f"at {when}: {len(gone)} item(s) marked `gone` ticked.")
+    if not forge.post_comment(repo, num, note):
+        # The issue is already closed on the forge, so a retry's "already
+        # closed" check (act_decision, above) marks this acted without
+        # posting the note or closing again — never re-closing an already
+        # closed issue, and never leaving the marker un-posted while the
+        # issue is still open (the inverse ordering let a failed close be
+        # mistaken, by `_marker_posted`, for a close already carried out).
+        warn(f"{repo}#{num}: could not post the close note — issue closed anyway")
+        return False
+    detail = {"issue": num}
+    if vc is not None:
+        detail["verb_author"] = int((vc.get("user") or {}).get("id"))
+    emit("followup-closed", repo, detail)
     return True
 
 
-def act_on_verbs(forge, states, uid, emit):
-    """Run BEFORE any selection. Returns the set of (repo, num) that had a verb
-    acted on — or attempted: an issue whose verb failed midway must not be
-    re-triaged, because a new triage comment newer than the verb would strand
-    it."""
+def _do_keep(forge, repo, num, marker):
+    note = (f"{marker}\nKeeping this open on the owner's `keep` decision; it "
+            f"is looked at again after {RETRIAGE_DAYS} days unless decided "
+            "again sooner.")
+    if not forge.post_comment(repo, num, note):
+        warn(f"{repo}#{num}: could not post the keep note")
+        return False
+    return True
+
+
+def _do_fix(forge, repo, num, marker):
+    note = (f"{marker}\n`fix` is recorded; filing a plan automatically is "
+            "not built yet. The issue stays as it is.")
+    if not forge.post_comment(repo, num, note):
+        warn(f"{repo}#{num}: could not post the fix note")
+        return False
+    return True
+
+
+def _fail_act(con, repo, num, source, source_ref, verb):
+    """Count a failed act — the forge refused a write, or a read this act
+    depends on could not be trusted (review of #1582: an unreadable comment
+    list, issue read or timeline must never be read as "no marker"/"open"/
+    "never reopened"; they must retry, the same as a write that failed)."""
+    attempts = bump_act_attempts(con, repo, num, source, source_ref)
+    if attempts == ACT_MAX_ATTEMPTS:
+        watch.notify(
+            f"fleet-followups: `{verb}` failing",
+            f"{repo}#{num}: `{verb}` has failed {attempts} time(s) acting "
+            "on the current decision and will not be retried automatically. "
+            "A new decision resets this.")
+
+
+def act_decision(forge, con, st, decision, emit):
+    """D3: carry out the issue's CURRENT decision exactly once. `close` and
+    `keep` and `fix` share one path (Boundaries: "act from the stored
+    current row, never from where the decision came from")."""
+    repo, num = st.repo, st.num
+    verb = decision["decision"]
+    source, source_ref = decision["source"], decision["source_ref"]
+    decided_at = decision["decided_at"]
+    marker = _decision_marker(source, source_ref)
+    comments = forge.list_comments(repo, num)
+    if comments is None:
+        # Can't tell whether the marker (or a legacy fix-pending note) is
+        # already there — never read "unreadable" as "no marker", or a
+        # retry could post a duplicate decision comment.
+        _fail_act(con, repo, num, source, source_ref, verb)
+        return
+    if _marker_posted(comments, marker) or (
+            verb == "fix" and _legacy_fix_noted(comments, source, source_ref)):
+        mark_acted(con, repo, num, source, source_ref)
+        return
+    st_issue, issue_body = forge.get_issue(repo, num)
+    if st_issue == 200 and isinstance(issue_body, dict):
+        if issue_body.get("state") == "closed":
+            # D3 "a close is final": any decision on an issue already closed
+            # — by hand, a PR keyword, or this program's own earlier `close`
+            # — is set acted with nothing posted. Never reopened.
+            mark_acted(con, repo, num, source, source_ref)
+            return
+    else:
+        # Can't confirm the issue is still open — never assume it is.
+        _fail_act(con, repo, num, source, source_ref, verb)
+        return
+    if verb == "close":
+        timeline = forge.list_timeline(repo, num)
+        if timeline is None:
+            # Can't rule out a hand-reopen after `decided_at` — never read
+            # "unreadable" as "never reopened" (review of #1582, HIGH).
+            _fail_act(con, repo, num, source, source_ref, verb)
+            return
+        reopened_at = latest_reopen_at(timeline)
+        if reopened_at is not None and reopened_at > decided_at:
+            # D3: a decision older than the issue's latest hand-reopen is
+            # history only — never acted on again.
+            mark_acted(con, repo, num, source, source_ref)
+            return
+    # Re-read the current row right before the forge write: if a newer event
+    # has replaced it since `act_on_verbs` read it, stop — that event is
+    # acted on in its own turn.
+    fresh = current_decision(con, repo, num)
+    if fresh is None or (fresh["source"], fresh["source_ref"]) != (source, source_ref):
+        return
+    vc = None
+    if source == "comment":
+        vc = next((c for c in comments if str(c["id"]) == source_ref), None)
+    if verb == "close":
+        ok = _do_close(forge, st, vc, source, source_ref, decided_at, emit, marker)
+    elif verb == "keep":
+        ok = _do_keep(forge, repo, num, marker)
+    else:
+        ok = _do_fix(forge, repo, num, marker)
+    if ok:
+        mark_acted(con, repo, num, source, source_ref)
+        return
+    _fail_act(con, repo, num, source, source_ref, verb)
+
+
+def act_on_verbs(forge, con, states, uid, emit):
+    """Run BEFORE any selection. A pending owner comment is recorded into the
+    decision history first (idempotent on `(source, source_ref)`) so an API
+    decision can override it, or be overridden by it, by `decided_at` alone
+    (D2). Acting is then driven by the issue's CURRENT decision, whatever its
+    source. Returns the set of (repo, num) that had a decision acted on, or
+    attempted, THIS run — kept out of `select()`'s batch so a freshly-decided
+    issue is not also retriaged in the same run. A decision already acted in
+    an earlier run (a `keep` whose 30-day window may still be reachable, or a
+    `fix` that simply posted its note) is left out of this set."""
     handled = set()
     for st in states:
         verb, vc = pending_verb(st, uid)
-        if verb == "close":
-            handled.add((st.repo, st.num))
-            act_close(forge, st, vc, emit)
-        elif verb == "fix":
-            handled.add((st.repo, st.num))
-            # `fix` is plan 0084. Say so once per verb comment, not per run.
-            noted = any(FIX_NOTE_MARK in (c.get("body") or "")
-                        and c["id"] > vc["id"] for c in st.comments)
-            if not noted:
-                forge.post_comment(
-                    st.repo, st.num,
-                    f"{FIX_NOTE_MARK}\n`fix` is not built yet (plan 0084); "
-                    "nothing was opened. The issue stays as it is.")
+        if verb is not None:
+            decided_at = watch._ts_utc(vc.get("created_at"))
+            decided_epoch = decided_at.timestamp() if decided_at else time.time()
+            counts = current_item_counts(con, st.repo, st.num)
+            record_decision(con, st.repo, st.num, verb, "comment", str(vc["id"]),
+                            "owner-comment", decided_epoch, counts)
+        decision = current_decision(con, st.repo, st.num)
+        if decision is None or decision["acted_at"] is not None:
+            continue
+        if decision["act_attempts"] >= ACT_MAX_ATTEMPTS:
+            continue
+        handled.add((st.repo, st.num))
+        act_decision(forge, con, st, decision, emit)
     return handled
 
 
@@ -549,7 +1354,7 @@ def resolve_runner(name=None, repo=None):
                           f"({e.__class__.__name__}: {e})")
         name = resolved
     name = name or DEFAULT_RUNNER
-    runner = orch.RUNNERS.get(name)
+    runner = _orch_mod().RUNNERS.get(name)
     if runner is None:
         raise Refused(f"unknown runner {name!r}")
     if runner.local:
@@ -860,9 +1665,10 @@ def render_triage(st, sha, runner, rows, rec, notes, ambiguous, verbs_enabled=Tr
         return "\n".join(lines)
     lines += ["", "Reply with a top-level comment holding one of these on its own line:",
               "- `close` — tick the `gone` items above and close this issue",
-              "- `keep` — do nothing; this is looked at again after "
-              f"{RETRIAGE_DAYS} days",
-              "- `fix` — open a fix PR (plan 0084, not built yet)"]
+              "- `keep` — comments once and holds this open; it is looked at "
+              f"again after {RETRIAGE_DAYS} days",
+              "- `fix` — records the decision; filing a plan automatically "
+              "is not built yet"]
     return "\n".join(lines)
 
 
@@ -887,13 +1693,13 @@ def _redact_reason(text):
     CLI's own stderr or JSON result, which can carry a credential the same
     way a transcript can. Fails closed, never passing the raw text through."""
     try:
-        clean, _found = orch.redact(text)
+        clean, _found = _orch_mod().redact(text)
         return clean
     except Exception:
         return "[redaction unavailable — suppressed]"
 
 
-def triage_issue(forge, st, checkout, runner_name, runner, spawn, uid, emit, token):
+def triage_issue(forge, con, st, checkout, runner_name, runner, spawn, uid, emit, token):
     """Post one triage (or failure) comment. Returns the recommendation, or
     None on a failure."""
     items = unchecked_items(st.issue, st.comments)
@@ -930,6 +1736,12 @@ def triage_issue(forge, st, checkout, runner_name, runner, spawn, uid, emit, tok
     if not forge.post_comment(st.repo, st.num, body):
         warn(f"{st.repo}#{st.num}: could not post the triage comment")
         return None
+    # D1: every row this triage judged is stamped BEFORE this returns, so a
+    # crash between the comment and the stamp is the only window where a
+    # reader could see a triage comment with no rows yet — never the reverse.
+    at = time.time()
+    stamp_items(con, st.repo, st.num, checkout.sha, runner_name, rows, at)
+    record_followup_issue(con, st.repo, st.num, st.pr, at, at)
     counts = collections.Counter(r["verdict"] for r in rows)
     emit("followup-triaged", st.repo,
          {"issue": st.num, "sha": checkout.sha,
@@ -938,8 +1750,13 @@ def triage_issue(forge, st, checkout, runner_name, runner, spawn, uid, emit, tok
 
 
 def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
-               spawn=spawn_session, emit=_emit, notify=None, at=None):
-    """One run. Returns {"triaged": {rec: n}, "closed": n}.
+               spawn=spawn_session, emit=_emit, notify=None, at=None, db_path=None,
+               due_repos=None, con_factory=connect_db):
+    """One run over `repos` — every repository fleet-followups covers whose
+    timer is not OFF. D3: a decision is acted on for EVERY one of them,
+    whether or not its own timer is due; `due_repos` (default: all of
+    `repos`, so a caller that passes none keeps today's behaviour) narrows
+    which repos' issues `select()` may pick a fresh triage from.
 
     The runner is resolved PER REPO, not once for the whole run: the
     `followup_triage` seat (plan 0186) is configurable per repository through
@@ -947,52 +1764,79 @@ def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
     one batch can cover repos with different seats, or one unconfigured
     alongside one that is."""
     at = at or now()
-    states = []
-    for repo in repos:
-        states.extend(matching_issues(forge, repo))
-    handled = act_on_verbs(forge, states, uid, emit)
-    picked = select(states, handled, batch, at)
+    due_set = set(repos if due_repos is None else due_repos)
+    con = con_factory(db_path)
     tally = collections.Counter()
-    checkouts = {}
-    claude_tok = None
-    if picked:
-        # Fetched once, before the batch's first session, and never from a
-        # Keychain fallback (plan 0116 retired that login for the fleet). A
-        # failure here stops the run before any issue is tried, so no issue
-        # is marked failed for it.
-        try:
-            claude_tok = orch.claude_token()
-        except orch.Stop as e:
-            raise Refused(str(e))
-    runners = {}
     try:
-        for st in picked:
-            if st.repo not in runners:
-                try:
-                    runners[st.repo] = resolve_runner(runner_name, st.repo)
-                except Refused as e:
-                    warn(str(e))
-                    runners[st.repo] = None
-            runner = runners[st.repo]
-            if runner is None:
-                continue
-            if st.repo not in checkouts:
-                try:
-                    checkouts[st.repo] = checkout_factory(st.repo)
-                except Refused as e:
-                    warn(str(e))
-                    checkouts[st.repo] = None
-            co = checkouts[st.repo]
-            if co is None:
-                continue
-            rec = triage_issue(forge, st, co, runner.name, runner, spawn, uid, emit,
-                               claude_tok)
-            if rec:
-                tally[rec] += 1
+        states = []
+        now_ts = time.time()
+        for repo in repos:
+            repo_states, open_nums = matching_issues(forge, repo)
+            for st in repo_states:
+                backfill_items(con, st, now_ts)
+                triaged_at = None
+                if st.triage is not None:
+                    tri_at = watch._ts_utc(st.triage.get("created_at"))
+                    triaged_at = tri_at.timestamp() if tri_at else None
+                record_followup_issue(con, st.repo, st.num, st.pr, triaged_at, now_ts)
+            if open_nums is None:
+                # The issue list itself was unreadable this run: never sync
+                # (would read "unreadable" as "every tracked issue closed")
+                # or retry a pending close (can't tell what's actually open).
+                warn(f"{repo}: skipping issue-state sync and close retries "
+                     "this run — the issue list was unreadable")
+            else:
+                sync_issue_states(con, repo, open_nums, now_ts)
+                for num in _pending_closes(con, repo, open_nums):
+                    retry_st = _closed_retry_state(forge, repo, num)
+                    if retry_st is not None:
+                        repo_states.append(retry_st)
+            states.extend(repo_states)
+        handled = act_on_verbs(forge, con, states, uid, emit)
+        due_states = [st for st in states if st.repo in due_set]
+        picked = select(due_states, handled, batch, at)
+        checkouts = {}
+        claude_tok = None
+        if picked:
+            # Fetched once, before the batch's first session, and never from a
+            # Keychain fallback (plan 0116 retired that login for the fleet). A
+            # failure here stops the run before any issue is tried, so no issue
+            # is marked failed for it.
+            try:
+                claude_tok = _orch_mod().claude_token()
+            except _orch_mod().Stop as e:
+                raise Refused(str(e))
+        runners = {}
+        try:
+            for st in picked:
+                if st.repo not in runners:
+                    try:
+                        runners[st.repo] = resolve_runner(runner_name, st.repo)
+                    except Refused as e:
+                        warn(str(e))
+                        runners[st.repo] = None
+                runner = runners[st.repo]
+                if runner is None:
+                    continue
+                if st.repo not in checkouts:
+                    try:
+                        checkouts[st.repo] = checkout_factory(st.repo)
+                    except Refused as e:
+                        warn(str(e))
+                        checkouts[st.repo] = None
+                co = checkouts[st.repo]
+                if co is None:
+                    continue
+                rec = triage_issue(forge, con, st, co, runner.name, runner, spawn,
+                                   uid, emit, claude_tok)
+                if rec:
+                    tally[rec] += 1
+        finally:
+            for co in checkouts.values():
+                if co is not None:
+                    co.cleanup()
     finally:
-        for co in checkouts.values():
-            if co is not None:
-                co.cleanup()
+        con.close()
     n = sum(tally.values())
     if n and notify:
         notify("follow-ups",
@@ -1097,6 +1941,8 @@ def cmd_triage(args):
         return 0
     batch = resolve_batch()
     if batch == 0:
+        # D3: `followup_triage_batch = 0` pauses the whole run, acting
+        # included — not only fresh triage sessions.
         print("fleet-followups: followup_triage_batch = 0 (paused) — nothing read")
         return 0
     try:
@@ -1113,10 +1959,14 @@ def cmd_triage(args):
     for e in errs:
         warn(e)
     at = now()
-    due = due_repos(repos, intervals, read_last_runs(), at)
-    if not due:
-        print("fleet-followups: no repo's timer is due — nothing read")
+    enabled = [r for r in sorted(repos) if interval_for(r, intervals) != OFF]
+    if not enabled:
+        print("fleet-followups: every configured repo is off — nothing read")
         return 0
+    # D3: a current decision is acted on every run, for every enabled repo —
+    # whether or not that repo's OWN triage timer is due. "No repo is due"
+    # (the `due` set below) only narrows which repos may be freshly triaged.
+    due = due_repos(repos, intervals, read_last_runs(), at)
     lock = lib.locks_dir() / "fleet-followups.lock"
     try:
         with lib.held_lock(lock, blocking=False):
@@ -1125,16 +1975,36 @@ def cmd_triage(args):
                 warn(err)
                 return 2
             try:
-                triage_run(ForgeIO(token), due, batch, uid, None,
-                           notify=orch.notify, at=at)
+                triage_run(ForgeIO(token), enabled, batch, uid, None,
+                           notify=_orch_mod().notify, at=at, due_repos=due)
             except Refused as e:
                 warn(str(e))
                 return 2
             # Recorded only after a completed run: a refused or crashed run
             # leaves the timer due, so the next hour tries again.
-            record_last_runs(due, at)
+            if due:
+                record_last_runs(due, at)
     except lib.LockUnavailable:
         print("fleet-followups: another run holds the lock — exiting")
+    return 0
+
+
+def cmd_agreement(args):
+    try:
+        con = connect_db_ro(args.db)
+    except StoreUnreadable as e:
+        warn(str(e))
+        return 1
+    try:
+        result = agreement(con, args.repo)
+    finally:
+        con.close()
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    rate = "n/a" if result["rate"] is None else f"{result['rate']:.0%}"
+    print(f"decisions {result['decisions']}, agreements {result['agreements']}, "
+          f"rate {rate}")
     return 0
 
 
@@ -1144,7 +2014,13 @@ def main(argv=None):
     t = sub.add_parser("triage", help="triage a batch of follow-up issues")
     t.add_argument("--repos-conf", default=None)
     t.add_argument("--conf", default=None, help="config/followups.conf path (test seam)")
+    a = sub.add_parser("agreement", help="how often the owner agrees with the triage")
+    a.add_argument("--repo", default=None)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--db", default=None, help="fleet.db path (test seam)")
     args = ap.parse_args(argv)
+    if args.cmd == "agreement":
+        return cmd_agreement(args)
     return cmd_triage(args)
 
 

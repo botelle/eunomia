@@ -153,10 +153,18 @@ second cell would wait on an operator, forever.
 ## Runners a cell could not start are refused
 
 `--assign implementer=<runner>` also refuses a runner the orchestrator would
-`Stop` on at once: one declared `unwired` (`local-qwen`, `sub-codex`), or one
-that needs a credential other than `local_cli` (`api-sonnet`). A cell is
-dispatched with `EUNOMIA_INITIATOR` unset, which `resolve_credential` maps to
-`local_cli`. Both are refused before any row is written.
+`Stop` on at once: one declared `unwired`, or one whose credential the cell's
+run does not resolve (`api-sonnet`, which needs an API key). Both are refused
+before any row is written.
+
+The credential compared is the one `route_implementer` compares:
+`serving_credential(resolve_credential(), runner)`. A cell is dispatched with
+`EUNOMIA_INITIATOR` unset, so it is the operator's run. The operator's run
+resolves `oauth_token`, the Claude token, and serves another vendor's writer
+(`sub-codex` and its variants, `sub-antigravity` and its variants, `sub-muse`)
+from the operator's own login for that vendor. So those are cells the arena
+admits. Until 2026-11-13 this check skipped `serving_credential` and refused
+every one of them, and no arena cell had run a coder from another vendor.
 
 ## How the orchestrator is spawned
 

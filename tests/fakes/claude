@@ -15,8 +15,20 @@ Actions:
   {"action": "work"}                 commit a file, flip the plan to `done`,
                                      push the current branch to origin; the
                                      FIRST work also opens the pull request
+  {"action": "work", "leave_plan": true}
+                                     the same, but the plan file is left at
+                                     `ready`: the work is pushed and the pull
+                                     request opened, and the plan never says done
   {"action": "noop"}                 exit 0 having changed nothing
   {"action": "exit", "code": N, "stderr": "..."}   exit N having changed nothing
+  {"action": "backend_error", "status": N, "message": "...", "code": M}
+                                     end the way the real CLI ends on a model-
+                                     backend error: print one stream-json
+                                     `result` record with `is_error` true and
+                                     `api_error_status` N, change nothing, and
+                                     exit M (default 1). This is the shape
+                                     bin/orchestrator's `read_backend_error`
+                                     reads; a plain-text stderr is not.
 
 A fix round is simply the next invocation. Sidecars, next to the script:
 `<script>.state` (invocations so far) and `<script>.prompts/<n>.txt` (the stdin
@@ -89,6 +101,13 @@ def main():
         save()
         sys.stderr.write(step.get("stderr", "") + "\n")
         return int(step.get("code", 1))
+    if action == "backend_error":
+        save()
+        print(json.dumps({"type": "result", "subtype": "error_during_execution",
+                          "is_error": True,
+                          "api_error_status": int(step.get("status", 500)),
+                          "result": step.get("message", "")}))
+        return int(step.get("code", 1))
     if action == "noop":
         save()
         print(json.dumps({"type": "result", "subtype": "success",
@@ -104,8 +123,9 @@ def main():
     plan_path = os.path.join("plans", plans[0])
     text = open(plan_path).read()
     plan_id = re.search(r"^id:\s*(\S+)", text, re.M).group(1)
-    with open(plan_path, "w") as fh:
-        fh.write(re.sub(r"^status:\s*ready\s*$", "status: done", text, flags=re.M))
+    if not step.get("leave_plan"):
+        with open(plan_path, "w") as fh:
+            fh.write(re.sub(r"^status:\s*ready\s*$", "status: done", text, flags=re.M))
     with open(f"work-{n + 1}.txt", "w") as fh:
         fh.write(f"invocation {n + 1}\n")
     _git("add", "-A")

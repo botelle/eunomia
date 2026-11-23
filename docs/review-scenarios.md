@@ -112,3 +112,94 @@ machine and fail on another.
 A regression that turns a failure into a success makes the steward poll for a
 merge that never comes, so an affected row ends at its 60 s subprocess timeout
 rather than at an assertion. That is still red; it is just slow.
+
+## Stops: who has to act (`tests/test_stop_scenarios.py`)
+
+The same harness, asked a different question: when a dispatch stops, what does
+the fleet record, and who has to act before the plan moves again?
+
+Each row is a stop the fleet recorded between 2026-10-29 and 2026-11-12, or the
+same cause in the other shape it can arrive in. A row has three steps:
+
+1. Script the cause and run the real `bin/orchestrator`.
+2. Assert what the `plan-failed` event says. mopsus classifies a stop from
+   that sentence and nothing else.
+3. Run the real `bin/fleet-collect` and the real `bin/mopsus`, as launchd does
+   after every stop, and assert what mopsus did.
+
+Step 3 makes "who acts" a measurement. The file's `TABLE` states it for each
+row, and each row asserts its own entry against what mopsus did.
+
+| Row | Cause | mopsus class | Who acts |
+|---|---|---|---|
+| the implementer changes nothing | failed work | work-exists-unverified | owner |
+| the pull request leaves its plan ready | failed work | work-exists-unverified | owner |
+| a fix round pushes nothing | failed work | work-exists-unverified | owner |
+| a usage limit stops the implementer, said in text | interruption | work-exists-unverified | owner |
+| a usage limit stops the implementer, said in the stream | interruption | quota | fleet: held, then requeued when the gate opens |
+| a backend error stops the implementer before any work | interruption | backend-before-work | fleet: requeued on the first sweep |
+| a usage limit stops a fix round | interruption | quota-after-work | fleet: held, then resumed when the gate opens |
+| a fix session is killed | interruption | work-exists-unverified | fleet: resumed |
+| a credential is rejected in a fix round | interruption | credential | owner opens the credential gate; the fleet then resumes |
+| the author token helper prints nothing | interruption | unclassified | fleet: resumed |
+| the forge cannot read the pull request | interruption | work-exists-unverified | fleet: resumed |
+| the reviewer cannot start, and says why | interruption | transport | fleet: resumed |
+| the reviewer fails and prints only bookkeeping | interruption | unclassified | fleet: resumed |
+| the reviewer is held by a usage limit | interruption | unclassified | fleet, the review only |
+
+What the rows found:
+
+- **Two interruptions still wait for the owner.** `test_the_gap` names them.
+  A usage limit a Claude session reports only as plain text leaves no cause in
+  the reason, so nothing can tell it from failed work. A rejected credential
+  needs the owner to re-mint the token and open the gate; the fleet resumes
+  the dispatch once they have.
+- **Six are resumed by the fleet (ADR-0033, 2026-11-13).** On 2026-11-12 these
+  rows measured eight interruptions waiting for the owner. mopsus now writes
+  a resume request for a stop that is an interruption and has an open pull
+  request, at most twice per head, and `fleet-watch` respawns the orchestrator
+  on the same pull request. Each resumed row asserts the wait for the lease to
+  orphan, the `review-requeued` event, the request, and that mopsus paged
+  nobody. `test_a_resumed_dispatch_runs_the_fix_round_it_was_owed_and_merges`
+  then does what `fleet-watch` would and runs the respawned orchestrator: it
+  adopts the pull request, runs the owed fix round and merges.
+- **A fix round says why it stopped.** A backend error is recorded in the
+  first run's words; a rejected credential closes the credential gate as it
+  does on a first run; a session that exited non-zero carries its exit code
+  after the sentence a fix round that pushed nothing gets. Only a signal's
+  code (negative, or 128 and above) is read as an interruption: a local
+  writer's exit 3 means "no edits", which is failed work.
+- **Failed work is never resumed.** The rows for a session that changes
+  nothing, a plan left `ready` and a fix round that pushes nothing still wait
+  for the owner, and are not in the gap.
+- **The shape of a usage limit decides who acts.** Reported in the CLI's
+  stream it is held behind its gate and requeued (before any work) or resumed
+  (in a fix round). Reported as plain text, it is recorded with the sentence
+  failed work gets.
+- **Every stop still pages the owner once,** from the orchestrator. A stop the
+  fleet resumes or requeues gets no second page from mopsus.
+
+Additions to the fakes for these rows:
+
+- `tests/fakes/claude`: `{"action": "work", "leave_plan": true}` pushes the
+  work without flipping the plan to `done`. `{"action": "backend_error",
+  "status": N, "message": "..."}` ends on the stream-json `result` record the
+  real CLI prints for a model-backend error, which is the only shape
+  `read_backend_error` reads.
+- `tests/fakes/forge.py`: `fail(method, pattern, status, times)` and
+  `clear_faults()` script a forge that is down and comes back. Two routes the
+  stop paths call are modelled: `GET …/branches/{branch}` and the issues
+  index filtered to pull requests (`GET …/issues?type=pulls`).
+
+One trap for anyone adding a row: `bin/fleet-collect` reads reviewer
+transcripts from a fixed directory on the host unless
+`FLEET_REVIEWER_TRANSCRIPTS` says otherwise. `sweep()` points it at an empty
+directory. Without that, a row ingested 967 real transcripts and took a
+minute.
+
+Not rehearsed, and why: a review command or a fix session that runs past its
+own time limit (no seam for a child's wall clock), a vendor seat closed by a
+usage limit and a local model whose prompt is too large (both are refused
+inside a runner adapter, and the harness has one scripted runner), a red build
+inherited from main that outlasts the wait, and the review-path resume
+(nothing here breaks `fleet-quota probe-review-path`).

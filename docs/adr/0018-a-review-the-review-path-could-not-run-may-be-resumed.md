@@ -5,6 +5,7 @@
 - **Deciders:** the operator (owner/merger)
 - **Amended 2026-09-29 by the owner** — §3 names where the head comes from; §1 says which record governs a plan that qualifies under both; Spec-impact and Consequences place the `SPEC.md` edit in a `docs` pull request (ADR-0014 §3)
 - **Amended by:** [ADR-0028](0028-a-reopened-usage-limit-drains-the-reviews-it-stopped.md) — §4: a usage-limit drain's retries run beside this slot and are not counted in it
+- **Amended by:** [ADR-0033](0033-an-interrupted-dispatch-with-an-open-pull-request-is-resumed.md) — §1 and "What is still not permitted": a failed review dispatch whose probe passes may now be resumed on its reason; the probe still decides, alone, whether the review-path gate closes
 - **Amends:** [ADR-0016](0016-a-review-stopped-by-a-usage-limit-may-be-retried-by-mopsus.md)
   "What is still not permitted", which now excepts the case this record
   decides. §§1–7 of ADR-0016 are unchanged.
@@ -40,6 +41,14 @@ waits on ADR-0016 §3's model probe **and**, while the repo's review-path gate
 is closed, on this record's §2. Nothing is resumed on a model probe alone while
 the path is known to be broken.)*
 
+*(Amended 2026-11-13 by ADR-0033. This section now says when a failed review
+dispatch is HELD behind the review-path gate: only when the probe failed. It no
+longer says such a stop may not be resumed otherwise. One whose probe passes
+is an interruption under ADR-0033 §1 and is resumed on that record's bound.
+The half that survives is the reason this is safe: nothing is resumed into a
+review path the probe says is broken, because ADR-0033 waits while that gate
+is closed.)*
+
 **2. Not before the probe passes.** A resume waits for the repo's review-path
 probe to pass. Only that probe opens the way: not a usage-limit probe, not the
 clock, and not the failure's absence from a later cycle.
@@ -73,6 +82,11 @@ such a failure, and is not retried.
 **What is still not permitted.** Changing the host to make the probe pass (a
 mode, a schema, a pin, a setting); resuming on the reason text alone; resuming
 at a new head; and any retry of the implementer's work.
+
+*(Amended 2026-11-13 by ADR-0033. "Resuming on the reason text alone" and "any
+retry of the implementer's work" no longer cover a stop ADR-0033 §1 names.
+Changing the host to make the probe pass, and resuming at a new head under
+this record, stand.)*
 
 ## Consequences
 

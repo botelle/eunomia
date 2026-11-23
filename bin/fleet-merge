@@ -6,7 +6,7 @@
 One pass over the repositories the watcher scans (`conf_repos()`'s dispatch
 list). On an AUTONOMOUS repository, for every open PR:
 
-  a `src` PR (carries `Plan: <id>`) is merged only if all ten checks hold;
+  a `src` PR (carries `Plan: <id>`) is merged only if all twelve checks hold;
   a `tests` PR (carries `Tests-for: <id>`) only if the shorter list in
   `_decide_tests` holds.
 
@@ -24,12 +24,26 @@ the run and pages. The merge is `fleetforge.merge_pull` with the checked head
 SHA as `head_commit_id`, so a push between the check and the merge makes the
 forge refuse it. A failed merge is not retried in the same pass.
 
+Check 11 (plan 0228 D1, plan 0230 D2): a PR that passed every other check
+still merges only while `bin/fleet-watch`'s record for the repository's
+`main` is `green` or `none` at `main`'s current tip, the `green` not
+`provisional` — read once per repository per pass, before any PR, with the
+tip read fresh right before each merge decision. `red`, `running`, `unknown`,
+a provisional `green`, a moved tip or an unusable record all refuse there and
+merge nothing; none of them page except an unusable record, once per
+repository per episode. At most one PR merges per repository per pass: once
+one merges, `main`'s tip moves and every other PR in that repository is
+refused there as "main moved" until the next pass.
+
 Logging (stdout, the unit's own log): every merge and every refusal past
 check 1, one line naming the PR, the head SHA and the deciding check. A PR that
-stays blocked on the same check at the same head is logged once. An
-undecidable read or an identity failure pages (`fleet-watch notify`); so does
-a `src` PR refused only at check 4 (protected paths) with every later check
-holding — the owner's merge under ADR-0019 §4, once per PR head (plan 0214).
+stays blocked on the same check (and, for check 11, the same kind of reason)
+at the same head is logged once. An undecidable read or an identity failure
+pages (`fleet-watch notify`); so does a `src` PR refused only at check 4
+(protected paths) with every later check holding — the owner's merge under
+ADR-0019 §4, once per PR head (plan 0214) — and so does a repository whose
+`main`-state record is unusable, once per repository per episode (plan 0228
+D3).
 
 Config (env):
   FLEET_FORGEJO_URL     default http://forge.example:3000
@@ -37,13 +51,16 @@ Config (env):
   FLEET_NTFY_URL        page channel (as fleet-watch notify)
 """
 import base64
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
@@ -59,11 +76,27 @@ def _load(name, path):
 
 lib = _load("fleetlib", BIN / "fleetlib.py")
 fleetforge = _load("fleetforge", BIN / "fleetforge.py")
-# Read-only: `MARKER`, `front_matter`, `conf_repos`, `forge_timeout`, `notify`.
+# Read-only: `MARKER`, `front_matter`, `conf_repos`, `forge_timeout`, `notify`,
+# `main_health_path` (plan 0228 D1/D3).
 watch = _load("fleet_watch_for_merge", BIN / "fleet-watch")
+# Read-only: `parse_main_tests_contexts` (plan 0227 D1) — the one parser for
+# `main_tests_contexts`, never re-written here (plan 0233 boundary).
+fleetconfig = _load("fleet_config_for_merge", BIN / "fleet-config")
+# Read-only: `critical_globs` (check 4b/t3b, plan 0201) and `PolicyRefused`.
+models = _load("fleet_models_for_merge", BIN / "fleet-models")
+# Read-only: `match`, the glob matcher `critical_globs`'s globs are judged with.
+style = _load("fleet_style_for_merge", BIN / "fleet-style")
 
 UNIT = "org.eunomia.fleet-merge"
 DEPS_CONTEXT = "eunomia/deps"
+MEETING_CONTEXT = "eunomia/meeting"
+# The one class plan 0176 acts on to close a lane it never ran its own code
+# against; see `_discharge_reason` and ADR-0006 §8's amendment (plan 0231).
+GAP_CLASS = "test-harness-gap"
+# bin/orchestrator's INHERITED_RED_MAX_AGE_SECS, restated rather than imported:
+# that module starts model sessions and this merger imports nothing that does
+# (ADR-0019 §4, plan 0108 §3). The two are meant to stay equal.
+MAIN_HEALTH_MAX_AGE_SECS = 600
 FORGEJO_URL = os.environ.get("FLEET_FORGEJO_URL", "http://forge.example:3000")
 # Host tool, not part of this repo (see bin/fleet-deps for its provenance and
 # contract): exit 0 and print the token as the LAST non-empty stdout line.
@@ -74,7 +107,11 @@ PAGE_SIZE = 50
 PAGE_CAP = 20
 
 # The files that enforce ADR-0019 (§4: "the merger keeps that list"). A PR that
-# touches one is the owner's merge, never mergebot's.
+# touches one is the owner's merge, never mergebot's. ADR-0031 §7 adds the model
+# policy, the vendored catalog and its pin, plus the readers that judge check
+# 4b against them (plan 0201): `fleet-models` for `critical_globs`, and
+# `fleet-style` for the `match()` those globs are judged with — a change to
+# either reader can loosen the gate as surely as a change to the file it reads.
 ENFORCING = frozenset({
     "bin/fleet-merge",
     "bin/fleet-deps",
@@ -85,7 +122,12 @@ ENFORCING = frozenset({
     "bin/fleet-config",
     "bin/fleet-install-hooks",
     "bin/fleet-secret-guard",
+    "bin/fleet-models",
+    "bin/fleet-style",
     "config/secret-patterns.conf",
+    "config/model-policy.json",
+    "config/model-catalog.json",
+    "config/model-catalog.pin.json",
     "launchd/org.eunomia.fleet-merge.plist",
     "launchd/org.eunomia.fleet-deps.plist",
     "launchd/org.eunomia.fleet-depsd.plist",
@@ -103,11 +145,17 @@ _STATUS_RE = re.compile(r"""^status:[ \t]*["']?(\w+)["']?[ \t]*$""")
 
 
 class Refuse(Exception):
-    """A decided no: `check` names the deciding check, `why` says what."""
+    """A decided no: `check` names the deciding check, `why` says what.
 
-    def __init__(self, check, why):
+    `kind`, when given, is a second word `_first_report` folds into its
+    dedup key alongside `check` (plan 0228 D1): check 11 main state reports
+    once per (head, kind) rather than once per (head, check), since "main
+    moved" and "main is red" at the same head are different episodes even
+    though both are check 11."""
+
+    def __init__(self, check, why, kind=None):
         super().__init__(f"{check}: {why}")
-        self.check, self.why = check, why
+        self.check, self.why, self.kind = check, why, kind
 
 
 class OwnerMerge(Refuse):
@@ -174,6 +222,19 @@ def _clear_stale(slug, keep):
         pass
 
 
+def _keep_mainstate_marker(slug, keep):
+    """Add the repository's `--mainstate` marker (D3) to `keep` if it is
+    already pending, so a pass that calls `_clear_stale` before it reaches
+    the per-repository main-health read — autonomy or the open-PR list
+    failing undecidably — does not wipe a marker from an earlier pass. A
+    record that is still unusable on the next pass would otherwise page a
+    second time in the same episode, because `_page_once`'s O_EXCL guard
+    only holds while the marker file exists."""
+    marker = _marker(f"{slug}--mainstate")
+    if marker.exists():
+        keep.add(marker.name)
+
+
 # --------------------------------------------- "blocked on the same check"
 def _seen_dir():
     return lib.fleet_dir() / "merge-seen"
@@ -183,10 +244,11 @@ def _seen_path(slug, num):
     return _seen_dir() / f"{slug}--{num}"
 
 
-def _first_report(slug, num, head, check):
-    """True the first time a PR is blocked on `check` at `head` (and records it)."""
+def _first_report(slug, num, head, check, kind=None):
+    """True the first time a PR is blocked on `check` (and, when given,
+    `kind` — see `Refuse`) at `head` (and records it)."""
     p = _seen_path(slug, num)
-    stamp = f"{head} {check}"
+    stamp = f"{head} {check} {kind}" if kind is not None else f"{head} {check}"
     try:
         if p.read_text(encoding="utf-8") == stamp:
             return False
@@ -243,6 +305,56 @@ def autonomy(repo):
     return val
 
 
+def _fleet_config_db():
+    # Mirrors `fleet-config`'s own `DB = ...` line exactly, computed fresh on
+    # every call rather than read off `fleetconfig.DB`: that module is loaded
+    # once, at this program's own import, before any caller of
+    # `main_tests_contexts` could have changed `FLEET_DB` or
+    # `EUNOMIA_FLEET_DIR` for its own run, so the cached constant would be
+    # stale precisely when a test wants it fresh.
+    return os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
+
+
+def main_tests_contexts(repo):
+    """list[str] | None (plan 0233 D1): this repository's own
+    `main_tests_contexts` prefixes, read the same way as `autonomy`. `None`
+    means the repository has no row — check 8 then keeps today's rule,
+    unchanged.
+
+    A `fleet-config` database that does not exist at all reads the same as
+    `None`, without a subprocess call: `bin/fleet-watch`'s own reader of this
+    key (`repo_tests_prefixes`, plan 0227 D2) draws exactly this line —
+    `os.path.exists(fleetconfig.DB)` — to tell "nobody has ever written this
+    key anywhere" from "the database is there and unreadable", warning only
+    for the second. A repository only ever reaches this check once check 1
+    has read `autonomy` as `autonomous` through this same database, so in
+    production the database always exists by the time this runs; the
+    short-circuit matters only where a caller (a test) grants autonomy
+    without one.
+
+    Any other failure — a non-zero exit or unparseable output from a database
+    that does exist — raises Undecidable, exactly as an unreadable branch is
+    today; never re-validates the value, since `fleet-config set` already did
+    (plan 0233 boundary: do not copy 0227's parser or its validation)."""
+    if not os.path.exists(_fleet_config_db()):
+        return None
+    try:
+        r = subprocess.run([str(BIN / "fleet-config"), "get", "main_tests_contexts",
+                            "--repo", repo, "--json"],
+                           capture_output=True, text=True, timeout=60)
+        val = json.loads(r.stdout).get("value")
+    except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        raise Undecidable("cannot read main_tests_contexts")
+    if r.returncode != 0:
+        raise Undecidable("cannot read main_tests_contexts")
+    if val is None:
+        return None
+    try:
+        return fleetconfig.parse_main_tests_contexts(val)
+    except (ValueError, AttributeError):
+        raise Undecidable("cannot read main_tests_contexts")
+
+
 def _pages(verb, what, *args, **kw):
     """Every item of a paged list verb, to a confirmed empty page."""
     out = []
@@ -297,6 +409,26 @@ def _changed_files(forge, repo, num):
 
 def _names(f):
     return [n for n in (f.get("filename"), f.get("previous_filename")) if n]
+
+
+def _critical_hit(repo, files):
+    """None, or (group, name) for the first changed file (either name of a
+    rename) that a `critical: true` repository group in the model policy
+    covers for `repo` (check 4b / t3b, plan 0201, ADR-0031 §6). Matched with
+    `fleet-style`'s `match()`, the same matcher the policy's own path-scoped
+    groups are judged with. A policy or catalog that cannot be read is
+    `Undecidable`, never "no critical paths" — a merge gate that fails open
+    on a read error gates nothing on the day it matters."""
+    try:
+        globs = models.critical_globs(repo)
+    except models.PolicyRefused as e:
+        raise Undecidable(f"cannot read the model policy: {e}")
+    for f in files:
+        for n in _names(f):
+            for _group, glob in globs:
+                if style.match(glob, n):
+                    return _group, n
+    return None
 
 
 def _frontmatter_flip_only(base, head):
@@ -382,18 +514,46 @@ def _state(s):
     return (s or {}).get("status") or (s or {}).get("state")
 
 
-def _check_deps_status(statuses, roles):
-    s = _latest(statuses, DEPS_CONTEXT)
+def _check_merger_status(statuses, roles, context, check):
+    """Check 7's rule (plan 0108 D1b): the latest status in `context` on the
+    head is `success` and was created by the `agent_merger` account. Any
+    account with write access can post any context, so a `success` from
+    elsewhere certifies nothing. Shared with check `t5 meeting` (plan 0228
+    D4) rather than re-written for it, so the two rules cannot drift apart."""
+    s = _latest(statuses, context)
     if s is None:
-        raise Refuse("7 deps status", f"no {DEPS_CONTEXT} status on the head")
+        raise Refuse(check, f"no {context} status on the head")
     if _state(s) != "success":
-        raise Refuse("7 deps status", f"{DEPS_CONTEXT} is {_state(s)}")
+        raise Refuse(check, f"{context} is {_state(s)}")
     who = ((s.get("creator") or {}).get("login") or "")
     if who.lower() != roles["agent_merger"].account.lower():
-        raise Refuse("7 deps status", f"{DEPS_CONTEXT} was created by {who or 'unknown'}")
+        raise Refuse(check, f"{context} was created by {who or 'unknown'}")
 
 
-def _check_ci(forge, repo, statuses):
+def _check_deps_status(statuses, roles):
+    _check_merger_status(statuses, roles, DEPS_CONTEXT, "7 deps status")
+
+
+def _check_meeting(statuses, roles):
+    """Check `t5 meeting`: check 7's rule, plus plan 0249 D1b's own test —
+    the merger's latest `success` on `eunomia/meeting` is not enough by
+    itself, because `fleet-deps` also posts `success` there for a PR that is
+    not a lane at all (D1's hand-filed tests PR, and today's "not a lane
+    pull request"), and a status outlives a body edit at the same head (rev2bot's
+    H1 sequence). Only a `met:` description — the one `_lane_result` writes
+    for a lane whose meeting against the merged implementation passed — is a
+    real meeting result."""
+    _check_merger_status(statuses, roles, MEETING_CONTEXT, "t5 meeting")
+    desc = (_latest(statuses, MEETING_CONTEXT) or {}).get("description") or ""
+    if not desc.startswith("met:"):
+        raise Refuse("t5 meeting",
+                     f"{MEETING_CONTEXT} is success but not a meeting result ({desc})")
+
+
+def _check_ci(forge, repo, statuses, named_contexts=None):
+    """`named_contexts` (plan 0233 D1) is `main_tests_contexts`'s parsed
+    prefixes, for a `src` PR only — `decide_tests` never passes it, because a
+    lane head never carries CI (gate 7); its CI gate stays today's rule."""
     st, br = forge.get_branch(repo, "main")
     if st != 200 or not isinstance(br, dict):
         raise Undecidable("cannot read main's required contexts")
@@ -406,6 +566,18 @@ def _check_ci(forge, repo, statuses):
         got = _state(_latest(statuses, ctx))
         if got != "success":
             raise Refuse("8 ci", f"{ctx} is {got or 'missing'}")
+    if named_contexts is None:
+        return
+    for prefix in named_contexts:
+        matches = sorted({s.get("context") for s in statuses
+                          if isinstance(s.get("context"), str)
+                          and s["context"].startswith(prefix)})
+        if not matches:
+            raise Refuse("8 ci", f"no context for {prefix}")
+        for ctx in matches:
+            got = _state(_latest(statuses, ctx))
+            if got != "success":
+                raise Refuse("8 ci", f"{ctx} is {got or 'missing'}")
 
 
 def _validate(doc, schema, path="$"):
@@ -448,29 +620,143 @@ def findings_path(plan_id, head):
     return lib.work_root() / "meetings" / plan_id / head[:12] / "findings.json"
 
 
-def _check_integration_tests(repo, num, plan_id, head):
+def _triage_path(plan_id, head):
+    return findings_path(plan_id, head).with_name("triage.json")
+
+
+def _discharge_reason(forge, repo, plan_id, head, raw, bad, has_pass):
+    """`(None, None)` when every `bad` (lane runner, test) pair is discharged
+    by a verified `test-harness-gap` ruling whose lane is closed and stays
+    closed on the forge right now; otherwise `(why, kind)` for the first
+    condition that failed — `why` is text for check 9's refusal reason
+    (ADR-0006 §8's amendment, plan 0231), `kind` is a stable tag so
+    `_first_report` re-logs a refusal whose reason changed at the same head
+    (a `triage.json` that newly appears, a test reclassified, a lane
+    reopened — see plan 0231's round-2 findings) rather than folding every
+    distinct reason into one `kind=None` stamp for the whole check.
+
+    Reads `triage.json` beside the findings document this check just read —
+    never `fleet-triage`'s raw mediator output (`raw`/`items`): the
+    `dispositions` it builds are the record plan 0176 acted on to close the
+    lane, already turning every unverified item into `undetermined`."""
+    try:
+        tdoc = json.loads(_triage_path(plan_id, head).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "no triage.json", "no-triage"
+    except (OSError, ValueError):
+        return "triage.json is unreadable", "triage-unreadable"
+    if not isinstance(tdoc, dict):
+        return "triage.json is unreadable", "triage-unreadable"
+    if tdoc.get("findings_digest") != hashlib.sha256(raw).hexdigest():
+        return "triage.json is for other findings", "digest-mismatch"
+    if (tdoc.get("plan") != plan_id or tdoc.get("repo") != repo
+            or tdoc.get("impl_sha") != head):
+        return "triage.json is for another plan or head", "triage-wrong-head"
+    if tdoc.get("failure") is not None:
+        return "triage failed", "triage-failed"
+    dispositions = tdoc.get("dispositions")
+    if not isinstance(dispositions, list):
+        return "triage.json carries no dispositions", "no-dispositions"
+    counts, classes, owners = {}, {}, {}
+    for d in dispositions:
+        if not isinstance(d, dict):
+            continue
+        for t in d.get("tests") or []:
+            if not isinstance(t, dict):
+                continue
+            key = (d.get("runner"), t.get("test"))
+            counts[key] = counts.get(key, 0) + 1
+            classes[key] = t.get("class")
+            owners[key] = d
+    discharged = {}
+    for runner, t in bad:
+        key = (runner, t["id"])
+        n = counts.get(key, 0)
+        if n == 0:
+            return f"test {t['id']!r} is missing from triage", "test-missing"
+        if n > 1:
+            return f"test {t['id']!r} appears in {n} dispositions", "test-duplicate"
+        if classes[key] != GAP_CLASS:
+            return f"test {t['id']!r} is {classes[key]}", "test-wrong-class"
+        discharged[id(owners[key])] = owners[key]
+    for d in discharged.values():
+        if d.get("action") != "close" or d.get("closed") is not True:
+            return f"lane {d.get('runner')!r} is not closed", "lane-not-closed"
+        pr_val = d.get("pr")
+        if not isinstance(pr_val, int) or isinstance(pr_val, bool):
+            return f"lane {d.get('runner')!r} carries a non-integer pr", "lane-bad-pr"
+    for pr_num in sorted({d.get("pr") for d in discharged.values()}):
+        st, pull = forge.get_pull(repo, pr_num)
+        if st != 200 or not isinstance(pull, dict):
+            raise Undecidable(f"cannot read lane PR {pr_num}")
+        if bool(pull.get("merged")):
+            return f"lane PR {pr_num} is merged", "lane-merged"
+        if (pull.get("state") or "").lower() != "closed":
+            return f"lane PR {pr_num} is open", "lane-open"
+    if not has_pass:
+        return "no lane test passed", "no-pass"
+    return None, None
+
+
+def _check_integration_tests(forge, repo, num, plan_id, head):
+    """Raises Refuse / Undecidable, or returns the number of non-pass tests
+    discharged under ADR-0006 §8 (0 on an ordinary all-pass finding).
+
+    Every `Refuse` here carries a `kind` distinct from every other reason
+    this check can raise, so a refusal whose reason changes at the same head
+    (plan 0231's round-2 findings: a `triage.json` that newly appears, a test
+    reclassified, a lane reopened) is logged again by `_first_report` rather
+    than being folded into a single `kind=None` stamp for all of check 9."""
     p = findings_path(plan_id, head)
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
+        raw = p.read_bytes()
+        doc = json.loads(raw)
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise Refuse("9 integration tests", "no findings document for this plan and head")
+        raise Refuse("9 integration tests", "no findings document for this plan and head",
+                     kind="no-findings")
     except (OSError, ValueError):
-        raise Refuse("9 integration tests", "findings document unreadable")
+        raise Refuse("9 integration tests", "findings document unreadable",
+                     kind="findings-unreadable")
     if _validate(doc, schema):
-        raise Refuse("9 integration tests", "findings document fails its schema")
+        raise Refuse("9 integration tests", "findings document fails its schema", kind="schema")
     impl = doc["impl"]
     if (doc["plan"] != plan_id or doc["repo"] != repo
             or impl["head_sha"] != head or impl["pr"] != num):
-        raise Refuse("9 integration tests", "findings document is for another plan or head")
-    tests = [t for lane in doc["lanes"] for t in lane["tests"]]
-    if not tests:
-        raise Refuse("9 integration tests", "findings record no test")
-    bad = [t["outcome"] for t in tests if t["outcome"] != "pass"]
-    if bad or doc["all_passed"] is not True:
+        raise Refuse("9 integration tests", "findings document is for another plan or head",
+                     kind="wrong-head")
+    # A lane that never ran (`not_run`) or whose `run.outcome` is not "ran"
+    # (timeout, collection-error, refused) contributes no entries to `tests`
+    # below, so it would never show up in `bad` and the discharge path below
+    # would never see it. D1 discharges only "when the only reason left is
+    # non-pass tests" — a lane that did not run at all is a different reason,
+    # and has to block the merge whether or not some other lane's failures
+    # get discharged (plan 0231's round-2 findings).
+    not_run = doc.get("not_run") or []
+    if not_run:
         raise Refuse("9 integration tests",
-                     f"{len(bad)} of {len(tests)} tests are not pass" if bad
-                     else "findings say not all passed")
+                     f"{len(not_run)} lane PR(s) did not run", kind="not-run")
+    for lane in doc["lanes"]:
+        outcome = lane["run"]["outcome"]
+        if outcome != "ran":
+            raise Refuse("9 integration tests",
+                         f"lane {lane['runner']!r} did not run (run outcome: {outcome})",
+                         kind="lane-not-ran")
+    tests = [(lane["runner"], t) for lane in doc["lanes"] for t in lane["tests"]]
+    if not tests:
+        raise Refuse("9 integration tests", "findings record no test", kind="no-tests")
+    bad = [(runner, t) for runner, t in tests if t["outcome"] != "pass"]
+    if not bad:
+        if doc["all_passed"] is not True:
+            raise Refuse("9 integration tests", "findings say not all passed",
+                         kind="not-all-passed")
+        return 0
+    base = f"{len(bad)} of {len(tests)} tests are not pass"
+    has_pass = any(t["outcome"] == "pass" for _, t in tests)
+    why, kind = _discharge_reason(forge, repo, plan_id, head, raw, bad, has_pass)
+    if why is not None:
+        raise Refuse("9 integration tests", f"{base}; triage: {why}", kind=kind)
+    return len(bad)
 
 
 def _check_mergeable(pr):
@@ -487,17 +773,110 @@ def _check_author(pr, roles):
         raise Refuse("5 author", f"author {who or 'unknown'} is a merger or reviewer account")
 
 
-def decide_src(forge, repo, pr, head, roles):
-    """Raises Refuse / Undecidable, or returns when all ten checks hold.
-    Check 1 (autonomy) has been made by the caller.
+# --------------------------------------------------------- check 11: main
+def _main_health(repo):
+    """(record, None) when `fleet-watch`'s record for `repo` is usable: it
+    parses as an object and its `written_at` is at most
+    `MAIN_HEALTH_MAX_AGE_SECS` old. Otherwise (None, reason), one of D3's
+    three reasons. Reads the local file only, once per repository per pass
+    (`once()`); never touches the forge."""
+    try:
+        text = watch.main_health_path(repo).read_text(encoding="utf-8")
+    except OSError:
+        return None, "no record"
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        return None, "unparseable record"
+    if not isinstance(rec, dict):
+        return None, "unparseable record"
+    try:
+        age = time.time() - float(rec["written_at"])
+    except (KeyError, TypeError, ValueError):
+        return None, "unparseable record"
+    # NaN never satisfies `>` (so a NaN `written_at` would otherwise read as
+    # fresh), and a `written_at` in the future makes `age` negative, which
+    # also passes `age > MAIN_HEALTH_MAX_AGE_SECS` as fresh. Neither is a
+    # record this check can trust, so both fail closed as unparseable.
+    if not math.isfinite(age) or age < 0:
+        return None, "unparseable record"
+    if age > MAIN_HEALTH_MAX_AGE_SECS:
+        return None, f"record {int(age // 60)} minutes old"
+    return rec, None
+
+
+def _check_main_state(forge, repo, main_rec, main_why):
+    """Check 11 (plan 0228 D1): `main`'s test state, from the record
+    `bin/fleet-watch` writes (read once per repository per pass, in
+    `once()`, as `main_rec`/`main_why`). The tip is read fresh here, the
+    last forge read before the merge call, so only a push between this read
+    and `merge_pull` is unseen.
+
+    `main_rec` is None when that per-repository read found the record
+    unusable; the reason (`main_why`) is reported here with `kind`
+    `not-usable`, and the caller (`_handle`) is what pages for it — once per
+    repository per episode (D3), only when a PR actually reaches this check
+    while the record stays unusable, never merely because the record is
+    unusable (mergebot is not `fleet-watch`'s watchdog).
+
+    Plan 0230 D2: a `green` record whose `provisional` is `true` does not
+    pass either — `fleet-watch` has not yet read the new tip's own tests, so
+    the `sha` behind this `green` can be an ancestor's. Read only for
+    `green`; a missing field (every record `fleet-watch` writes before it
+    restarts itself onto this plan's code) reads as `false`, never as a
+    refusal — the owner's call, since the restart can be hours away and
+    refusing on the missing field would stop every merge until then."""
+    if main_rec is None:
+        raise Refuse("11 main state", f"main's test state is not readable ({main_why})",
+                     kind="not-usable")
+    st, br = forge.get_branch(repo, "main")
+    if st != 200 or not isinstance(br, dict):
+        raise Undecidable("cannot read main's tip")
+    tip = ((br.get("commit") or {}).get("id"))
+    if not isinstance(tip, str) or not tip:
+        raise Undecidable("cannot read main's tip")
+    rec_tip = main_rec.get("tip")
+    # A record's own `tip` is null only when `fleet-watch`'s branch read
+    # failed for it (its `state` is then "unknown" too) — not evidence that
+    # `main` moved, so it falls through to the state switch below rather
+    # than being reported as a moved tip.
+    if isinstance(rec_tip, str) and rec_tip and rec_tip != tip:
+        raise Refuse("11 main state", f"main moved to {tip[:8]}; its state is not read yet",
+                     kind="moved")
+    state = main_rec.get("state")
+    if state == "red":
+        failing = ", ".join(main_rec.get("failing") or []) or "tests"
+        raise Refuse("11 main state",
+                     f"main is red at {(main_rec.get('sha') or '')[:8]}: {failing}", kind="red")
+    if state == "running":
+        raise Refuse("11 main state",
+                     f"main's tests are still running at {(main_rec.get('sha') or '')[:8]}",
+                     kind="running")
+    if state == "green" and main_rec.get("provisional"):
+        raise Refuse("11 main state",
+                     "main's state is provisional: fleet-watch has not read "
+                     "the new tip's own tests yet", kind="provisional")
+    if state not in ("green", "none"):
+        raise Refuse("11 main state", "main's test state is unknown", kind="unknown")
+
+
+def decide_src(forge, repo, pr, head, roles, main_rec, main_why):
+    """Raises Refuse / Undecidable, or returns `(plan_id, discharged)` when
+    all twelve checks hold — `discharged` is check 9's count of non-pass
+    tests excused under ADR-0006 §8 (plan 0231), 0 on an ordinary all-pass
+    finding. Check 1 (autonomy) has been made by the caller.
 
     Check 4 (protected paths) no longer stops evaluation on its own: a hit is
     recorded and every later check still runs. If one of those fails, that is
     the refusal raised, exactly as if check 4 had not fired. If every later
     check holds, the refusal raised is an `OwnerMerge` naming check 4 — the
-    owner's merge under ADR-0019 §4, not a defect (plan 0214). A later
-    protected-path group (plan 0201's "4b critical paths") joins the same
-    `owner_refusal` slot the same way, should it land here."""
+    owner's merge under ADR-0019 §4, not a defect (plan 0214).
+
+    Check 4b (critical paths, plan 0201) is a different kind of protected
+    path: a `critical: true` repository group in the model policy, not
+    ADR-0019 §4's own list, and ADR-0031 §6 reserves it for the owner outright
+    rather than joining the "every later check holds" `OwnerMerge` path — it
+    raises `Refuse` immediately, the same as checks 2, 3, 5-10."""
     num = pr["number"]
     if (pr.get("base") or {}).get("ref") != "main":
         raise Refuse("2 plan marker", "base is not main")
@@ -516,20 +895,27 @@ def decide_src(forge, repo, pr, head, roles):
                 break
         if owner_refusal:
             break
+    hit = _critical_hit(repo, files)
+    if hit is not None:
+        group, n = hit
+        raise Refuse("4b critical paths", f"{n} is in critical group {group}")
     _check_author(pr, roles)
     _check_reviews(forge, repo, num, head, roles)
     statuses = _statuses(forge, repo, head)
     _check_deps_status(statuses, roles)
-    _check_ci(forge, repo, statuses)
-    _check_integration_tests(repo, num, plan_id, head)
+    _check_ci(forge, repo, statuses, main_tests_contexts(repo))
+    discharged = _check_integration_tests(forge, repo, num, plan_id, head)
     _check_mergeable(pr)
     if owner_refusal is not None:
         raise OwnerMerge(*owner_refusal, plan_id)
-    return plan_id
+    _check_main_state(forge, repo, main_rec, main_why)
+    return plan_id, discharged
 
 
-def decide_tests(forge, repo, pr, head, roles):
-    """The `tests` PR's list (plan 0108 D1b)."""
+def decide_tests(forge, repo, pr, head, roles, main_rec, main_why):
+    """The `tests` PR's list (plan 0108 D1b, plan 0228 D4). Returns
+    `(plan_id, 0)`, matching `decide_src`'s shape — check 9 (and its
+    discharge) is a `src` PR's own check, never run here."""
     num = pr["number"]
     if (pr.get("base") or {}).get("ref") != "main":
         raise Refuse("t1 base", "base is not main")
@@ -546,15 +932,22 @@ def decide_tests(forge, repo, pr, head, roles):
     for f in files:
         if f.get("previous_filename") or not (f.get("filename") or "").startswith(LANE_PREFIX):
             raise Refuse("t3 files", f"{f.get('filename')} is not a plain change under {LANE_PREFIX}")
+    hit = _critical_hit(repo, files)
+    if hit is not None:
+        group, n = hit
+        raise Refuse("t3b critical paths", f"{n} is in critical group {group}")
     who = ((pr.get("user") or {}).get("login") or "").lower()
     if who not in roles["author"].logins or who in (
             roles["reviewer"].logins | roles["second_reviewer"].logins
             | roles["agent_merger"].logins):
         raise Refuse("t4 author", f"author {who or 'unknown'} is not the lane wrapper's account")
     _check_reviews(forge, repo, num, head, roles)
-    _check_ci(forge, repo, _statuses(forge, repo, head))
+    statuses = _statuses(forge, repo, head)
+    _check_meeting(statuses, roles)
+    _check_ci(forge, repo, statuses)
     _check_mergeable(pr)
-    return plan_id
+    _check_main_state(forge, repo, main_rec, main_why)
+    return plan_id, 0
 
 
 # -------------------------------------------------------------------- pass
@@ -579,7 +972,7 @@ def _page_owner_ready(repo, slug, num, head, r, keep):
     _page_once(key, "Ready for your merge", body)
 
 
-def _handle(forge, repo, slug, listed, roles, keep):
+def _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why):
     num = listed.get("number")
     st, pr = forge.get_pull(repo, num)
     if st != 200 or not isinstance(pr, dict):
@@ -590,19 +983,31 @@ def _handle(forge, repo, slug, listed, roles, keep):
     pr.setdefault("number", num)
     kind = decide_tests if _TESTS_LINE.search(pr.get("body") or "") else decide_src
     try:
-        kind(forge, repo, pr, head, roles)
+        _plan_id, discharged = kind(forge, repo, pr, head, roles, main_rec, main_why)
     except OwnerMerge as r:
-        if _first_report(slug, num, head, r.check):
+        if _first_report(slug, num, head, r.check, r.kind):
             _log(f"{repo}#{num} {head[:12]} not merged at check {r.check}: {r.why}")
         _page_owner_ready(repo, slug, num, head, r, keep)
         return
     except Refuse as r:
-        if _first_report(slug, num, head, r.check):
+        if _first_report(slug, num, head, r.check, r.kind):
             _log(f"{repo}#{num} {head[:12]} not merged at check {r.check}: {r.why}")
+        if r.kind == "not-usable":
+            # D3: a PR is actually held by the unusable record — page once
+            # per repository per episode, not merely because the record is
+            # unusable (`once()` no longer pages on the per-repository read
+            # alone).
+            keep.add(_marker(f"{slug}--mainstate").name)
+            _page_once(f"{slug}--mainstate", "fleet-merge cannot decide",
+                       f"{repo}: main's test state is not readable ({main_why})")
         return
     st, _ = forge.merge_pull(repo, num, head)
     if st in (200, 201, 204):
-        _log(f"{repo}#{num} {head[:12]} merged (all checks hold)")
+        if discharged:
+            _log(f"{repo}#{num} {head[:12]} merged "
+                 f"(check 9: {discharged} lane tests discharged as {GAP_CLASS})")
+        else:
+            _log(f"{repo}#{num} {head[:12]} merged (all checks hold)")
         _clear(f"{slug}--{num}")
     else:
         # Not retried in this pass; the next pass decides afresh.
@@ -636,6 +1041,12 @@ def once():
     for repo in got[0]:
         slug = repo.replace("/", "-")
         keep = set()
+        # A `--mainstate` marker pending from an earlier pass has to survive
+        # every exit from this iteration, including the two `_clear_stale`
+        # calls below that run before the per-repository main-health read
+        # that would otherwise re-add it (D3) — not just a pass where no PR
+        # reaches check 11. Added once, up front, rather than at each site.
+        _keep_mainstate_marker(slug, keep)
         try:
             if autonomy(repo) != "autonomous":
                 continue                                 # critical: not touched at all
@@ -653,13 +1064,20 @@ def once():
             _clear_stale(slug, keep)
             continue
         _clear(f"{slug}--list")
+        # D1: read once per repository per pass, before any PR. D3's page is
+        # sent only when a PR actually reaches check 11 while the record is
+        # unusable (in `_handle`, below) — not here, merely because the
+        # record is unusable: mergebot is not `fleet-watch`'s watchdog.
+        main_rec, main_why = _main_health(repo)
+        if main_rec is not None:
+            _clear(f"{slug}--mainstate")
         for listed in prs:
             num = listed.get("number")
             if num is None:
                 continue
             key = f"{slug}--{num}"
             try:
-                _handle(forge, repo, slug, listed, roles, keep)
+                _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why)
                 _clear(key)
             except Undecidable as e:
                 keep.add(_marker(key).name)

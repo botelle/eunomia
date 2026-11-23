@@ -61,6 +61,10 @@ retired after the row was written). It cannot be a `CHECK` constraint because
   fleet-models enable  <repo> <position> [<ordinal>]
   fleet-models reviewers <repo> <position> --json       enabled reviewers, in
                                                          order, with each model
+  fleet-models tiers [--json]                           the owner's four
+                                                         complexity tiers
+                                                         (plan 0234), from the
+                                                         vendored catalog
 
 `<ordinal>` omitted on `set`: a singleton position (exactly-1 or 0-or-1) always
 targets ordinal 1; a list position allocates the next never-before-used
@@ -86,6 +90,7 @@ look fixed and then a copy restored in `delete` mode would have nothing to set
 it again.
 """
 import argparse
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -293,6 +298,18 @@ def _load_orchestrator():
     return mod
 
 
+def _load_style():
+    """bin/fleet-style's `match`/`matches_any` — the one glob matcher (plan
+    0150), loaded as a sibling rather than re-implemented (plan 0198 boundary:
+    a second matcher would drift from it)."""
+    loader = importlib.machinery.SourceFileLoader(
+        "_fleet_models_style", str(BIN / "fleet-style"))
+    spec = importlib.util.spec_from_loader("_fleet_models_style", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 def known_runners():
     return sorted(_load_orchestrator().RUNNERS)
 
@@ -339,21 +356,69 @@ def runner_harness(runner):
 
 # ---------------------------------------------------------------- the policy
 #
-# ADR-0026 §2: a reviewed file denies a group of models at positions for a group
-# of repositories. Read from this checkout's `config/` only — which on the fleet
-# is the eunomia pin kept at `main` — and from nowhere else: no variable or flag
-# points at another file, because that would be a way to run with a policy
-# nobody reviewed. There are deny rules only; anything no rule matches is allowed.
+# ADR-0026 §2, amended by ADR-0031: a reviewed file denies a group of models at
+# positions for a group of repositories. Read from this checkout's `config/`
+# only — which on the fleet is the eunomia pin kept at `main` — and from
+# nowhere else: no variable or flag points at another file, because that would
+# be a way to run with a policy nobody reviewed. There are deny rules only;
+# anything no rule matches is allowed.
+#
+# TWO SCHEMAS COEXIST (plan 0198 D3). `v: 1` is plan 0155's: model groups are
+# defined in the file itself (`runners`/`families`/`provenance`), and a repo
+# group names whole repositories only. `v: 2` is ADR-0031's: model groups come
+# from the vendored catalog (below), a repo group may scope itself to paths
+# with a `tier` and `critical` flag, and a deny says whether it `covers`
+# reading or only changing. The shipped `config/model-policy.json` stays v1
+# until a follow-up plan retires it (the test lane's 0155 contract test pins
+# the v1 shape, and a src PR may not touch `tests/lane/**`).
 POLICY_PATH = BIN.parent / "config" / "model-policy.json"
-_POLICY_KEYS = {"v", "model_groups", "repo_groups", "deny"}
+_POLICY_KEYS_V1 = {"v", "model_groups", "repo_groups", "deny"}
+_POLICY_KEYS_V2 = {"v", "repo_groups", "deny"}
 _MODEL_GROUP_KEYS = {"runners", "families", "provenance"}
-_REPO_GROUP_KEYS = {"repos", "all_except"}
-_RULE_KEYS = {"models", "repos", "positions", "why"}
+_REPO_GROUP_KEYS_V1 = {"repos", "all_except"}
+_REPO_GROUP_KEYS_V2 = {"repos", "paths", "tier", "critical"}
+_RULE_KEYS_V1 = {"models", "repos", "positions", "why"}
+_RULE_KEYS_V2 = {"models", "repos", "positions", "covers", "why"}
+_COVERS_VALUES = ("change", "read")
+
+# A seat of a position, `<position>#<ordinal>` (ADR-0031 §8).
+_SEAT_RE = re.compile(r"^([a-z_]+)#(\d+)$")
+
+
+class _AllPaths:
+    def __repr__(self):
+        return "ALL"
+
+
+# The sentinel default for every `paths=` parameter below: the paths are
+# unknown, so the work is treated as touching every group of the repository
+# (plan 0198 D5 boundary — "no paths given" must stay the strict reading, or
+# every existing caller would silently stop judging path-scoped rules).
+ALL = _AllPaths()
+
+# A repo-group membership result, from `_group_repo_rep` (plan 0198 D5):
+#   None            — repo is not a member of this group at all
+#   WHOLE           — repo is a member, with no path restriction
+#   ("pos", globs)  — repo is a member only for paths these globs match
+#   ("neg", globs)  — repo is a member for every path these globs do NOT match
+#                      (an all_except group with a path-scoped exclusion)
+WHOLE = "__WHOLE__"
 
 
 def _str_list(value, where):
     if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
         raise PolicyRefused(f"{POLICY_PATH.name}: {where} must be a list of strings")
+    return value
+
+
+def _require_str(value, where, path=None):
+    """A scalar field used as a dict key or set member further down (a deny
+    rule's `models`/`repos`, a catalog model's `family`/`provenance`) must be
+    a string before it is used that way — an unhashable value (a list, a
+    dict) used as one raises a bare TypeError instead of naming the defect."""
+    if not isinstance(value, str):
+        raise PolicyRefused(f"{(path or POLICY_PATH).name}: {where} must be a "
+                            f"string, got {value!r}")
     return value
 
 
@@ -365,10 +430,67 @@ def _unknown_keys(obj, allowed, where):
         raise PolicyRefused(f"{POLICY_PATH.name}: unknown key {extra[0]!r} in {where}")
 
 
+# Keys that exist only in v2 (a repo group's `paths`/`tier`/`critical`, a
+# deny rule's `covers`) — named so a v1 file using one is refused pointing at
+# v2, not with the generic "unknown key" message every other stray key gets
+# (plan 0198 D3: "A v2-only feature ... in a v: 1 file is refused naming v2").
+_V2_ONLY_KEYS = {"paths", "tier", "critical", "covers"}
+
+
+def _unknown_keys_v1(obj, allowed, where):
+    if not isinstance(obj, dict):
+        raise PolicyRefused(f"{POLICY_PATH.name}: {where} must be an object")
+    extra = sorted(set(obj) - allowed)
+    if not extra:
+        return
+    key = extra[0]
+    if key in _V2_ONLY_KEYS:
+        raise PolicyRefused(f"{POLICY_PATH.name}: {where} names {key!r}, a v2 "
+                            "feature — this policy is v1")
+    raise PolicyRefused(f"{POLICY_PATH.name}: unknown key {key!r} in {where}")
+
+
+def _glob_ok(g):
+    """A `paths` glob: non-empty, relative, no `.`/`..`/empty segment, and none
+    of the characters plan 0200 refuses a declared lease glob for."""
+    if not isinstance(g, str) or not g or g.startswith("/"):
+        return False
+    if '"' in g or "\\" in g or any(ord(c) < 0x20 for c in g):
+        return False
+    return not any(seg in ("", ".", "..") for seg in g.split("/"))
+
+
+def _literal_prefix(glob):
+    out = []
+    for seg in glob.split("/"):
+        if "*" in seg or "?" in seg:
+            break
+        out.append(seg)
+    return out
+
+
+def _globs_overlap(a, b):
+    """Do globs `a` and `b` overlap? A deliberate over-approximation (plan 0198
+    D5): true when either matches the other (via `bin/fleet-style.match`,
+    treating the other literally), or one's literal prefix — the segments
+    before its first wildcard — is a prefix of the other's. Over-reporting an
+    overlap is allowed; under-reporting one is not."""
+    style = _load_style()
+    if style.match(a, b) or style.match(b, a):
+        return True
+    pa, pb = _literal_prefix(a), _literal_prefix(b)
+    n = min(len(pa), len(pb))
+    return pa[:n] == pb[:n]
+
+
+def _globs_overlap_any(globs, g):
+    return any(_globs_overlap(x, g) for x in globs)
+
+
 def load_policy():
-    """The parsed, fully checked policy, or `PolicyRefused` naming the defect. A
-    policy that cannot be read cannot be known to allow anything, so every set
-    and resolve refuses until it is fixed."""
+    """The parsed, fully checked policy (`v: 1` or `v: 2`), or `PolicyRefused`
+    naming the defect. A policy that cannot be read cannot be known to allow
+    anything, so every set and resolve refuses until it is fixed."""
     try:
         raw = POLICY_PATH.read_text()
     except OSError as e:
@@ -377,13 +499,22 @@ def load_policy():
         pol = json.loads(raw)
     except ValueError as e:
         raise PolicyRefused(f"model policy {POLICY_PATH} is not valid JSON: {e}")
-    _unknown_keys(pol, _POLICY_KEYS, "the policy")
-    missing = sorted(_POLICY_KEYS - set(pol))
+    if not isinstance(pol, dict) or "v" not in pol:
+        raise PolicyRefused(f"{POLICY_PATH.name}: missing key 'v'")
+    v = pol["v"]
+    if v == 1 and not isinstance(v, bool):
+        return _load_policy_v1(pol)
+    if v == 2 and not isinstance(v, bool):
+        return _load_policy_v2(pol)
+    raise PolicyRefused(f"{POLICY_PATH.name}: unknown v {v!r} (this fleet-models "
+                        "reads v 1 or v 2)")
+
+
+def _load_policy_v1(pol):
+    _unknown_keys(pol, _POLICY_KEYS_V1, "the policy")
+    missing = sorted(_POLICY_KEYS_V1 - set(pol))
     if missing:
         raise PolicyRefused(f"{POLICY_PATH.name}: missing key {missing[0]!r}")
-    if pol["v"] != 1 or isinstance(pol["v"], bool):
-        raise PolicyRefused(f"{POLICY_PATH.name}: unknown v {pol['v']!r} (this "
-                            "fleet-models reads v 1)")
     orch = _load_orchestrator()
     families = {r.family for r in orch.RUNNERS.values()}
     # getattr: a test hands this module a stub registry that carries RUNNERS only.
@@ -405,7 +536,7 @@ def load_policy():
                                         f"names {what} {x!r}, which is not known "
                                         f"(known: {sorted(known)})")
     for g, body in rgroups.items():
-        _unknown_keys(body, _REPO_GROUP_KEYS, f"repo group {g!r}")
+        _unknown_keys_v1(body, _REPO_GROUP_KEYS_V1, f"repo group {g!r}")
         if len(body) != 1:
             raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} needs exactly "
                                 "one of 'repos' or 'all_except'")
@@ -414,7 +545,42 @@ def load_policy():
             if key == "all_except" and x not in rgroups:
                 raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} excepts "
                                     f"{x!r}, which is not a defined repo group")
-    # An all_except cycle never terminates; refuse it by name.
+    _check_all_except_cycles(rgroups)
+
+    if not isinstance(pol["deny"], list):
+        raise PolicyRefused(f"{POLICY_PATH.name}: deny must be a list")
+    for i, rule in enumerate(pol["deny"]):
+        where = f"deny rule {i}"
+        _unknown_keys_v1(rule, _RULE_KEYS_V1, where)
+        missing = sorted(_RULE_KEYS_V1 - set(rule))
+        if missing:
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} lacks {missing[0]!r}")
+        if not isinstance(rule["why"], str) or not rule["why"].strip():
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} needs a non-empty 'why'")
+        _require_str(rule["models"], f"{where} models")
+        if rule["models"] not in mgroups:
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} names model group "
+                                f"{rule['models']!r}, which is not defined")
+        _require_str(rule["repos"], f"{where} repos")
+        if rule["repos"] not in rgroups:
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} names repo group "
+                                f"{rule['repos']!r}, which is not defined")
+        for pos in _str_list(rule["positions"], f"{where} positions"):
+            if pos == "*" or pos in POSITIONS:
+                continue
+            if _SEAT_RE.match(pos):
+                raise PolicyRefused(f"{POLICY_PATH.name}: {where} names seat "
+                                    f"{pos!r}, a v2 feature — this policy is v1")
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} names position "
+                                f"{pos!r}, which is not known (known: "
+                                f"{POSITIONS} or '*')")
+    return pol
+
+
+def _check_all_except_cycles(rgroups):
+    """An all_except cycle never terminates; refuse it by name. Shared between
+    v1 (whose groups carry `repos`/`all_except` only) and v2 (whose groups also
+    carry `paths`/`tier`/`critical`, none of which affect the chain)."""
     state = {}
 
     def visit(g, path):
@@ -430,28 +596,288 @@ def load_policy():
     for g in rgroups:
         visit(g, [])
 
+
+def _valid_position_entry(pos):
+    if pos == "*" or pos in POSITIONS:
+        return True
+    m = _SEAT_RE.match(pos)
+    return bool(m) and m.group(1) in POSITIONS and m.group(1) not in SINGLETON \
+        and int(m.group(2)) >= 1
+
+
+def _load_policy_v2(pol):
+    _unknown_keys(pol, _POLICY_KEYS_V2, "the policy")
+    missing = sorted(_POLICY_KEYS_V2 - set(pol))
+    if missing:
+        raise PolicyRefused(f"{POLICY_PATH.name}: missing key {missing[0]!r}")
+    rgroups = pol["repo_groups"]
+    if not isinstance(rgroups, dict):
+        raise PolicyRefused(f"{POLICY_PATH.name}: repo_groups must be an object")
+    for g, body in rgroups.items():
+        if not isinstance(body, dict):
+            raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} must be an object")
+        if "all_except" in body:
+            if set(body) != {"all_except"}:
+                raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} mixes "
+                                    "all_except with repos/paths/tier/critical")
+            for x in _str_list(body["all_except"], f"repo group {g!r} all_except"):
+                if x not in rgroups:
+                    raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} "
+                                        f"excepts {x!r}, which is not a defined "
+                                        "repo group")
+            continue
+        _unknown_keys(body, _REPO_GROUP_KEYS_V2, f"repo group {g!r}")
+        if "repos" not in body:
+            raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} needs "
+                                "'repos' or 'all_except'")
+        _str_list(body["repos"], f"repo group {g!r} repos")
+        if "paths" in body:
+            for p in _str_list(body["paths"], f"repo group {g!r} paths"):
+                if not _glob_ok(p):
+                    raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} "
+                                        f"paths names a bad glob {p!r}")
+        if "tier" in body:
+            t = body["tier"]
+            if isinstance(t, bool) or not isinstance(t, int) or not (0 <= t <= 3):
+                raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} tier "
+                                    f"must be an integer 0-3, got {t!r}")
+        if "critical" in body:
+            if not isinstance(body["critical"], bool):
+                raise PolicyRefused(f"{POLICY_PATH.name}: repo group {g!r} critical "
+                                    f"must be a boolean, got {body['critical']!r}")
+    _check_all_except_cycles(rgroups)
+
+    cat = load_catalog()
     if not isinstance(pol["deny"], list):
         raise PolicyRefused(f"{POLICY_PATH.name}: deny must be a list")
     for i, rule in enumerate(pol["deny"]):
         where = f"deny rule {i}"
-        _unknown_keys(rule, _RULE_KEYS, where)
-        missing = sorted(_RULE_KEYS - set(rule))
+        _unknown_keys(rule, _RULE_KEYS_V2, where)
+        missing = sorted(_RULE_KEYS_V2 - set(rule))
         if missing:
             raise PolicyRefused(f"{POLICY_PATH.name}: {where} lacks {missing[0]!r}")
         if not isinstance(rule["why"], str) or not rule["why"].strip():
             raise PolicyRefused(f"{POLICY_PATH.name}: {where} needs a non-empty 'why'")
-        if rule["models"] not in mgroups:
+        if rule["covers"] not in _COVERS_VALUES:
+            raise PolicyRefused(f"{POLICY_PATH.name}: {where} covers must be one "
+                                f"of {_COVERS_VALUES}, got {rule['covers']!r}")
+        _require_str(rule["models"], f"{where} models")
+        if rule["models"] not in cat["groups"]:
             raise PolicyRefused(f"{POLICY_PATH.name}: {where} names model group "
-                                f"{rule['models']!r}, which is not defined")
+                                f"{rule['models']!r}, which the catalog does not define")
+        _require_str(rule["repos"], f"{where} repos")
         if rule["repos"] not in rgroups:
             raise PolicyRefused(f"{POLICY_PATH.name}: {where} names repo group "
                                 f"{rule['repos']!r}, which is not defined")
         for pos in _str_list(rule["positions"], f"{where} positions"):
-            if pos != "*" and pos not in POSITIONS:
+            if not _valid_position_entry(pos):
                 raise PolicyRefused(f"{POLICY_PATH.name}: {where} names position "
-                                    f"{pos!r}, which is not known (known: "
-                                    f"{POSITIONS} or '*')")
+                                    f"{pos!r}, which is not a known position, '*', "
+                                    "or '<position>#<ordinal>' of a non-singleton "
+                                    "position")
     return pol
+
+
+# ---------------------------------------------------------------- the catalog
+#
+# ADR-0031 §3: model groups come from operator/modeltiers's catalog.json,
+# vendored into config/model-catalog.json and pinned by commit and sha256
+# (plan 0198 D1, via that repository's bin/vendor-catalog — never hand-edited
+# or regenerated here). Shape: {"v": 1, "models": {id: {family, provenance}},
+# "groups": {name: {families, models, provenance} | {"all_except": [...]}}}.
+CATALOG_PATH = BIN.parent / "config" / "model-catalog.json"
+CATALOG_PIN_PATH = BIN.parent / "config" / "model-catalog.pin.json"
+_CATALOG_KEYS = {"v", "models", "groups"}
+_CATALOG_MODEL_KEYS = {"family", "provenance"}
+_CATALOG_GROUP_KEYS = {"families", "models", "provenance"}
+
+
+def load_catalog():
+    """The parsed, fully checked vendored catalog, or `PolicyRefused` naming
+    the defect. Checked against its pin's sha256 on every load: a reformatted
+    copy, or one from the wrong commit, must refuse everything (plan 0198 D2)."""
+    try:
+        raw = CATALOG_PATH.read_bytes()
+    except OSError as e:
+        raise PolicyRefused(f"model catalog {CATALOG_PATH} cannot be read: {e}")
+    try:
+        pin_raw = CATALOG_PIN_PATH.read_text()
+    except OSError as e:
+        raise PolicyRefused(f"model catalog pin {CATALOG_PIN_PATH} cannot be read: {e}")
+    try:
+        pin = json.loads(pin_raw)
+    except ValueError as e:
+        raise PolicyRefused(f"{CATALOG_PIN_PATH.name} is not valid JSON: {e}")
+    if not isinstance(pin, dict) or set(pin) != {"repo", "commit", "sha256"}:
+        raise PolicyRefused(f"{CATALOG_PIN_PATH.name}: must be exactly repo, "
+                            "commit, sha256")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(pin.get("commit"))):
+        raise PolicyRefused(f"{CATALOG_PIN_PATH.name}: commit must be a 40-hex sha, "
+                            f"got {pin.get('commit')!r}")
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != pin.get("sha256"):
+        raise PolicyRefused(f"{CATALOG_PATH.name}: sha256 {actual} does not match "
+                            f"its pin {pin.get('sha256')!r}")
+    try:
+        cat = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise PolicyRefused(f"{CATALOG_PATH.name} is not valid JSON: {e}")
+    _unknown_keys(cat, _CATALOG_KEYS, "the catalog")
+    missing = sorted(_CATALOG_KEYS - set(cat))
+    if missing:
+        raise PolicyRefused(f"{CATALOG_PATH.name}: missing key {missing[0]!r}")
+    if cat["v"] != 1 or isinstance(cat["v"], bool):
+        raise PolicyRefused(f"{CATALOG_PATH.name}: unknown v {cat['v']!r} (this "
+                            "fleet-models reads v 1)")
+    models, groups = cat["models"], cat["groups"]
+    if not isinstance(models, dict) or not isinstance(groups, dict):
+        raise PolicyRefused(f"{CATALOG_PATH.name}: models and groups must be objects")
+    # PROVENANCE_CLASSES from bin/orchestrator — never retyped (plan 0198 D2).
+    classes = set(_load_orchestrator().PROVENANCE_CLASSES)
+    families = set()
+    for mid, entry in models.items():
+        _unknown_keys(entry, _CATALOG_MODEL_KEYS, f"model {mid!r}")
+        missing = sorted(_CATALOG_MODEL_KEYS - set(entry))
+        if missing:
+            raise PolicyRefused(f"{CATALOG_PATH.name}: model {mid!r} lacks {missing[0]!r}")
+        _require_str(entry["provenance"], f"model {mid!r} provenance", CATALOG_PATH)
+        if entry["provenance"] not in classes:
+            raise PolicyRefused(f"{CATALOG_PATH.name}: model {mid!r} has provenance "
+                                f"{entry['provenance']!r}, not one of {sorted(classes)}")
+        _require_str(entry["family"], f"model {mid!r} family", CATALOG_PATH)
+        families.add(entry["family"])
+    for g, body in groups.items():
+        if not isinstance(body, dict):
+            raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} must be an object")
+        has_selector = any(k in body for k in _CATALOG_GROUP_KEYS)
+        if "all_except" in body:
+            if has_selector or set(body) != {"all_except"}:
+                raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} mixes "
+                                    "all_except with a selector key")
+            for x in _str_list(body["all_except"], f"group {g!r} all_except"):
+                if x not in groups:
+                    raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} "
+                                        f"all_except names undefined group {x!r}")
+        elif has_selector:
+            _unknown_keys(body, _CATALOG_GROUP_KEYS, f"group {g!r}")
+            for mid in _str_list(body.get("models", []), f"group {g!r} models"):
+                if mid not in models:
+                    raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} names "
+                                        f"model {mid!r}, which is not in models")
+            for fam in _str_list(body.get("families", []), f"group {g!r} families"):
+                if fam not in families:
+                    raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} names "
+                                        f"family {fam!r}, which no catalogued model has")
+            for prov in _str_list(body.get("provenance", []), f"group {g!r} provenance"):
+                if prov not in classes:
+                    raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} names "
+                                        f"provenance {prov!r}, which is not known")
+        else:
+            raise PolicyRefused(f"{CATALOG_PATH.name}: group {g!r} must have "
+                                "all_except or a selector key")
+    _check_all_except_cycles(groups)
+    return cat
+
+
+def _catalog_members(cat, group):
+    body = cat["groups"][group]
+    if "all_except" in body:
+        out = set(cat["models"])
+        for other in body["all_except"]:
+            out -= _catalog_members(cat, other)
+        return out
+    return {mid for mid, e in cat["models"].items()
+            if mid in body.get("models", ()) or e["family"] in body.get("families", ())
+            or e["provenance"] in body.get("provenance", ())}
+
+
+def _model_in_catalog_group(cat, group, model_id):
+    """A runner whose model the catalog does not carry is a member of EVERY
+    group (plan 0198 D4) — an uncatalogued model must not slip past a rule
+    written against the catalog."""
+    if model_id is None or model_id not in cat["models"]:
+        return True
+    return model_id in _catalog_members(cat, group)
+
+
+# ----------------------------------------------------- the owner's tiers (0234)
+#
+# The owner's four complexity tiers (2026-11-13/15), each a `class-*` catalog
+# group holding the models in that tier, catalog order. Plan 0237 breaks a
+# tie on that order, so it is read from the group's own `models` list, never
+# a set (`_catalog_members` would lose it).
+TIER_ORDER = ("complex", "general", "focused", "light")
+_TIER_GROUP = {tier: f"class-{tier}" for tier in TIER_ORDER}
+
+
+def _tier_model_order(cat):
+    """`{tier: [model_id, ...]}`, catalog order, for the four `class-*`
+    groups. `PolicyRefused` when a group is missing, is not a plain
+    `models` list (`families`/`provenance`/`all_except` make "the order
+    the group lists them" undefined), or a model id appears in more than
+    one of the four — a model's tier must be unambiguous."""
+    out = {}
+    seen = {}
+    for tier in TIER_ORDER:
+        group = _TIER_GROUP[tier]
+        body = cat["groups"].get(group)
+        if body is None:
+            raise PolicyRefused(f"{CATALOG_PATH.name}: catalog has no {group!r} group")
+        if set(body) != {"families", "models", "provenance"} or body["families"] or body["provenance"]:
+            raise PolicyRefused(f"{CATALOG_PATH.name}: {group!r} must be a plain "
+                                f"models list, not families/provenance/all_except")
+        models = body["models"]
+        for mid in models:
+            if mid in seen:
+                raise PolicyRefused(f"{CATALOG_PATH.name}: model {mid!r} is in both "
+                                    f"{_TIER_GROUP[seen[mid]]!r} and {group!r}")
+            seen[mid] = tier
+        out[tier] = models
+    return out
+
+
+def tiers():
+    """`{"catalog": {"commit", "sha256"}, "tiers": {tier: [{"model",
+    "runners": [...]}, ...]}, "unclassified": [{"runner", "model"}]}` (plan
+    0234 D2) — every catalog member of the four tiers mapped to the
+    `RUNNERS` entries that declare it, catalog order, and every runner whose
+    model is in none of the four listed separately. `PolicyRefused` on a
+    malformed/hash-mismatched catalog or a model in two tiers."""
+    cat = load_catalog()
+    pin = json.loads(CATALOG_PIN_PATH.read_text())
+    order = _tier_model_order(cat)
+    tier_of_model = {mid: tier for tier, models in order.items() for mid in models}
+    runners = _load_orchestrator().RUNNERS
+    runners_by_model = {}
+    for name in sorted(runners):
+        runners_by_model.setdefault(runner_model(runners[name]), []).append(name)
+    out_tiers = {
+        tier: [{"model": mid, "runners": runners_by_model.get(mid, [])}
+               for mid in order[tier]]
+        for tier in TIER_ORDER
+    }
+    unclassified = [{"runner": name, "model": runner_model(runners[name])}
+                    for name in sorted(runners)
+                    if runner_model(runners[name]) not in tier_of_model]
+    return {"catalog": {"commit": pin["commit"], "sha256": pin["sha256"]},
+            "tiers": out_tiers, "unclassified": unclassified}
+
+
+def tier_of_runner(runner):
+    """The tier (`"complex"`, `"general"`, `"focused"`, `"light"`) `runner`'s
+    declared model belongs to, or `None` when it is in none of the four —
+    the one reading plans 0235 and 0237 call, rather than re-deriving this
+    same lookup. `PolicyRefused` on the same catalog defects `tiers()` raises."""
+    cat = load_catalog()
+    order = _tier_model_order(cat)
+    model = runner_model(runner)
+    for tier in TIER_ORDER:
+        if model in order[tier]:
+            return tier
+    return None
+
+
+# ------------------------------------------------------- v1 model/repo groups
 
 
 def _runner_in_group(runner, body):
@@ -471,9 +897,10 @@ def _repo_in_group(pol, group, repo):
 
 
 def matching_rule(runner_name, position, repo, runner=None):
-    """The first deny rule matching (runner, position, repo), or None. A caller
-    that already holds the Runner (the orchestrator at spawn) passes it, so the
-    check judges the very object being spawned rather than a second registry."""
+    """v1 only. The first deny rule matching (runner, position, repo), or None.
+    A caller that already holds the Runner (the orchestrator at spawn) passes
+    it, so the check judges the very object being spawned rather than a second
+    registry."""
     pol = load_policy()
     if runner is None:
         registry = _load_orchestrator().RUNNERS
@@ -494,23 +921,318 @@ def _rule_text(rule):
             f"{rule['repos']!r}: {rule['why']}")
 
 
-def check_policy(runner_name, position, repo, runner=None):
-    """Raise `PolicyRefused` when a deny rule matches; otherwise return."""
-    rule = matching_rule(runner_name, position, repo, runner)
-    if rule is not None:
-        raise PolicyRefused(f"{runner_name!r} is denied at {position} for "
-                            f"{repo!r} by config/model-policy.json — "
-                            f"{_rule_text(rule)}")
+# ------------------------------------------------------------- v2 path groups
 
 
-def validate_runner(name, position=None, repo=None):
+def _group_repo_rep(pol, group, repo):
+    """See the `WHOLE` / `("pos"|"neg", globs)` / `None` contract above."""
+    body = pol["repo_groups"][group]
+    if "all_except" in body:
+        reps = [_group_repo_rep(pol, g, repo) for g in body["all_except"]]
+        if any(r is WHOLE for r in reps):
+            return None
+        neg_globs = []
+        for r in reps:
+            if r is None:
+                continue
+            kind, globs = r
+            if kind == "pos":
+                neg_globs.extend(globs)
+            # a nested ("neg", ...) member of an all_except chain narrows the
+            # exclusion further than this plan's tests exercise; treated
+            # conservatively (no extra exclusion) rather than guessed at.
+        return ("neg", neg_globs) if neg_globs else WHOLE
+    if repo not in body.get("repos", ()):
+        return None
+    paths = body.get("paths")
+    return WHOLE if paths is None else ("pos", paths)
+
+
+def _seg_subset(gseg, eseg):
+    """True only when every single-segment string matching glob segment
+    `gseg` also matches glob segment `eseg`. Conservative: False whenever
+    unsure — an unsure "covered" would fail a deny open (plan 0198 D5)."""
+    return gseg == eseg or eseg == "*"
+
+
+def _glob_subset(g, e):
+    """True only when every path matching glob `g` is also matched by glob
+    `e` — both read as PATTERNS, never as a literal path. `g` is itself a
+    glob (typically a declared lease glob, e.g. `api/**`), so its own
+    wildcard segments must be interpreted as wildcards, not matched
+    character-for-character against `e`: doing the latter let `api/**`'s
+    literal `**` segment satisfy `e`'s single-segment `*` by coincidence of
+    characters, which is not what either pattern means (review finding,
+    2026-11-16). Conservative: False whenever unsure."""
+    gp, ep = g.split("/"), e.split("/")
+
+    def go(i, j):
+        if i == len(gp):
+            return j == len(ep) or all(x == "**" for x in ep[j:])
+        if j == len(ep):
+            return False
+        if gp[i] == "**":
+            return ep[j] == "**" and go(i + 1, j + 1)
+        if ep[j] == "**":
+            return go(i, j + 1) or go(i + 1, j)
+        return _seg_subset(gp[i], ep[j]) and go(i + 1, j + 1)
+
+    return go(0, 0)
+
+
+def _glob_covered_by_any(g, excluded_globs):
+    """Is every path `g` could name also matched by one of `excluded_globs`?
+    Approximated the safe direction (plan 0198 D5): true only when one
+    excluded glob, read as a pattern over `g` read as a pattern, fully covers
+    it — a confident "yes"; anything else is treated as "no", i.e. as still
+    touching the all_except group, never the reverse."""
+    return any(_glob_subset(g, e) for e in excluded_globs)
+
+
+def _rep_touches(rep, p, exact):
+    """Does path/glob `p` fall in the membership `rep` denotes? `exact` is
+    True for a concrete diff path (match()), False for a declared lease glob
+    (the over-approximating overlap test, plan 0198 D5)."""
+    if rep is None:
+        return False
+    if rep is WHOLE:
+        return True
+    kind, globs = rep
+    style = _load_style()
+    if kind == "pos":
+        return style.matches_any(globs, p) if exact else _globs_overlap_any(globs, p)
+    # kind == "neg": member everywhere the excluded globs do NOT match.
+    if exact:
+        return not style.matches_any(globs, p)
+    return not _glob_covered_by_any(p, globs)
+
+
+def _group_touches(pol, group, repo, paths, exact=False):
+    rep = _group_repo_rep(pol, group, repo)
+    if rep is None:
+        return False
+    if paths is ALL:
+        return True
+    return any(_rep_touches(rep, p, exact) for p in paths)
+
+
+def _group_report_globs(rep):
+    """The globs to report for `denied_paths`/`critical_globs`/`tier_groups`:
+    `None` for the whole repository (also the safe reporting for a "neg" rep,
+    since "every path but a few" has no exact glob-list form)."""
+    if rep is WHOLE or (isinstance(rep, tuple) and rep[0] == "neg"):
+        return None
+    return list(rep[1])
+
+
+def _position_matches_ordinal(positions, position, ordinal):
+    for p in positions:
+        if p == "*" or p == position:
+            return True
+        m = _SEAT_RE.match(p)
+        if m and m.group(1) == position and int(m.group(2)) == ordinal:
+            return True
+    return False
+
+
+def _position_matches_any_ordinal(positions, position):
+    for p in positions:
+        if p == "*" or p == position:
+            return True
+        m = _SEAT_RE.match(p)
+        if m and m.group(1) == position:
+            return True
+    return False
+
+
+def _resolve_runner(runner_name, runner):
+    if runner is not None:
+        return runner
+    registry = _load_orchestrator().RUNNERS
+    if runner_name not in registry:
+        raise UnknownRunner(f"{runner_name!r} is not a runner bin/orchestrator's "
+                            f"RUNNERS carries (known: {sorted(registry)})")
+    return registry[runner_name]
+
+
+def matching_rules(runner_name, position, repo, paths=ALL, runner=None, ordinal=1,
+                   ignore_path_scoped=False):
+    """v2 only — every deny rule matching (runner, position#ordinal, repo),
+    held to every rule a path in `paths` touches (plan 0198 D5). `paths=ALL`
+    (every current caller) means the paths are unknown, so the work is treated
+    as touching every group of the repository. A `covers: read` rule is
+    never judged against `paths` at all — ADR-0031 §2 (as amended) binds a
+    read deny to all work on its repository whatever paths that work
+    touches, so it always matches once its repo group names the repository,
+    the same way a whole-repository rule does. `ignore_path_scoped` is the
+    `implementer` special case at set/resolve time: a `change` path-scoped
+    rule is skipped, because the implementer's own spawn check judges those
+    against the plan's declared paths (plan 0199) — a `read` rule is judged
+    here regardless, since it needs no paths to judge and there is nothing
+    for the spawn check to defer."""
+    pol = load_policy()
+    cat = load_catalog()
+    runner = _resolve_runner(runner_name, runner)
+    model_id = runner_model(runner)
+    out = []
+    for rule in pol["deny"]:
+        if not _position_matches_ordinal(rule["positions"], position, ordinal):
+            continue
+        if not _model_in_catalog_group(cat, rule["models"], model_id):
+            continue
+        rep = _group_repo_rep(pol, rule["repos"], repo)
+        if rep is None:
+            continue
+        is_read = rule["covers"] == "read"
+        if ignore_path_scoped and rep is not WHOLE and not is_read:
+            continue
+        if paths is ALL or rep is WHOLE or is_read:
+            out.append(rule)
+            continue
+        exact = False  # `paths` here may be declared lease globs, not diffs
+        if any(_rep_touches(rep, p, exact) for p in paths):
+            out.append(rule)
+    return out
+
+
+def _rule_text_v2(rule):
+    return (f"models {rule['models']!r} covers {rule['covers']} at "
+            f"{rule['positions']} for repos {rule['repos']!r}: {rule['why']}")
+
+
+def denied_paths(runner_name, position, repo, runner=None):
+    """{"whole_repo": [rules], "read": [globs], "change": [globs],
+    "rules": [rules]} for every rule naming `position` (at any seat) and this
+    runner's model, regardless of the work's own paths (plan 0198 D6: a read
+    deny binds all work on its repository, so this never takes a paths
+    argument). `change` always includes every `read` glob, because a read
+    deny covers change too. v1: all empty — a v1 policy has no path-scoped
+    groups or `covers`, so there is nothing to report, and the catalog
+    (loaded only for v2) is never touched (plan 0198 §3: "do not add a v1
+    feature")."""
+    pol = load_policy()
+    runner = _resolve_runner(runner_name, runner)
+    if pol["v"] == 1:
+        return {"whole_repo": [], "read": [], "change": [], "rules": []}
+    cat = load_catalog()
+    model_id = runner_model(runner)
+    whole_repo, read_globs, change_globs, rules = [], [], [], []
+    for rule in pol["deny"]:
+        if not _position_matches_any_ordinal(rule["positions"], position):
+            continue
+        if not _model_in_catalog_group(cat, rule["models"], model_id):
+            continue
+        rep = _group_repo_rep(pol, rule["repos"], repo)
+        if rep is None:
+            continue
+        rules.append(rule)
+        globs = _group_report_globs(rep)
+        if globs is None:
+            whole_repo.append(rule)
+            continue
+        if rule["covers"] == "read":
+            read_globs.extend(globs)
+        change_globs.extend(globs)
+    return {"whole_repo": whole_repo, "read": sorted(set(read_globs)),
+            "change": sorted(set(change_globs)), "rules": rules}
+
+
+def diff_allowed(runner_name, position, repo, files, runner=None):
+    """None, or (rule, file) for the first changed file (in `files` order) a
+    change-or-read rule binds. `files` are concrete repo-relative paths,
+    matched exactly (`bin/fleet-style.match`), not the declared-glob overlap
+    `check_policy` uses — a rename's caller passes both its names. v1:
+    always None (allowed) — a v1 policy has no path-scoped groups or
+    `covers`, so no diff is ever denied this way, and the catalog (loaded
+    only for v2) is never touched."""
+    pol = load_policy()
+    runner = _resolve_runner(runner_name, runner)
+    if pol["v"] == 1:
+        return None
+    cat = load_catalog()
+    model_id = runner_model(runner)
+    applicable = []
+    for rule in pol["deny"]:
+        if not _position_matches_any_ordinal(rule["positions"], position):
+            continue
+        if not _model_in_catalog_group(cat, rule["models"], model_id):
+            continue
+        rep = _group_repo_rep(pol, rule["repos"], repo)
+        if rep is None:
+            continue
+        applicable.append((rule, rep))
+    for f in files:
+        for rule, rep in applicable:
+            if rep is WHOLE or _rep_touches(rep, f, exact=True):
+                return rule, f
+    return None
+
+
+def critical_globs(repo):
+    """v2 only — [(group, glob)] for every `critical: true` group naming
+    `repo`; a whole-repository critical group yields `(group, "**")`."""
+    pol = load_policy()
+    out = []
+    for name, body in pol["repo_groups"].items():
+        if "all_except" in body or not body.get("critical"):
+            continue
+        if repo not in body.get("repos", ()):
+            continue
+        paths = body.get("paths")
+        out += [(name, "**")] if paths is None else [(name, g) for g in paths]
+    return out
+
+
+def tier_groups(repo):
+    """v2 only — [(group, tier, paths_or_None)] for every group naming `repo`
+    with a `tier`, in file order."""
+    pol = load_policy()
+    out = []
+    for name, body in pol["repo_groups"].items():
+        if "all_except" in body or "tier" not in body:
+            continue
+        if repo not in body.get("repos", ()):
+            continue
+        out.append((name, body["tier"], body.get("paths")))
+    return out
+
+
+def check_policy(runner_name, position, repo, runner=None, paths=ALL, ordinal=1,
+                 ignore_path_scoped=False):
+    """Raise `PolicyRefused` when a deny rule matches; otherwise return. v1
+    judges whole-repository rules only (as today); v2 judges every matching
+    rule via `matching_rules`, naming each one."""
+    pol = load_policy()
+    if pol["v"] == 1:
+        rule = matching_rule(runner_name, position, repo, runner)
+        if rule is not None:
+            raise PolicyRefused(f"{runner_name!r} is denied at {position} for "
+                                f"{repo!r} by config/model-policy.json — "
+                                f"{_rule_text(rule)}")
+        return
+    rules = matching_rules(runner_name, position, repo, paths=paths, runner=runner,
+                           ordinal=ordinal, ignore_path_scoped=ignore_path_scoped)
+    if rules:
+        text = "; ".join(_rule_text_v2(r) for r in rules)
+        raise PolicyRefused(f"{runner_name!r} is denied at {position}#{ordinal} for "
+                            f"{repo!r} by config/model-policy.json — {text}")
+
+
+def validate_runner(name, position=None, repo=None, ordinal=1):
     """Refuse a name `RUNNERS` does not carry and, given a `position`, a runner
     with no full model version there, plus at reviewer positions an unwired
     runner or one with no review spawn path. No provenance class or locality
     refuses a seat (ADR-0026 §1). Called with the position at BOTH write and
     read: the write refuses, and the read refuses a row that got in some other
     way. Given a `repo` ('default' for the owner default row), the deny rules in
-    config/model-policy.json apply too."""
+    config/model-policy.json apply too — judged at the seat's `ordinal`, and
+    (plan 0198 D5) ignoring a v2 path-scoped `change` rule at `implementer`,
+    because the implementer's own spawn check judges those against the
+    plan's declared paths (plan 0199); every other position is held to them
+    as if they bound the whole repository, since no caller here knows the
+    work's paths yet. A path-scoped `read` rule is judged at every position,
+    including `implementer`, because it needs no paths to judge (ADR-0031 §2
+    as amended) and so has nothing for the spawn check to defer."""
     registry = _load_orchestrator().RUNNERS
     if name not in registry:
         raise UnknownRunner(f"{name!r} is not a runner bin/orchestrator's RUNNERS "
@@ -549,7 +1271,8 @@ def validate_runner(name, position=None, repo=None):
             f"{name!r} cannot serve {position}: it runs on host "
             f"{r.host!r}, and talos's review spawn path forwards to cihost only")
     if repo is not None:
-        check_policy(name, position, repo)
+        check_policy(name, position, repo, ordinal=ordinal,
+                    ignore_path_scoped=(position == "implementer"))
 
 
 def _enable_wal(con):
@@ -704,9 +1427,13 @@ def set_runner(con, repo, position, runner, ordinal=None,
     A `set` to the value already in force writes no row and no change
     (plan 0048 DoD)."""
     _check_position(position)
-    validate_runner(runner, position, repo)
+    # The ordinal the policy check judges must be the one actually written —
+    # computed before the check, never a default of 1, or a seat-specific deny
+    # judged against the wrong seat would let a refused model into seat 1
+    # (plan 0198 D5, review 7167).
     if ordinal is None:
         ordinal = 1 if position in SINGLETON else _next_ordinal(con, repo, position)
+    validate_runner(runner, position, repo, ordinal=ordinal)
     cap = MAX_ORDINAL.get(position)
     if cap is not None and ordinal > cap:
         raise ValueError(f"{position} holds at most {cap} ordinals; "
@@ -789,7 +1516,7 @@ def resolve(con, repo, position, ordinal=1):
         layer = "default"
     if row is None:
         return None, None
-    validate_runner(row[0], position, repo)
+    validate_runner(row[0], position, repo, ordinal=ordinal)
     return row[0], layer
 
 
@@ -1337,24 +2064,90 @@ def cmd_enable(con, args):
 
 
 def cmd_policy_check(con, args):
+    """No `--path` is the strict `ALL` case (plan 0198 D7)."""
     try:
-        rule = matching_rule(args.runner, args.position, args.repo)
+        pol = load_policy()
+        if pol["v"] == 1:
+            rule = matching_rule(args.runner, args.position, args.repo)
+            rules, text_of = ([rule] if rule else []), _rule_text
+        else:
+            paths = ALL if not args.path else args.path
+            rules = matching_rules(args.runner, args.position, args.repo,
+                                   paths=paths, ordinal=args.ordinal)
+            text_of = _rule_text_v2
     except (UnknownRunner, ValueError) as e:
         print(f"fleet-models: {e}", file=sys.stderr)
         return 1
-    if rule is None:
+    if not rules:
         print("allowed")
         return 0
-    print(f"denied: {_rule_text(rule)}")
+    for rule in rules:
+        print(f"denied: {text_of(rule)}")
+    return 4
+
+
+def cmd_policy_denied(con, args):
+    try:
+        out = denied_paths(args.runner, args.position, args.repo)
+    except (UnknownRunner, ValueError) as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_policy_diff(con, args):
+    try:
+        if args.files_from == "-":
+            lines = sys.stdin.read().splitlines()
+        else:
+            lines = Path(args.files_from).read_text().splitlines()
+        files = [line for line in lines if line.strip()]
+        result = diff_allowed(args.runner, args.position, args.repo, files)
+    except (UnknownRunner, ValueError, OSError) as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 1
+    if result is None:
+        print("allowed")
+        return 0
+    rule, f = result
+    print(f"denied: {f}: {_rule_text_v2(rule)}")
     return 4
 
 
 def cmd_policy_show(con, args):
+    """The parsed policy, plus the catalog's groups for v2 (plan 0198 D7).
+    The catalog is loaded — and so proven to load clean — here regardless of
+    the policy's own version, exactly as a v2 query would; a v1 policy has
+    no catalog group to show (its model groups are local), so its output
+    stays the bare parsed file, as `tests/lane/test_0155_*` pins (ADR-0014
+    §1: a src pull request may not touch `tests/lane/**`)."""
     try:
-        print(json.dumps(load_policy(), indent=2))
+        pol = load_policy()
+        cat = load_catalog()
     except UnknownRunner as e:
         print(f"fleet-models: {e}", file=sys.stderr)
         return 1
+    out = {"policy": pol, "catalog_groups": cat["groups"]} if pol["v"] == 2 else pol
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_tiers(con, args):
+    try:
+        result = tiers()
+    except PolicyRefused as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    for tier in TIER_ORDER:
+        for member in result["tiers"][tier]:
+            runners_txt = ", ".join(member["runners"]) or "no runners"
+            print(f"{tier}: {member['model']} ({runners_txt})")
+    for u in result["unclassified"]:
+        print(f"unclassified: {u['runner']} ({u['model']})")
     return 0
 
 
@@ -1457,17 +2250,35 @@ def build_parser():
     q.add_argument("repo")
     q.add_argument("position", choices=POSITIONS)
     q.add_argument("runner")
+    q.add_argument("--ordinal", type=int, default=1)
+    q.add_argument("--path", action="append")
     q.set_defaults(func=cmd_policy_check)
+    q = psub.add_parser("denied")
+    q.add_argument("repo")
+    q.add_argument("position", choices=POSITIONS)
+    q.add_argument("runner")
+    q.add_argument("--json", action="store_true", required=True)
+    q.set_defaults(func=cmd_policy_denied)
+    q = psub.add_parser("diff")
+    q.add_argument("repo")
+    q.add_argument("position", choices=POSITIONS)
+    q.add_argument("runner")
+    q.add_argument("--files-from", required=True)
+    q.set_defaults(func=cmd_policy_diff)
     q = psub.add_parser("show")
     q.add_argument("--json", action="store_true", required=True)
     q.set_defaults(func=cmd_policy_show)
+
+    p = sub.add_parser("tiers")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_tiers)
 
     return ap
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.cmd == "policy":  # read-only: never opens, or creates, the db
+    if args.cmd in ("policy", "tiers"):  # read-only: never opens, or creates, the db
         return args.func(None, args)
     con = connect()
     try:

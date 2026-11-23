@@ -45,18 +45,30 @@ config/repos.conf, read from the checkout this runs from (the eunomia pin), plus
 FLEET_PINS: comma list of `path` or `path=ref` DETACHED worktree entries for pins
 that are NOT a listed repository, e.g. "/Users/operator/agent". Same reader as
 `fleet-watch` (`bin/fleet-watch:pins()`).
+
+INSTALLED COPIES (plan 0246). After the advance pass above, on every run,
+regardless of what advanced: config/installed-copies.conf names files that a
+root-owned install step has copied out of a pin (the talos reviewer wrappers,
+chief among them — see talos `reviewer-uid/README.md` section 13). An advance
+here can leave those copies stale, because this tool never installs, copies or
+`sudo`s anything itself — the page is the action, exactly as `fleet-drift`'s
+is. See `check_installed_copies` below.
 """
 import argparse
+import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 EUNOMIA_REPO = "operator/eunomia"
 REPOS_CONF = BIN.parent / "config" / "repos.conf"
+INSTALLED_COPIES_CONF = BIN.parent / "config" / "installed-copies.conf"
 # The fleet's git transport is ssh (the HTTP transport is retired); the base is
 # an env seam only so a test can clone from a local bare repo.
 CLONE_BASE = "ssh://git@forge.example:2222"
@@ -197,6 +209,36 @@ def emit(repo, detail):
     except (Exception, SystemExit) as e:
         warn(f"emit pin-drift failed ({e.__class__.__name__}) -- the log is "
              "awareness, not authority; continuing")
+
+
+def pin_wake_dir():
+    return lib.fleet_dir() / "pin-wake"
+
+
+def pin_advanced_path():
+    return lib.fleet_dir() / "pin-advanced"
+
+
+def write_pin_advanced(entries):
+    """Plan 0250 D3: `entries` is `[(path, commit), ...]` for every pin this
+    run genuinely advanced (never a created one — `_do_create` is a
+    different action). Written only when `entries` is non-empty, so a run
+    that advances nothing leaves the file alone — `fleet-depsd`'s recompute
+    loop only watches this file's modification time and size, never its
+    content, so a rewrite with nothing new to say would be a false wake.
+
+    A temp file in the same directory, then `os.replace`d — the same
+    pattern `fleet-depsd`'s own `write_wake`/`write_pin_wake` use, so a
+    reader never sees a half file."""
+    if not entries:
+        return
+    d = lib.fleet_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f".tmp-pin-advanced-{os.getpid()}"
+    tmp.write_text(json.dumps({
+        "at": time.time(),
+        "pins": [{"path": path, "commit": commit} for path, commit in entries]}))
+    os.replace(tmp, pin_advanced_path())
 
 
 def _do_advance(path, ref, facts, dry_run=False):
@@ -343,11 +385,210 @@ def _do_create(path, ref, repo, dry_run=False):
     return True
 
 
+class InstalledCopiesConfigError(Exception):
+    pass
+
+
+def load_installed_copies(path=None):
+    """[{"pin", "rel", "installed"}] in file order. A malformed row, a
+    relative path that escapes the pin (a leading `/` or a `..` component),
+    or the same installed path twice refuses the WHOLE file, named by line
+    number -- the same contract config/deployed.conf keeps (bin/fleet-drift)."""
+    path = Path(path) if path else INSTALLED_COPIES_CONF
+    try:
+        text = path.read_text()
+    except OSError as e:
+        raise InstalledCopiesConfigError(
+            f"cannot read {path.name} ({e.__class__.__name__})")
+    rows, seen = [], set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        where = f"{path.name}:{lineno}"
+        parts = line.split()
+        if len(parts) != 3:
+            raise InstalledCopiesConfigError(
+                f"{where}: want '<pin path> <file> <installed path>'")
+        pin, rel, installed = parts
+        if not pin.startswith("/"):
+            raise InstalledCopiesConfigError(f"{where}: pin path must be absolute")
+        if not installed.startswith("/"):
+            raise InstalledCopiesConfigError(f"{where}: installed path must be absolute")
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            raise InstalledCopiesConfigError(
+                f"{where}: file must be relative to the pin, without ..")
+        if installed in seen:
+            raise InstalledCopiesConfigError(f"{where}: duplicate installed path {installed}")
+        seen.add(installed)
+        rows.append({"pin": pin, "rel": rel, "installed": installed})
+    return rows
+
+
+def _by_pin(rows):
+    """{pin path: [row, ...]} in file order, for grouping the comparison and
+    the one state file per pin path."""
+    out = {}
+    for r in rows:
+        out.setdefault(r["pin"], []).append(r)
+    return out
+
+
+def _file_digest(path):
+    """("ok", hexdigest) | ("missing", None) | ("unreadable", None) -- the
+    two words D2/D3 name, never a digest leaving this function in a page."""
+    if not os.path.isfile(path):
+        return "missing", None
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 16), b""):
+                h.update(chunk)
+    except OSError:
+        return "unreadable", None
+    return "ok", h.hexdigest()
+
+
+def _differing_installed(pin, rows):
+    """Sorted [(installed path, word)] for every row whose pair is not
+    identical. `word` is "missing" or "unreadable" when either side is that;
+    "" for an ordinary content difference (no word is added to its line)."""
+    out = []
+    for r in rows:
+        src_state, src_digest = _file_digest(os.path.join(pin, r["rel"]))
+        dst_state, dst_digest = _file_digest(r["installed"])
+        if src_state != "ok":
+            word = src_state
+        elif dst_state != "ok":
+            word = dst_state
+        elif src_digest != dst_digest:
+            word = ""
+        else:
+            continue
+        out.append((r["installed"], word))
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+_INSTALLED_LIST_LIMIT = 10
+
+
+def _differ_page(pin, head, differing):
+    lines = [f"{p} ({w})" if w else p for p, w in differing[:_INSTALLED_LIST_LIMIT]]
+    extra = len(differing) - _INSTALLED_LIST_LIMIT
+    if extra > 0:
+        lines.append(f"and {extra} more")
+    body = (f"{pin} ({(head or '?')[:7]}): {len(differing)} installed file(s) "
+           "differ from the pin:\n" + "\n".join(lines))
+    return "Installed files are behind their pin", body
+
+
+def _match_page(pin):
+    return ("Installed files match their pin again",
+           f"{pin}: installed files now match the pin again.")
+
+
+def _installed_state_path(pin):
+    name = hashlib.sha256(pin.encode()).hexdigest()[:16]
+    return lib.fleet_dir() / "installed-copies" / f"{name}.json"
+
+
+def _load_installed_state(pin):
+    try:
+        d = json.loads(_installed_state_path(pin).read_text())
+        if isinstance(d, dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"differing": [], "paged": False, "owes_match": False}
+
+
+def _save_installed_state(pin, st):
+    p = _installed_state_path(pin)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, p)
+
+
+def _check_one_installed_pin(pin, rows, dry_run=False):
+    """The body of `check_installed_copies` for ONE pin path. Split out so
+    that function can isolate this pin's own state-write failure (an
+    `OSError` out of `_save_installed_state`) from the pins after it, rather
+    than letting it propagate out of the loop."""
+    differing = _differing_installed(pin, rows)
+    paths = [p for p, _w in differing]
+    prev = _load_installed_state(pin)
+
+    if paths:
+        if paths == prev.get("differing") and prev.get("paged"):
+            return    # unchanged and already paged -- nothing to do
+        _, head = _git(pin, "rev-parse", "HEAD")
+        title, body = _differ_page(pin, head, differing)
+        if dry_run:
+            print(f"DRY-RUN would page: {title} -- {body}")
+            return
+        delivered = watch.notify(title, body, LABEL)
+        _save_installed_state(pin, {
+            "differing": paths, "paged": delivered,
+            "owes_match": prev.get("owes_match", False) or delivered})
+    elif prev.get("owes_match"):
+        title, body = _match_page(pin)
+        if dry_run:
+            print(f"DRY-RUN would page: {title} -- {body}")
+            return
+        delivered = watch.notify(title, body, LABEL)
+        _save_installed_state(pin, {
+            "differing": [], "paged": False, "owes_match": not delivered})
+    elif not dry_run:
+        _save_installed_state(
+            pin, {"differing": [], "paged": False, "owes_match": False})
+
+
+def check_installed_copies(by_pin, dry_run=False):
+    """One pass over every pin path config/installed-copies.conf names.
+    Never raises -- one bad pin must not stop the rest, the same contract
+    `run()` keeps for advancing. Installs nothing; the page is the action.
+
+    State per pin path: `differing` (the sorted list of installed paths
+    currently differing) and `paged` (whether THAT exact list has already
+    been successfully paged -- so an unchanged list pages nothing, and a
+    failed delivery is retried next run, never silently dropped) plus
+    `owes_match` (set once a `differ` page is delivered, cleared once the
+    `match again` page that follows is itself delivered -- so a condition
+    that never paged going quiet does not then page a "match again").
+
+    A page can go out and still leave this pin's OWN state unrecorded, if
+    `_save_installed_state` then hits an `OSError` (a full disk, an
+    unwritable state dir). That is caught HERE, per pin, so it costs this
+    pin a retried page next run -- never the monitoring of every pin after
+    it in `by_pin`, the same one-bad-pin-must-not-stop-the-rest contract
+    `run()` keeps for advancing."""
+    for pin, rows in sorted(by_pin.items()):
+        if not os.path.isdir(pin):
+            print(f"fleet-pin-advance: {pin}: not a pin on this host -- "
+                 "skipping its installed-copies check")
+            continue
+        try:
+            _check_one_installed_pin(pin, rows, dry_run=dry_run)
+        except OSError as e:
+            warn(f"{pin}: installed-copies state write failed "
+                 f"({e.__class__.__name__}) -- a page may already be sent, "
+                 "but is not recorded as sent, so it is retried next run; "
+                 "continuing to the next pin")
+
+
 def run(dry_run=False, create_missing=False):
     """(advanced, refused) -- lists of (path, detail). Never raises; every
     pin is independent, so one bad pin must not stop the rest. Created pins
-    are reported in `advanced`."""
+    are reported in `advanced`.
+
+    Plan 0250 D3: a genuine advance (never a create -- see
+    `write_pin_advanced`'s own docstring) also records `(path, new commit)`
+    and, once this pass is done, writes `pin-advanced` if that list is
+    non-empty and this is not `--dry-run`."""
     advanced, refused = [], []
+    advanced_commits = []
     owned = _deploy_owned()
     for path, ref in watch.pins():
         if owned is None or os.path.realpath(path) in owned:
@@ -379,8 +620,12 @@ def run(dry_run=False, create_missing=False):
             continue
         if _do_advance(path, ref, facts, dry_run=dry_run):
             advanced.append((path, detail))
+            if not dry_run:
+                advanced_commits.append((path, facts["target"]))
         else:
             refused.append((path, "advance attempt failed -- see the WARN above"))
+    if not dry_run:
+        write_pin_advanced(advanced_commits)
     return advanced, refused
 
 
@@ -397,21 +642,42 @@ def main(argv=None):
                          "for by the broker; nothing else changes")
     args = ap.parse_args(argv)
 
-    if not watch.pins():
-        print("fleet-pin-advance: no pins (config/repos.conf unreadable and "
-              "FLEET_PINS empty) -- nothing to advance")
-        return 0
-
+    # Held through BOTH the advance pass and the installed-copies check
+    # below, not just the former: an overlapping instance that only ran the
+    # installed-copies check (because it saw no pins to advance) could still
+    # race this one's state-file read-modify-write (plan 0246).
     fd = _single_instance()
     if fd is None:
         print("fleet-pin-advance: another instance is running -- exiting",
              file=sys.stderr)
         return 0
     try:
-        advanced, refused = run(dry_run=args.dry_run, create_missing=args.create_missing)
+        # Plan 0250 D2: created on EVERY run, whether or not anything
+        # advances, so the directory exists for launchd's `WatchPaths` to
+        # watch even on a host where `fleet-depsd` has not written to it
+        # yet. Never read or cleared here -- launchd starting this program
+        # IS the signal; `fleet-depsd` is the only writer of anything inside
+        # it.
+        pin_wake_dir().mkdir(parents=True, exist_ok=True)
+        if not watch.pins():
+            print("fleet-pin-advance: no pins (config/repos.conf unreadable and "
+                  "FLEET_PINS empty) -- nothing to advance")
+        else:
+            advanced, refused = run(dry_run=args.dry_run, create_missing=args.create_missing)
+            print(f"fleet-pin-advance: {len(advanced)} advanced, {len(refused)} refused")
+
+        # Plan 0246: the installed-copies check runs on EVERY call, whether
+        # or not anything advanced -- the files it watches can also go stale
+        # from a hand checkout, a restore, or an install from the wrong
+        # tree, not only from an advance this process itself just made.
+        try:
+            installed_rows = load_installed_copies()
+        except InstalledCopiesConfigError as e:
+            warn(f"installed-copies: {e}")
+        else:
+            check_installed_copies(_by_pin(installed_rows), dry_run=args.dry_run)
     finally:
         os.close(fd)
-    print(f"fleet-pin-advance: {len(advanced)} advanced, {len(refused)} refused")
     return 0
 
 

@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1832 1438" width="1832" height="1438" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
+<style>
+ .t{font-size:40px;font-weight:700;fill:#1c1c1c}
+ .st{font-size:24px;fill:#5c6670}
+ .meta{font-size:20px;fill:#8a9099}
+ .col{font-size:19px;font-weight:700;letter-spacing:.08em;fill:#8a9099}
+ .h{font-size:27px;font-weight:700;fill:#1c1c1c}
+ .b{font-size:21px;fill:#3d454d}
+ .badge{font-size:15px;font-weight:700;letter-spacing:.09em}
+ .lg{font-size:20px;fill:#3d454d}
+ .el{font-size:18px;font-style:italic;fill:#5c6670}
+ .note{font-size:19px;fill:#8a9099;font-style:italic}
+</style>
+<defs><marker id="a" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="9" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 4 L0 8 z" fill="#8a9099"/></marker></defs>
+<rect class="bg" width="1832" height="1438" fill="#ffffff"/>
+<text class="t" x="40" y="62">eunomia — the system view</text>
+<text class="st" x="40" y="98">Many people file plans at once. The system decides which can run, runs them side by side without collisions, and gets each one through independent review.</text>
+<text class="meta" x="40" y="128">v1.1 DRAFT · 2026-11-20 · Fleet Operator</text>
+<text class="lg" x="40" y="178">Legend</text>
+<rect x="132" y="160" width="22" height="22" rx="4" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="lg" x="164" y="178">Agent</text>
+<rect x="264" y="160" width="22" height="22" rx="4" fill="#f2f3f4" stroke="#4a5560" stroke-width="3"/>
+<text class="lg" x="296" y="178">Mechanical</text>
+<rect x="456" y="160" width="22" height="22" rx="4" fill="#f7f0fc" stroke="#6b21a8" stroke-width="3"/>
+<text class="lg" x="488" y="178">Human</text>
+<rect x="594" y="154" width="22" height="22" rx="4" fill="#ffffff" stroke="#8a9099" stroke-width="2" opacity="0.7"/>
+<rect x="588" y="160" width="22" height="22" rx="4" fill="#ffffff" stroke="#8a9099" stroke-width="2"/>
+<text class="lg" x="628" y="178">Stacked: many run at once</text>
+<text class="col" x="40" y="254">WHERE PLANS COME FROM</text>
+<text class="col" x="392" y="254">THE PLAN GATE</text>
+<text class="col" x="744" y="254">THE SCHEDULER</text>
+<text class="col" x="1096" y="254">PARALLEL LANES</text>
+<text class="col" x="1448" y="254">REVIEW AND MERGE</text>
+<rect x="60" y="280" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="2" opacity="0.55"/>
+<rect x="50" y="290" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="2" opacity="0.55"/>
+<rect x="40" y="300" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="60" y="330" fill="#1d4ed8">AGENT</text>
+<text class="h" x="60" y="364">Planning sessions</text>
+<text class="b" x="60" y="401">Anyone with a session</text>
+<text class="b" x="60" y="428">describes a feature.</text>
+<text class="b" x="60" y="455">The session writes it</text>
+<text class="b" x="60" y="482">up as a plan and files</text>
+<text class="b" x="60" y="509">it as a pull request.</text>
+<rect x="40" y="611" width="292" height="214" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="60" y="641" fill="#1d4ed8">AGENT</text>
+<text class="h" x="60" y="675">Intake</text>
+<text class="b" x="60" y="712">Requests from outside,</text>
+<text class="b" x="60" y="739">by text or call,</text>
+<text class="b" x="60" y="766">become draft plans</text>
+<text class="b" x="60" y="793">filed the same way.</text>
+<rect x="412" y="280" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="2" opacity="0.55"/>
+<rect x="402" y="290" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="2" opacity="0.55"/>
+<rect x="392" y="300" width="292" height="241" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="412" y="330" fill="#1d4ed8">AGENT</text>
+<text class="h" x="412" y="364">Plan review</text>
+<text class="b" x="412" y="401">A model reviews each</text>
+<text class="b" x="412" y="428">plan: what to build,</text>
+<text class="b" x="412" y="455">and which local</text>
+<text class="b" x="412" y="482">patterns must not be</text>
+<text class="b" x="412" y="509">copied.</text>
+<rect x="392" y="611" width="292" height="247" rx="10" fill="#f7f0fc" stroke="#6b21a8" stroke-width="3"/>
+<text class="badge" x="412" y="641" fill="#6b21a8">HUMAN</text>
+<text class="h" x="412" y="675">A person merges</text>
+<text class="h" x="412" y="708">the plan</text>
+<text class="b" x="412" y="745">Merging is the go</text>
+<text class="b" x="412" y="772">signal. Nothing is</text>
+<text class="b" x="412" y="799">scheduled any other</text>
+<text class="b" x="412" y="826">way.</text>
+<path d="M352 420 L392 420" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<path d="M332 718 L362 718 L362 420" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M538 541 L538 611" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<text class="el" x="602" y="583" text-anchor="middle">approved</text>
+<rect x="1096" y="300" width="292" height="214" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="1116" y="330" fill="#1d4ed8">AGENT</text>
+<text class="h" x="1116" y="364">Lane 1</text>
+<text class="b" x="1116" y="401">Its own copy of the</text>
+<text class="b" x="1116" y="428">repo. One model writes</text>
+<text class="b" x="1116" y="455">the code, another the</text>
+<text class="b" x="1116" y="482">tests.</text>
+<rect x="1096" y="554" width="292" height="214" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="1116" y="584" fill="#1d4ed8">AGENT</text>
+<text class="h" x="1116" y="618">Lane 2</text>
+<text class="b" x="1116" y="655">Its own copy of the</text>
+<text class="b" x="1116" y="682">repo. One model writes</text>
+<text class="b" x="1116" y="709">the code, another the</text>
+<text class="b" x="1116" y="736">tests.</text>
+<rect x="1096" y="808" width="292" height="214" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="1116" y="838" fill="#1d4ed8">AGENT</text>
+<text class="h" x="1116" y="872">Lane 3</text>
+<text class="b" x="1116" y="909">Its own copy of the</text>
+<text class="b" x="1116" y="936">repo. One model writes</text>
+<text class="b" x="1116" y="963">the code, another the</text>
+<text class="b" x="1116" y="990">tests.</text>
+<rect x="744" y="300" width="292" height="722" rx="10" fill="#f2f3f4" stroke="#4a5560" stroke-width="3"/>
+<text class="badge" x="764" y="330" fill="#4a5560">MECHANICAL</text>
+<text class="h" x="764" y="364">Decides what may</text>
+<text class="h" x="764" y="397">run</text>
+<text class="b" x="764" y="434">A merged plan runs</text>
+<text class="b" x="764" y="461">only when the plans it</text>
+<text class="b" x="764" y="488">depends on are done,</text>
+<text class="b" x="764" y="515">no other running work</text>
+<text class="b" x="764" y="542">holds the same files,</text>
+<text class="b" x="764" y="569">the models it needs</text>
+<text class="b" x="764" y="596">are not at a usage</text>
+<text class="b" x="764" y="623">limit, and the repo's</text>
+<text class="b" x="764" y="650">policy allows them.</text>
+<text class="b" x="764" y="677">Otherwise it waits,</text>
+<text class="b" x="764" y="704">and says why.</text>
+<path d="M684 734 L744 734" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<text class="el" x="714" y="722" text-anchor="middle">go</text>
+<path d="M1036 661 L1066 661" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1066 407 L1066 915" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1066 407 L1096 407" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<path d="M1066 661 L1096 661" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<path d="M1066 915 L1096 915" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<rect x="1448" y="300" width="292" height="328" rx="10" fill="#eef2fd" stroke="#1d4ed8" stroke-width="3"/>
+<text class="badge" x="1468" y="330" fill="#1d4ed8">AGENT</text>
+<text class="h" x="1468" y="364">Independent</text>
+<text class="h" x="1468" y="397">reviewers</text>
+<text class="b" x="1468" y="434">One or two per repo,</text>
+<text class="b" x="1468" y="461">each on its own</text>
+<text class="b" x="1468" y="488">account; an autonomous</text>
+<text class="b" x="1468" y="515">repo needs two. Five</text>
+<text class="b" x="1468" y="542">rounds by default,</text>
+<text class="b" x="1468" y="569">then it stops and goes</text>
+<text class="b" x="1468" y="596">to a person.</text>
+<rect x="1448" y="668" width="292" height="187" rx="10" fill="#f2f3f4" stroke="#4a5560" stroke-width="3"/>
+<text class="badge" x="1468" y="698" fill="#4a5560">MECHANICAL</text>
+<text class="h" x="1468" y="732">Autonomous repo</text>
+<text class="b" x="1468" y="769">A program merges once</text>
+<text class="b" x="1468" y="796">both reviewers approve</text>
+<text class="b" x="1468" y="823">and CI is green.</text>
+<rect x="1448" y="885" width="292" height="160" rx="10" fill="#f7f0fc" stroke="#6b21a8" stroke-width="3"/>
+<text class="badge" x="1468" y="915" fill="#6b21a8">HUMAN</text>
+<text class="h" x="1468" y="949">Critical repo</text>
+<text class="b" x="1468" y="986">A person merges every</text>
+<text class="b" x="1468" y="1013">pull request.</text>
+<path d="M1388 661 L1418 661" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1388 915 L1418 915" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1418 915 L1418 407" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1388 407 L1448 407" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<text class="el" x="1418" y="395" text-anchor="middle">PR</text>
+<path d="M1740 360 L1782 360 L1782 965" stroke="#8a9099" stroke-width="2.5" fill="none"/>
+<path d="M1782 761 L1740 761" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<path d="M1782 965 L1740 965" stroke="#8a9099" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+<rect class="band" x="40" y="1105" width="1752" height="263" rx="12" fill="#f7f8f9" stroke="#c9ced4" stroke-width="2"/>
+<text class="col" x="64" y="1143">UNDERNEATH EVERY STEP</text>
+<rect x="64" y="1161" width="554" height="187" rx="10" fill="#f2f3f4" stroke="#4a5560" stroke-width="3"/>
+<text class="badge" x="84" y="1191" fill="#4a5560">MECHANICAL</text>
+<text class="h" x="84" y="1225">One record</text>
+<text class="b" x="84" y="1262">Every claim, review, merge and release is</text>
+<text class="b" x="84" y="1289">written to one log, and every merge leaves a</text>
+<text class="b" x="84" y="1316">change record.</text>
+<rect x="638" y="1161" width="554" height="187" rx="10" fill="#f2f3f4" stroke="#4a5560" stroke-width="3"/>
+<text class="badge" x="658" y="1191" fill="#4a5560">MECHANICAL</text>
+<text class="h" x="658" y="1225">A watchdog</text>
+<text class="b" x="658" y="1262">A run that stalls or is interrupted is</text>
+<text class="b" x="658" y="1289">resumed. Work stopped by a usage limit is</text>
+<text class="b" x="658" y="1316">retried once the limit resets.</text>
+<rect x="1212" y="1161" width="554" height="187" rx="10" fill="#f7f0fc" stroke="#6b21a8" stroke-width="3"/>
+<text class="badge" x="1232" y="1191" fill="#6b21a8">HUMAN</text>
+<text class="h" x="1232" y="1225">Questions go to a person</text>
+<text class="b" x="1232" y="1262">A model that hits an ambiguity stops and asks</text>
+<text class="b" x="1232" y="1289">on its pull request. A person's answer resumes</text>
+<text class="b" x="1232" y="1316">it.</text>
+<text class="note" x="40" y="1412">On an autonomous repo, merging the plan is the only approval a person gives. Every other decision here is made by a program or a model, and recorded.</text>
+</svg>

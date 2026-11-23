@@ -1495,7 +1495,7 @@ def check_open_weights_box(runner):
                    f"extra_env is {tuple(runner.extra_env)!r}")
 
 
-def route_implementer(fm, cred, env=None, repo=None):
+def route_implementer(fm, cred, env=None, repo=None, declared_paths=None):
     """Which runner carries this plan. Override first, zone rule LAST.
 
     The order is the guarantee. `EUNOMIA_IMPL_RUNNER` is what makes a bakeoff arm
@@ -1528,7 +1528,19 @@ def route_implementer(fm, cred, env=None, repo=None):
     `repo` is the repository being dispatched, which the policy check judges. The
     plan's own `repo:` front matter is only a fallback for a caller with no
     dispatch: a plan without that line, or an arena cell run against another
-    repository, must not change who the policy is applied to."""
+    repository, must not change who the policy is applied to.
+
+    `declared_paths` is the plan's `paths:` lease (`declared_plan_paths()`),
+    used ONLY to judge a path-scoped `change` deny, and only on a `critical`
+    repository (plan 0203 D1). A read or whole-repository deny is checked
+    first and refuses every plan on the repository regardless of
+    `declared_paths` — ADR-0031 §2 (as amended): the fleet does not hide part
+    of a checkout, so a read deny binds all work on its repository, whatever
+    paths that work declares. `None`, by a caller with no plan, or when the
+    plan carries no `paths:` line at all, and `[]`, an empty lease, both mean
+    the same thing here: an unknown lease says nothing about what the run
+    will touch, so the check stays strict (`paths=ALL`) rather than reading
+    silence as permission."""
     env = os.environ if env is None else env
     name = (env.get("EUNOMIA_IMPL_RUNNER") or "").strip() or DEFAULT_RUNNER
     runner = RUNNERS.get(name)
@@ -1550,13 +1562,145 @@ def route_implementer(fm, cred, env=None, repo=None):
     # repo_model lookup entirely, so a policy checked only there would be bypassed by the
     # bakeoff one-liner (plan 0155). No repo in the plan means no repository in particular,
     # which the policy treats as the strictest case.
+    target_repo = (repo or fm.get("repo") or "").strip() or None
     try:
-        _load_sibling("fleet-models", "_fleet_models").check_policy(
-            name, "implementer",
-            (repo or fm.get("repo") or "").strip() or None, runner)
+        models = _load_sibling("fleet-models", "_fleet_models")
+        # Step 1 (plan 0203 D1): a read or whole-repository deny refuses this
+        # runner for EVERY plan on the repository, whatever paths this one
+        # declares — ADR-0031 §2 as amended, never judged by paths. Judged
+        # directly off `denied_paths` (which itself never takes paths) and
+        # raised HERE, rather than delegated to a path-scoped `check_policy`
+        # call below: a defect in step 2's own `check_policy` call — or, in
+        # a test, a stub that replaces it — must not be able to silence this
+        # refusal too, since the two are deciding different things.
+        dp = models.denied_paths(name, "implementer", target_repo, runner=runner)
+        blocking = list(dp["whole_repo"]) + [r for r in dp["rules"]
+                                             if r["covers"] == "read"
+                                             and r not in dp["whole_repo"]]
+        if blocking:
+            text = "; ".join(_policy_rule_text(r) for r in blocking)
+            raise Stop(f"{name!r} is denied at implementer for {target_repo!r} "
+                       f"by config/model-policy.json — {text}")
+        paths_for_check = models.ALL
+        if target_repo is not None and dp["rules"]:
+            # Step 2: only a CRITICAL repository (plan 0105) gets its
+            # `change` denies judged against the plan's own declared lease
+            # rather than held strict. An autonomous repository still routes
+            # with paths=ALL: mergebot merges there without the owner, and
+            # nothing yet checks the merged diff against a change deny
+            # (plan 0203 Boundaries) — that check belongs in
+            # `bin/fleet-merge`, and until it exists the strict reading is
+            # what holds a change deny on an autonomous repository at all.
+            # `repo_autonomy` returning None (fleet-config unreadable) takes
+            # the same strict branch, for the same reason. Asked only when
+            # `dp["rules"]` is non-empty — a `change` rule actually binds
+            # this runner on this repository — which is the only case the
+            # answer can change: with none, `check_policy` below passes on
+            # paths=ALL exactly as it would on any declared lease, and most
+            # dispatches have none, so most dispatches never ask at all.
+            if repo_autonomy(target_repo) == "critical":
+                paths_for_check = declared_paths if declared_paths else models.ALL
+        models.check_policy(name, "implementer", target_repo, runner=runner,
+                            paths=paths_for_check)
     except ValueError as e:  # PolicyRefused / UnknownRunner
         raise Stop(str(e))
     return runner
+
+
+def _policy_rule_text(rule):
+    """The same shape `fleet-models`' own (private) rule formatter uses,
+    kept as its own small copy rather than an import of a private name
+    across the sibling-module boundary `_load_sibling` crosses (the
+    standalone-scripts convention `bin/fleet-watch`'s `_parse_list_field`
+    docstring states for the same reason)."""
+    return (f"models {rule['models']!r} covers {rule['covers']} at "
+            f"{rule['positions']} for repos {rule['repos']!r}: {rule['why']}")
+
+
+def repo_autonomy(repo):
+    """'autonomous' or 'critical' for `repo` (plan 0105's setting), or `None`
+    when `fleet-config` could not say. `route_implementer` treats `None` the
+    same as `'autonomous'`: only a `'critical'` repository's `change` denies
+    are judged against a plan's declared paths, and a class that cannot be
+    read is not grounds to relax the strict reading (plan 0203 D1 step 2)."""
+    try:
+        rec = _run_config([str(CONFIG_BIN / "fleet-config"), "get", "autonomy",
+                          "--repo", repo, "--json"], "fleet-config")
+    except Stop:
+        return None
+    val = str(rec.get("value") if isinstance(rec, dict) else "").lower()
+    return val if val in ("autonomous", "critical") else None
+
+
+def declared_plan_paths(plan_text):
+    """The plan's lease (`paths:`), read the way `fleet-plan`'s own
+    `parse_list_field` reads it, from the plan's raw front-matter block — NOT
+    `read_plan()`'s front-matter dict, which turns a block-style `paths:`
+    list into `""` (fleet-plan review 7392 — the same defect review 2573
+    found for `depends_on`). Returns `None` when the plan carries no
+    `paths:` line at all, or when the text has no front-matter block to
+    read; `[]` when the line is present but empty. `route_implementer`
+    treats both as an unknown lease and keeps the strict check."""
+    m = _FM.match(plan_text or "")
+    if not m:
+        return None
+    fp = _load_sibling("fleet-plan", "_fleet_plan_for_0203")
+    return fp.parse_list_field(m.group(1), "paths")
+
+
+def implementer_change_hold(name, repo, runner):
+    """`((rule, ...), (glob, ...))` naming every `change` deny this runner
+    still carries, at `implementer`, for `repo` — reported regardless of
+    whether `route_implementer`'s own check ever consulted `declared_paths`,
+    so a caller only has to ask this ONCE, after routing succeeded, to learn
+    what (if anything) to warn about (plan 0203 D1 step 3). Both are empty
+    whenever no `change` rule matches, and also whenever a whole-repository
+    or `read` rule matched instead — `route_implementer` would already have
+    refused the plan on either of those, so there is nothing left to warn
+    about by the time a caller gets this far."""
+    repo = (repo or "").strip() or None
+    if repo is None:
+        return (), ()
+    models = _load_sibling("fleet-models", "_fleet_models")
+    dp = models.denied_paths(name, "implementer", repo, runner=runner)
+    if dp["whole_repo"] or dp["read"]:
+        return (), ()
+    rules = tuple(r for r in dp["rules"] if r["covers"] == "change")
+    return rules, tuple(dp["change"])
+
+
+def change_hold_note(rules, globs):
+    """The block appended to the implementer's prompt naming a `change` deny
+    the routed runner still carries on this repository (plan 0203 D1 step
+    3) — "" when `globs` is empty, which is the overwhelming majority of
+    dispatches (no rule, or a non-critical repository already refused by
+    `route_implementer` itself)."""
+    if not globs:
+        return ""
+    lines = ["", "## Model policy: paths this runner may not touch", "",
+             "This repository is `critical`, and this run's routed runner carries a "
+             "policy `change` deny on:", ""]
+    lines += [f"- `{g}`" for g in globs]
+    lines += ["", "This plan's declared `paths:` avoided those globs, which is why "
+              "dispatch was allowed — the deny itself still binds. Do not change "
+              "any file under them; the review and the owner's merge are what hold "
+              "this deny on a critical repository (ADR-0019 §1).", ""]
+    for r in rules:
+        lines.append(f"- {r['why']}")
+    return "\n".join(lines) + "\n"
+
+
+def change_hold_comment(name, rules, globs):
+    """The pull-request comment naming the same hold (plan 0203 D1 step 3),
+    posted once the marked pull request exists."""
+    lines = [f"Runner `{name}` carries a policy `change` deny on this repository "
+             f"for: {', '.join(f'`{g}`' for g in globs)}.", "",
+             "This plan's declared `paths:` avoided it, so dispatch was allowed — "
+             "the deny itself still binds. The review and this pull request's "
+             "merge are what hold it on a critical repository:"]
+    for r in rules:
+        lines.append(f"- {r['why']}")
+    return "\n".join(lines)
 
 
 # The child runs arbitrary shell, so this is an ALLOWLIST in the shape of
@@ -2201,7 +2345,8 @@ def run_implementer(worktree, prompt, cred, route, lease_id, log=None, tag=None)
 
 
 def _spawn_session(argv, env, worktree, prompt, cred, route, lease_id, log, tag,
-                   pass_fds=(), on_spawn=None, result_reader=None, denial_reader=None):
+                   pass_fds=(), on_spawn=None, result_reader=None, denial_reader=None,
+                   backend_reader=None):
     """The spawn, transcript and timeout half of `run_implementer`, unchanged:
     the argv and the environment arrive built. `result_reader` turns the
     transcript into `Session.result` (default `read_result_text`, Claude's
@@ -2280,8 +2425,14 @@ def _spawn_session(argv, env, worktree, prompt, cred, route, lease_id, log, tag,
     if shapes:
         warn(f"transcript {path} carried credential shapes {sorted(shapes)} — "
              "redacted on write")
+    backend = read_backend_error(text)
+    if backend is None and backend_reader is not None and rc != 0 and not timed_out:
+        # A writer harness's own failure record, and only when the session
+        # itself failed: an exit 0 is never a backend error whatever a record
+        # says, and a session this wrapper killed did not end on its last line.
+        backend = backend_reader(text)
     return Session(rc, timed_out, path, shapes, seconds, len(chunks),
-                   read_backend_error(text), read_auth_rejection(text),
+                   backend, read_auth_rejection(text),
                    (result_reader or read_result_text)(text),
                    tuple(denial_reader(text)) if denial_reader else ())
 
@@ -2345,6 +2496,52 @@ def read_codex_result(text):
     return text or "" if last is None else last
 
 
+# A usage, rate or quota limit, as a vendor's own failure message words it.
+_WRITER_LIMIT_RE = re.compile(r"usage limit|rate limit|quota", re.I)
+
+
+def read_codex_backend_error(text):
+    """`{status: 429, message}` when codex's `--json` JSONL ENDS on a failure
+    record whose message names a usage limit, else None.
+
+    The shape is measured, not designed. All four codex writer sessions that
+    failed a turn on this install by 2026-11-13 (lynceus 0046, eunomia 0040,
+    0179 and 0184) end on the same two records:
+
+        {"type": "error", "message": "You've hit your usage limit. ..."}
+        {"type": "turn.failed", "error": {"message": "You've hit your usage limit. ..."}}
+
+    Until this reader, `read_backend_error` saw no stream-json `result` record
+    in them, the stop read `no verified marked PR: ... (session exit 1)`, and
+    mopsus neither closed codex's gate nor requeued the plan.
+
+    Only the LAST record is read. Codex prints an `item.completed` item of type
+    `error` near the start of runs that go on to work ("Skill descriptions were
+    shortened..."), and that is not a failure.
+
+    Only a limit is read. No other `turn.failed` message has been recorded
+    here, so there is no evidence for what one means, and a status invented
+    for it would have mopsus requeue a failure nobody has seen. codex states no
+    HTTP status; 429 is what a usage limit is, and it is what mopsus's `quota`
+    rule reads. Redacted before it is cut, as `read_backend_error` does."""
+    last = None
+    for rec in _json_lines(text):
+        last = rec
+    if last is None:
+        return None
+    if last.get("type") == "turn.failed":
+        err = last.get("error")
+        msg = err.get("message") if isinstance(err, dict) else None
+    elif last.get("type") == "error":
+        msg = last.get("message")
+    else:
+        return None
+    if not isinstance(msg, str) or not _WRITER_LIMIT_RE.search(msg):
+        return None
+    msg = redact_transcript(msg)[0]
+    return {"status": 429, "message": " ".join(msg.split())[:BACKEND_MESSAGE_CHARS]}
+
+
 def read_antigravity_result_text(text):
     """The antigravity stream's `result` response, else the text itself."""
     rec = read_antigravity_result(text)
@@ -2385,6 +2582,14 @@ def read_muse_result(text):
 WRITER_RESULT_READERS = {"openai": read_codex_result,
                          "google": read_antigravity_result_text,
                          "muse": read_muse_result}
+
+# by Runner.family: a writer harness's own terminal failure, read into the
+# `backend_error` a Claude session's stream-json `result` record gives
+# (plan 0195 D3, done by hand 2026-11-13). Only codex: no antigravity or muse
+# writer session on this install has ended on an error record (seven
+# antigravity results, all `status: SUCCESS`; no muse writer has run), so
+# there is no real shape to read for either and none is invented.
+WRITER_BACKEND_READERS = {"openai": read_codex_backend_error}
 
 # by Runner.family: what that harness's own transcript says it was refused
 # doing (plan 0192). Only antigravity's headless mode auto-denies a tool and
@@ -2511,7 +2716,8 @@ def handle_plan_question(repo, plan_id, lease_id, branch, session, log=None):
                      transcript=transcript)
     emit("plan-question", repo, {
         "plan": plan_id, "question_id": qid, "section": q["section"],
-        "question": q["question"], "blocking": q["blocking"], "where": where})
+        "question": q["question"], "blocking": q["blocking"], "where": where,
+        "why": q["why"], "options": q["options"]})
     if log is not None:
         log.note("plan-question", question_id=qid, where=json.dumps(where))
     warn(f"{repo} {plan_id}: stopped on question {qid}; lease held")
@@ -3124,7 +3330,8 @@ def _run_writer(worktree, prompt, cred, route, lease_id, log, tag):
         session = _spawn_session(argv, writer_env(route), worktree, stdin_text,
                                  cred, route, lease_id, log, tag,
                                  result_reader=WRITER_RESULT_READERS.get(route.family),
-                                 denial_reader=WRITER_DENIAL_READERS.get(route.family))
+                                 denial_reader=WRITER_DENIAL_READERS.get(route.family),
+                                 backend_reader=WRITER_BACKEND_READERS.get(route.family))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     rc = session.exit_code
@@ -5219,6 +5426,26 @@ def _branched_after(wt, sha, oldest):
     return bool(base) and r.returncode == 0
 
 
+def _has_origin_main(wt, sha):
+    """Is origin/main, fetched now, already in the pull request's head? Then
+    merging it would bring nothing. Asked of what the merge session would
+    merge, not of the tip bin/fleet-watch recorded, so a commit that reached
+    main since that read is still merged. Anything git cannot answer, a failed
+    fetch included, is False, which leaves the merge to the session as
+    before."""
+    try:
+        f = subprocess.run(["git", "fetch", "origin", "main"], cwd=str(wt),
+                           capture_output=True, text=True, timeout=120)
+        if f.returncode != 0:
+            return False                  # nothing was fetched to ask about
+        r = subprocess.run(["git", "merge-base", "--is-ancestor", "FETCH_HEAD",
+                            str(sha)], cwd=str(wt), capture_output=True,
+                           text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
 def is_inherited_red(repo, failed, wt, sha):
     """D4: is every failure of this pull request main's own, on a base that was
     already red when the branch was cut?"""
@@ -5236,7 +5463,8 @@ def wait_out_inherited_red(repo, pr, sha, failed, wt, branch, cred, route,
                            lease_id, log, forge, mod, tag, sleep=None):
     """None when the red is not inherited (the caller runs its fix round as
     today); (False, reason) when the loop must stop; (True, "") when main has
-    been merged in and pushed, and the loop should go back to waiting for CI."""
+    been merged in and pushed, or was in the branch already, and the loop
+    should go back to waiting for CI."""
     if not is_inherited_red(repo, failed, wt, sha):
         return None
     sleep = sleep or _sleep
@@ -5270,6 +5498,14 @@ def wait_out_inherited_red(repo, pr, sha, failed, wt, branch, cred, route,
             break
         sleep(poll)
         waited += poll
+    if _has_origin_main(wt, sha):
+        # main turned green with nothing new for this branch: its red commit
+        # was re-run, and no fix landed. There is nothing to merge, so no
+        # session is spent finding that out and stopping on `nothing was
+        # pushed`. The loop reads this pull request's own CI again, which a
+        # re-run may have changed as well; a red still standing there is no
+        # longer inherited and gets the fix round.
+        return True, ""
     prompt = read_preamble() + "\n" + MERGE_MAIN_TEMPLATE.format(
         repo=repo, pr=pr, branch=branch, worktree=wt)
     try:
@@ -5499,13 +5735,43 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
             # paying for a review each time and reporting 'not converging' about
             # a session that pushed nothing.
             #
+            # WHY it pushed nothing comes first, in the first run's own words,
+            # so bin/mopsus files a fix round's stop under the class its cause
+            # has and not under "the session chose to push nothing". Until
+            # 2026-11-13 this branch read neither field: a fix round stopped by
+            # a usage limit and one stopped by a dead token both left the
+            # sentence below and no cause (tests/test_stop_scenarios.py measured
+            # it). Same order as the first run, and for its reason: a 401 is
+            # also a backend error, and the credential must claim it first.
+            #
+            # A rejected credential is worded exactly as the first run words
+            # it, because mopsus's CREDENTIAL_RULE is anchored at the start of
+            # the reason; the round follows the message. That class closes the
+            # credential gate, which is right here too: the token is as dead
+            # for the next dispatch as it was for this fix round.
+            if session.auth_error:
+                principal = getattr(cred, "principal", None)
+                return False, (f"{rejected_prefix(principal)}: "
+                               f"{session.auth_error} (fix round {n})"), rows
+            if session.backend_error:
+                # Always "after work began": a fix round exists only because a
+                # pull request does. mopsus never requeues that form.
+                be = session.backend_error
+                return False, (f"round {n}: fix session ended on a backend "
+                               f"error after work began: API {be['status']} "
+                               f"after {session.seconds}s — {be['message']}"), rows
             # The sentence up to "nothing was pushed" is PINNED: bin/mopsus's
             # CLASS_RULES matches it verbatim to classify work-exists-unverified
             # (tests/test_mopsus_classify.py). What follows is additive — the
             # failing test ids and the fleet-ci task id from THIS round's CI log,
             # when this was a CI-fix round — so mopsus's brief and a person on
             # the phone see which tests, not only that CI was red (plan 0069 D4).
+            # A session that died (a signal, a crash) is told apart from one
+            # that ran to the end and pushed nothing by its exit code, the way
+            # the first run's "no verified marked PR" stop already carries it.
             extra = ""
+            if session.exit_code not in (0, None):
+                extra += f" (session exit {session.exit_code})."
             last = rows[-1]
             if last.get("ci_test_ids"):
                 extra += f" Failing tests: {', '.join(last['ci_test_ids'])}."
@@ -7413,6 +7679,43 @@ def _workspace_with_retry(make, log=None, debug_path=None):
     raise last
 
 
+SAID_CHARS = 300
+
+
+def session_said(session):
+    """The free text of the session's own last message, redacted and cut to
+    one line for a page — or None when there is nothing to quote (plan 0253).
+
+    `session.result` IS the whole raw transcript, not a sentence, when the
+    result reader found no final-message record to pull out of it (a session
+    killed before it wrote one): every reader falls back to returning the text
+    it was given, unchanged. That case is told apart from a real final message
+    by redacting `result` and comparing it to the transcript this run already
+    wrote to disk — also redacted, by the same `redact_transcript` — rather
+    than by any guess about length or shape.
+
+    Redacted BEFORE the whitespace collapse and the cut, like
+    `read_backend_error`: a cut can split a credential so that neither half
+    matches a pattern, and redacting first forecloses that."""
+    if session is None:
+        return None
+    result = session.result or ""
+    if not result:
+        return None
+    clean, _ = redact_transcript(result)
+    try:
+        whole = Path(session.transcript).read_text(encoding="utf-8")
+    except OSError:
+        whole = None
+    if whole is not None and clean == whole:
+        return None
+    collapsed = " ".join(clean.split())
+    if not collapsed:
+        return None
+    return (collapsed if len(collapsed) <= SAID_CHARS
+            else collapsed[:SAID_CHARS - 1] + "…")
+
+
 def _stop(repo, plan_id, lease_id, reason, log=None, transcript=None, **extra):
     """Give up on this plan, and DO NOT release the lease.
 
@@ -7434,10 +7737,18 @@ def _stop(repo, plan_id, lease_id, reason, log=None, transcript=None, **extra):
     `log` and `transcript` are POINTERS, never the failure channel itself: the
     page is the channel, and a failure that only appends to a log is a failure
     nobody sees. Every page names the run log so the reason has somewhere to
-    send the reader."""
+    send the reader.
+
+    `said`, when passed in `extra` (plan 0253), rides beside `reason` in both
+    the event and the page, never inside it: `reason` is classified by
+    pattern (bin/mopsus), and free text from a session could match a class
+    nobody asked for."""
     detail = {"plan": plan_id, "lease": lease_id, "reason": reason}
     detail.update({k: v for k, v in extra.items() if v is not None})
     where = ""
+    said = extra.get("said")
+    if said:
+        where += f' Session said: "{said}"'
     if log is not None:
         detail["log"] = str(log.path)
         where += f" (log {log.path}"
@@ -7595,14 +7906,18 @@ def main(argv=None):
 
             try:
                 cred = resolve_credential(repo=repo)
+                declared_paths = declared_plan_paths(plan_text)
                 route = route_implementer(fm, cred, env=resolved_implementer_env(repo),
-                                         repo=repo)
+                                         repo=repo, declared_paths=declared_paths)
                 cred = serving_credential(cred, route)
+                change_rules, change_globs = implementer_change_hold(
+                    route.name, repo, route)
                 branch = lease_branch(lease_id)
                 set_run_context(repo, plan_id, plan_path, plan_text, branch,
                                 fm.get("zone") or os.environ.get("EUNOMIA_PLAN_ZONE"))
                 prompt = build_implementer_prompt(repo, plan_id, plan_path,
                                                   plan_text, wt, branch)
+                prompt += change_hold_note(change_rules, change_globs)
                 answer_cid = answer_comment_id()
                 answer_ref = None
                 answer_block = ""
@@ -7630,7 +7945,8 @@ def main(argv=None):
 
             log.note("routed", runner=route.name, credential=cred.kind,
                      initiator=cred.initiator, zone=fm.get("zone", "?"),
-                     branch=branch, prompt_chars=len(prompt))
+                     branch=branch, prompt_chars=len(prompt),
+                     change_hold=",".join(change_globs) or "-")
             session = None
             try:
                 if answer_ref is not None:
@@ -7730,9 +8046,20 @@ def main(argv=None):
                 return _stop(repo, plan_id, lease_id,
                              f"no verified marked PR: {why} "
                              f"(session exit {exit_code})", log,
-                             transcript=transcript)
+                             transcript=transcript, said=session_said(session))
 
             warn(f"{repo} {plan_id}: verified marked PR #{pr} on {branch}")
+            if change_globs:
+                # D1 step 3's other half: the prompt line above told the
+                # session; this tells the humans who hold the deny on a
+                # critical repository — the reviewers and the owner's merge
+                # (plan 0203 Boundaries) — once there is a pull request to
+                # tell them on.
+                try:
+                    post_comment(repo, pr, change_hold_comment(
+                        route.name, change_rules, change_globs))
+                except Exception as e:
+                    warn(f"change-hold notice not posted ({e.__class__.__name__})")
             refresh_test_lanes(repo, plan_id, pr, log)       # plan 0104 D3
             # The boundary has moved exactly one phase, and it is still the same
             # loud stop with the lease HELD: the PR is open and unreviewed, and

@@ -38,6 +38,17 @@ same identity and the same post-only-on-change rule:
   no tests marker  success, "not a lane pull request"
   a refused tests marker  no status
 
+Plan 0249 D1: a PR whose only tests marker is a changed file, every changed
+file a plain change under `tests/lane/` with none elsewhere, no `Tests-for:`
+line and no `Plan:` line — a hand-filed tests PR, not a lane — gets `success`,
+"not a lane: hand-filed tests PR, owner merge" too, so the owner can merge it
+without lifting the required check. Plan 0249 D2: an open PR whose
+`eunomia/meeting` stays `None` (absent) for longer than
+`FLEET_DEPS_MEETING_ABSENT_PAGE_H` (default 6h, 0 disables) pages the owner
+once per episode, naming the reason — except while the lane is waiting on its
+implementation PR to open, finish review, or be reached at all: that is never
+a fault. See docs/deps-status.md.
+
 Plan 0177 adds a third context, `eunomia/plan-lint`, under the same identity
 and the same post-only-on-change rule, on every open PR that adds or modifies
 a file under `plans/` (in ANY repository the watcher scans, not only
@@ -67,6 +78,9 @@ Config (env):
   FLEET_FORGEJO_URL     default http://forge.example:3000
   FLEET_DEPS_TOKEN_CMD  command printing mergebot's token
   FLEET_NTFY_URL        page channel (as fleet-watch notify)
+  FLEET_DEPS_MEETING_ABSENT_PAGE_H  hours an absent eunomia/meeting (D2) must
+                        persist, past waiting on the implementation, before
+                        it pages; default 6, 0 disables
 """
 import importlib.machinery
 import importlib.util
@@ -346,26 +360,50 @@ def _post(forge, repo, sha, state, desc, login, context=CONTEXT):
 _TESTS_FOR = re.compile(r"^Tests-for:", re.M)
 _LANE_REF = re.compile(r"agent/tests/([A-Za-z0-9][A-Za-z0-9._-]*)/")
 
+# Plan 0249 D1: a hand-filed tests PR — no lane marker but a changed file —
+# is not a defect, it is the owner's merge.
+HAND_FILED = "not a lane: hand-filed tests PR, owner merge"
+
+# Plan 0249 D2's reasons for a `None` result. `decide_meeting` is the only
+# place that produces them, so a page and a test can read the same words.
+REASON_FILES_UNREADABLE = "files could not be listed"
+REASON_NO_PLAN_ID = "tests marker without a plan id"
+REASON_NO_DOC = "no findings document at this head"
+REASON_IMPL_ELSEWHERE = "implementation open or merged at another head"
+REASON_NOT_RUN = "listed in not_run"
+# Waiting on the implementation PR to open, finish review or be reached at
+# all is never a fault; every other reason starts the page clock at once.
+WAITING_REASONS = (REASON_NO_DOC, REASON_IMPL_ELSEWHERE)
+
 
 def _tests_markers(forge, repo, pull):
-    """(has_marker, plan_id_or_None). The markers plan 0108 D1b reads: a branch
-    under `agent/tests/`, a `Tests-for:` line, a changed file under
-    `tests/lane/`. `(None, None)` when the files cannot be listed."""
+    """(has_marker, plan_id_or_None, hand_filed). The markers plan 0108 D1b
+    reads: a branch under `agent/tests/`, a `Tests-for:` line, a changed file
+    under `tests/lane/`. `hand_filed` is plan 0249 D1's shape: the ONLY
+    marker is a changed file, every changed file is a plain change under
+    `tests/lane/` with none elsewhere, and the body carries no `Plan:` line —
+    the two cases this plan exists for, eunomia#1551 and #1631, were both
+    shaped this way. `(None, None, False)` when the files cannot be listed."""
     ref = meet.lane_branch(pull)
     body = pull.get("body") or ""
     named = meet.header_fields(body).get("Tests-for") or []
     m = _LANE_REF.match(ref)
     plan = named[0] if len(named) == 1 else (m.group(1) if m else None)
     if ref.startswith("agent/tests/") or _TESTS_FOR.search(body):
-        return True, plan
+        return True, plan, False
     st, files = forge.list_pull_files(repo, pull.get("number"))
     if st != 200 or not isinstance(files, list):
-        return None, None
-    for f in files:
-        names = (f.get("filename"), f.get("previous_filename"))
-        if any(isinstance(n, str) and n.startswith(LANE_DIR) for n in names):
-            return True, plan
-    return False, None
+        return None, None, False
+    has = any(any(isinstance(n, str) and n.startswith(LANE_DIR)
+                  for n in (f.get("filename"), f.get("previous_filename")))
+              for f in files)
+    if not has:
+        return False, None, False
+    hand_filed = not _PLAN_LINE.search(body) and all(
+        not f.get("previous_filename")
+        and isinstance(f.get("filename"), str) and f["filename"].startswith(LANE_DIR)
+        for f in files)
+    return True, None, hand_filed
 
 
 def _documents(plan_id):
@@ -407,51 +445,166 @@ def _impl_merged_at(forge, repo, doc, cache):
 
 
 def _lane_result(docs, forge, repo, num, sha, cache):
-    """(state, description) or None (no status) for one lane PR."""
+    """((state, description) or None, reason). `reason` is only meaningful
+    when the first element is `None` — plan 0249 D2's cause for a lane with
+    no meeting result, one of `REASON_NO_DOC`, `REASON_IMPL_ELSEWHERE` or
+    `REASON_NOT_RUN`."""
+    reason = REASON_NO_DOC
     for doc in docs:
         entry = next((l for l in doc["lanes"] if l["pr"] == num and l["head_sha"] == sha), None)
         unread = next((x for x in doc["not_run"] if x["pr"] == num and x["head_sha"] == sha), None)
         if entry is None and unread is None:
             continue
         if not _impl_merged_at(forge, repo, doc, cache):
+            reason = REASON_IMPL_ELSEWHERE
             continue
         if entry is None:
-            return None
+            return None, REASON_NOT_RUN
         run = entry["run"]
         if run["outcome"] != "ran":
-            return "failure", f"meeting: lane {run['outcome']}"
+            return ("failure", f"meeting: lane {run['outcome']}"), None
         c = {}
         for t in entry["tests"]:
             c[t["outcome"]] = c.get(t["outcome"], 0) + 1
         if not entry["tests"]:
-            return "failure", "meeting: no tests recorded"
+            return ("failure", "meeting: no tests recorded"), None
         if set(c) == {"pass"}:
-            return "success", f"met: {c['pass']} passed"
-        return "failure", ("meeting: " + ", ".join(
+            return ("success", f"met: {c['pass']} passed"), None
+        return ("failure", ("meeting: " + ", ".join(
             f"{c[k]} {w}" for k, w in (("pass", "passed"), ("fail", "failed"),
                                        ("error", "errored"), ("skip", "skipped"))
-            if k in c))
-    return None
+            if k in c))), None
+    return None, reason
 
 
 def decide_meeting(forge, repo, pull, roles, plans, impl_cache):
-    """(state, description) or None. `plans` memoises each plan's documents."""
-    has, plan = _tests_markers(forge, repo, pull)
+    """((state, description) or None, reason, plan_id). `reason` is plan
+    0249 D2's cause for a `None` result, else `None`. `plan_id` is the
+    lane's plan when one was read — `None` for a PR with no lane marker at
+    all, or D1's hand-filed shape (neither is a lane, so D2 tracks neither).
+    `plans` memoises each plan's documents, alongside the first
+    unreadable/invalid one's path, since a later PR naming the same plan
+    this pass must see the same verdict."""
+    has, plan, hand_filed = _tests_markers(forge, repo, pull)
     if has is None:
-        return None
+        return None, REASON_FILES_UNREADABLE, None
     if not has:
-        return "success", NOT_LANE
-    if not plan or not _ID_OK.match(plan) or meet.lane_problem(pull, plan, roles):
-        return None
+        return ("success", NOT_LANE), None, None
+    if hand_filed:
+        return ("success", HAND_FILED), None, None
+    if not plan or not _ID_OK.match(plan):
+        return None, REASON_NO_PLAN_ID, None
+    problem = meet.lane_problem(pull, plan, roles)
+    if problem:
+        return None, f"lane refused: {problem}", plan
     if plan not in plans:
         docs, bad = _documents(plan)
         if docs is None:
             _log(f"{repo}: findings document unreadable or invalid: {bad}")
-        plans[plan] = docs
-    if plans[plan] is None:
+        plans[plan] = (docs, bad)
+    docs, bad = plans[plan]
+    if docs is None:
+        return None, f"findings document unreadable: {bad}", plan
+    result, reason = _lane_result(docs, forge, repo, pull["number"],
+                                  (pull.get("head") or {}).get("sha"), impl_cache)
+    return result, reason, plan
+
+
+# ------------------------------------------------------- meeting absence (D2)
+MEETING_ABSENT_PAGE_H_DEFAULT = 6
+
+
+def _meeting_absent_page_hours():
+    try:
+        return float(os.environ.get("FLEET_DEPS_MEETING_ABSENT_PAGE_H",
+                                     MEETING_ABSENT_PAGE_H_DEFAULT))
+    except ValueError:
+        return float(MEETING_ABSENT_PAGE_H_DEFAULT)
+
+
+def _fmt_time(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _meeting_seen_key(slug, num):
+    return f"{slug}--{num}--meeting-seen"
+
+
+def _meeting_since_key(slug, num, head12):
+    return f"{slug}--{num}--meeting-since-{head12}"
+
+
+def _meeting_sent_key(slug, num, head12):
+    return f"{slug}--{num}--meeting-{head12}"
+
+
+def _touch_marker(path):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError:
+        pass
+
+
+def _read_marker_time(path):
+    try:
+        return float(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
         return None
-    return _lane_result(plans[plan], forge, repo, pull["number"],
-                        (pull.get("head") or {}).get("sha"), impl_cache)
+
+
+def _write_marker_time(path, t):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(t), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _handle_meeting(repo, slug, num, sha, got_m, reason_m, plan_m, open_plan_ids, keep):
+    """Plan 0249 D2: the paging and marker bookkeeping around one pass's
+    `decide_meeting()` result for one PR. `keep` is the repository's set for
+    `_clear_stale`, shared with `eunomia/deps` and `eunomia/plan-lint`'s own
+    markers, since all three live under `deps-notified/` keyed by the same
+    `slug`.
+
+    A non-lane PR (`got_m` truthy with `plan_m` None — `NOT_LANE` or D1's
+    `HAND_FILED`) needs none of this: there is no implementation to wait on
+    and no lane to page about."""
+    if got_m is not None and plan_m is None:
+        return
+    seen_path = _marker(_meeting_seen_key(slug, num))
+    seen_exists = seen_path.exists()
+    if got_m is not None:
+        # A real result from `_lane_result`: the implementation was reached
+        # (merged at the document's head), whatever the verdict.
+        if not seen_exists:
+            _touch_marker(seen_path)
+            seen_exists = True
+        if seen_exists:
+            keep.add(seen_path.name)
+        return
+    impl_open = plan_m is not None and plan_m in open_plan_ids
+    if impl_open and not seen_exists:
+        _touch_marker(seen_path)
+        seen_exists = True
+    if seen_exists:
+        keep.add(seen_path.name)
+    if reason_m in WAITING_REASONS and (impl_open or not seen_exists):
+        return                                  # waiting on the implementation: never a fault
+    head12 = (sha or "")[:12]
+    since_path = _marker(_meeting_since_key(slug, num, head12))
+    sent_key = _meeting_sent_key(slug, num, head12)
+    since_t = _read_marker_time(since_path)
+    if since_t is None:
+        since_t = time.time()
+        _write_marker_time(since_path, since_t)
+    keep.add(since_path.name)
+    keep.add(_marker(sent_key).name)
+    hours = _meeting_absent_page_hours()
+    if hours > 0 and (time.time() - since_t) >= hours * 3600:
+        _page_once(sent_key, "eunomia/meeting absent",
+                   f"{repo}#{num}: {reason_m}, since {_fmt_time(since_t)}")
 
 
 # ----------------------------------------------------------------- plan-lint
@@ -682,6 +835,12 @@ def once():
         index = []
         roles = lib.agent_roles()
         plans, impl_cache = {}, {}
+        # D2: whether an implementation PR for plan `id` is open right now —
+        # read once per repository from the listing this pass already has,
+        # never a second forge read (Boundaries).
+        open_plan_ids = {pid.strip() for p in prs
+                        if (p.get("base") or {}).get("ref") == "main"
+                        for pid in _PLAN_LINE.findall(p.get("body") or "")}
         for pr in prs:
             if (pr.get("base") or {}).get("ref") != "main":
                 continue
@@ -696,9 +855,11 @@ def once():
                 _page_once(key, "eunomia/deps pending",
                            f"{repo}#{num}: {desc}")
             _post(forge, repo, sha, state, desc, login)
-            got_m = decide_meeting(forge, repo, pr, roles, plans, impl_cache)
+            got_m, reason_m, plan_m = decide_meeting(forge, repo, pr, roles, plans, impl_cache)
             if got_m:
                 _post(forge, repo, sha, got_m[0], got_m[1], login, MEETING_CONTEXT)
+            if complete:
+                _handle_meeting(repo, slug, num, sha, got_m, reason_m, plan_m, open_plan_ids, keep)
             got_l = decide_plan_lint(forge, repo, pr)
             if got_l:
                 lstate, ldesc = got_l
@@ -713,6 +874,11 @@ def once():
             keep.add(_marker(key).name)
             _page_once(key, "eunomia/deps pending",
                        f"{repo}: cannot list every open PR")
+            # The listing that would say whether an implementation PR is
+            # open may itself be the part that is missing — never restart
+            # the D2 clock on a flaky listing (Boundaries).
+            for m in _markers_dir().glob(f"{slug}--*--meeting*.pending"):
+                keep.add(m.name)
         _clear_stale(slug, keep)
     return 0
 

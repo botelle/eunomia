@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from declared_text import declared_text  # noqa: E402  (tests/lane/declared_text.py)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FLEET_RELEASE = REPO_ROOT / "bin" / "fleet-release"
 FLEET_WATCH = REPO_ROOT / "bin" / "fleet-watch"
@@ -236,9 +239,9 @@ def test_spec_and_docs_declare_sixth_exception_and_release_flags() -> None:
     assert "--expect-orphaned" in spec_text
     assert "--reason" in spec_text
 
-    declared_text = (REPO_ROOT / "docs" / "declared-behaviour.md").read_text(encoding="utf-8")
-    assert "--expect-orphaned" in declared_text
-    assert "--reason" in declared_text
+    declared = declared_text(REPO_ROOT)
+    assert "--expect-orphaned" in declared
+    assert "--reason" in declared
 
     adr_text = (
         REPO_ROOT / "docs" / "adr" / "0029-a-finished-dispatch-releases-its-lease.md"

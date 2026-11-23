@@ -6,6 +6,7 @@ real schema; only the forge is replaced.
 import importlib.machinery
 import importlib.util
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ IMPL_HEAD = "a" * 40
 LANE_HEAD = "c" * 40
 LANE_PR, IMPL_PR = 8, 7
 CTX = deps.MEETING_CONTEXT
+SLUG = REPO.replace("/", "-")
 
 
 def lane_pull(number=LANE_PR, sha=LANE_HEAD, user="implbot", plan=PLAN, body=None):
@@ -69,19 +71,26 @@ class FakeForge:
         self.login = "mergebot"
         self.prs = []
         self.files = {}
+        self.renamed = {}      # n -> {filename: previous_filename}
         self.impl = {"number": IMPL_PR, "merged": True, "head": {"sha": IMPL_HEAD}}
         self.impl_reads = 0
         self.statuses = {}
         self.posts = []
+        self.list_ok = True
 
     def get_user(self):
         return 200, {"login": self.login}
 
     def list_pulls(self, repo, state="all", page=1, limit=50, sort=None):
+        if not self.list_ok:
+            return 500, None
         return 200, (list(self.prs) if page == 1 else [])
 
     def list_pull_files(self, repo, n, page_cap=20, limit=50):
-        return 200, [{"filename": f} for f in self.files.get(n, [])]
+        renamed = self.renamed.get(n, {})
+        return 200, [dict({"filename": f}, **({"previous_filename": renamed[f]}
+                                              if f in renamed else {}))
+                    for f in self.files.get(n, [])]
 
     def get_pull(self, repo, n):
         self.impl_reads += 1
@@ -110,8 +119,10 @@ def env(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(deps.watch, "_forge", lambda token: fake)
     monkeypatch.setattr(deps, "_token", lambda: ("tok", ""))
     monkeypatch.setattr(deps.watch, "conf_repos", lambda: ([REPO], [REPO]))
-    monkeypatch.setattr(deps.watch, "notify", lambda *a, **k: True)
-    fake.tmp, fake.out = tmp_path, capsys
+    pages = []
+    monkeypatch.setattr(deps.watch, "notify",
+                        lambda title, body, label=None: pages.append((title, body)) or True)
+    fake.tmp, fake.out, fake.pages = tmp_path, capsys, pages
     return fake
 
 
@@ -212,11 +223,77 @@ def test_no_tests_marker_is_success(env):
 
 
 def test_changed_file_under_tests_lane_is_a_marker(env):
-    env.prs = [{"number": 3, "body": "docs", "user": {"login": "x"}, "base": {"ref": "main"},
-                "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    # eunomia#1551 and #1631's shape: implbot, a non-lane branch, only
+    # tests/lane/ files, no Tests-for and no Plan line — D1's hand-filed
+    # tests PR, not a lane.
+    env.prs = [{"number": 3, "body": "docs", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    env.files[3] = ["tests/lane/test_a.py"]
+    run(env)
+    assert meeting(env, "9" * 40) == ("success", deps.HAND_FILED)
+
+
+def test_hand_filed_does_not_apply_to_a_file_outside_the_lane(env):
+    env.prs = [{"number": 3, "body": "docs", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    env.files[3] = ["tests/lane/test_a.py", "bin/x"]
+    run(env)
+    assert meeting(env, "9" * 40) is None
+
+
+def test_hand_filed_does_not_apply_to_a_rename_into_the_lane(env):
+    env.prs = [{"number": 3, "body": "docs", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    env.files[3] = ["tests/lane/test_a.py"]
+    env.renamed = {3: {"tests/lane/test_a.py": "bin/old.py"}}
+    run(env)
+    assert meeting(env, "9" * 40) is None
+
+
+def test_hand_filed_does_not_apply_to_an_agent_tests_branch(env):
+    env.prs = [{"number": 3, "body": "docs", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": f"agent/tests/{PLAN}/r"}}]
     env.files[3] = ["tests/lane/test_a.py"]
     run(env)
     assert meeting(env, "9" * 40) is None
+
+
+def test_hand_filed_does_not_apply_to_a_tests_for_line(env):
+    env.prs = [{"number": 3, "body": f"Tests-for: {PLAN}\n", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    env.files[3] = ["tests/lane/test_a.py"]
+    run(env)
+    assert meeting(env, "9" * 40) is None
+
+
+def test_hand_filed_does_not_apply_to_a_plan_line(env):
+    env.prs = [{"number": 3, "body": f"Plan: {PLAN}\n", "user": {"login": "implbot"},
+                "base": {"ref": "main"}, "head": {"sha": "9" * 40, "ref": "feat/x"}}]
+    env.files[3] = ["tests/lane/test_a.py"]
+    run(env)
+    assert meeting(env, "9" * 40) is None
+
+
+def test_h1_tests_for_added_at_same_head_is_refused_not_reposted(env):
+    """rev2bot's H1 sequence (eunomia#1634): the D1 PR gets D1's `success`; its
+    body then gains `Tests-for: <id>` at the same head. `decide_meeting()`
+    now returns `None` with `lane refused: ...`, and nothing is posted — a
+    status outlives a body edit at the same head, which is exactly why
+    fleet-merge's `t5 meeting` (D1b) must not accept this `success`."""
+    head = "9" * 40
+    pr = {"number": 3, "body": "docs", "user": {"login": "implbot"}, "base": {"ref": "main"},
+          "head": {"sha": head, "ref": "feat/x"}}
+    env.prs = [pr]
+    env.files[3] = ["tests/lane/test_a.py"]
+    run(env)
+    assert meeting(env, head) == ("success", deps.HAND_FILED)
+    pr["body"] = f"Tests-for: {PLAN}\n"
+    result, reason, plan = deps.decide_meeting(env, REPO, pr, deps.lib.agent_roles(), {}, {})
+    assert result is None and reason.startswith("lane refused:") and plan == PLAN
+    posts_before = len(env.posts)
+    run(env)
+    assert len(env.posts) == posts_before
+    assert meeting(env, head) == ("success", deps.HAND_FILED)
 
 
 def test_unreadable_document_posts_nothing_and_logs_once(env):
@@ -244,3 +321,212 @@ def test_implementation_is_read_once_per_pass(env):
     put(env, doc())
     run(env)
     assert env.impl_reads == 1
+
+
+# ------------------------------------------------------- meeting absence (D2)
+
+def _since_path(env, num=LANE_PR, head=LANE_HEAD, slug=SLUG):
+    return env.tmp / "deps-notified" / f"{slug}--{num}--meeting-since-{head[:12]}.pending"
+
+
+def _sent_path(env, num=LANE_PR, head=LANE_HEAD, slug=SLUG):
+    return env.tmp / "deps-notified" / f"{slug}--{num}--meeting-{head[:12]}.pending"
+
+
+def _seen_path(env, num=LANE_PR, slug=SLUG):
+    return env.tmp / "deps-notified" / f"{slug}--{num}--meeting-seen.pending"
+
+
+def _backdate(path, hours):
+    t = float(path.read_text(encoding="utf-8")) - hours * 3600
+    path.write_text(str(t), encoding="utf-8")
+
+
+def corrupt_doc(env):
+    """A findings document that exists but fails to parse — a non-waiting
+    `None` reason (`findings document unreadable`), useful whenever a test
+    only needs *some* non-waiting reason to drive the since/sent markers."""
+    p = put(env, doc())
+    p.write_text("{not json")
+    return p
+
+
+def test_meeting_absent_pages_once_past_the_threshold(env):
+    env.prs = [lane_pull()]
+    corrupt_doc(env)
+    run(env)
+    assert env.pages == []
+    since = _since_path(env)
+    assert since.exists()
+    _backdate(since, 7)
+    run(env)
+    assert len(env.pages) == 1
+    title, body = env.pages[0]
+    assert title == "eunomia/meeting absent"
+    assert f"{REPO}#{LANE_PR}" in body and "findings document unreadable" in body
+
+
+def test_meeting_absent_two_passes_already_past_threshold_pages_once(env):
+    env.prs = [lane_pull()]
+    corrupt_doc(env)
+    since = _since_path(env)
+    since.parent.mkdir(parents=True, exist_ok=True)
+    since.write_text(str(time.time() - 7 * 3600), encoding="utf-8")
+    run(env)
+    assert len(env.pages) == 1
+    run(env)
+    assert len(env.pages) == 1
+
+
+def test_meeting_absent_new_head_pages_again(env):
+    env.prs = [lane_pull()]
+    corrupt_doc(env)
+    run(env)
+    _backdate(_since_path(env), 7)
+    run(env)
+    assert len(env.pages) == 1
+    new_head = "d" * 40
+    env.prs = [lane_pull(sha=new_head)]
+    run(env)
+    assert len(env.pages) == 1          # a fresh episode: not yet past threshold
+    _backdate(_since_path(env, head=new_head), 7)
+    run(env)
+    assert len(env.pages) == 2
+
+
+def test_meeting_absent_then_a_status_clears_both_markers(env):
+    env.prs = [lane_pull()]
+    p = corrupt_doc(env)
+    run(env)
+    _backdate(_since_path(env), 7)
+    run(env)
+    assert len(env.pages) == 1
+    since, sent = _since_path(env), _sent_path(env)
+    assert since.exists() and sent.exists()
+    p.write_text(json.dumps(doc()))
+    run(env)
+    assert meeting(env) == ("success", "met: 1 passed")
+    assert not since.exists() and not sent.exists()
+
+
+def test_meeting_absent_threshold_zero_disables_paging(env, monkeypatch):
+    monkeypatch.setenv("FLEET_DEPS_MEETING_ABSENT_PAGE_H", "0")
+    env.prs = [lane_pull()]
+    corrupt_doc(env)
+    run(env)
+    _backdate(_since_path(env), 1000)
+    run(env)
+    assert env.pages == []
+
+
+def test_lane_refused_pages_past_threshold(env):
+    env.prs = [lane_pull(user="someone-else")]
+    put(env, doc())
+    run(env)
+    assert env.pages == []
+    since = _since_path(env)
+    assert since.exists()
+    _backdate(since, 7)
+    run(env)
+    assert len(env.pages) == 1
+    assert "lane refused" in env.pages[0][1]
+
+
+def test_tests_marker_without_a_plan_id_pages_past_threshold(env):
+    env.prs = [lane_pull(body="Tests-for: \nrunner: r\n")]
+    run(env)
+    assert env.pages == []
+    since = _since_path(env)
+    assert since.exists()
+    _backdate(since, 7)
+    run(env)
+    assert len(env.pages) == 1
+    assert deps.REASON_NO_PLAN_ID in env.pages[0][1]
+
+
+def impl_pull(sha="e" * 40, plan=PLAN, body=None):
+    body = f"Plan: {plan}\n" if body is None else body
+    return {"number": IMPL_PR, "body": body, "user": {"login": "implbot"},
+            "base": {"ref": "main"}, "head": {"sha": sha, "ref": "feat/impl"}}
+
+
+def test_waiting_for_an_open_implementation_never_pages(env):
+    env.prs = [lane_pull(), impl_pull()]
+    run(env)
+    assert env.pages == [] and not _since_path(env).exists()
+    run(env)
+    assert env.pages == [] and not _since_path(env).exists()
+
+
+def test_waiting_plan_line_outside_the_bodys_first_block_still_counts(env):
+    body = "Some summary text here.\n\nPlan: " + PLAN + "\n"
+    env.prs = [lane_pull(), impl_pull(body=body)]
+    run(env)
+    assert env.pages == [] and not _since_path(env).exists()
+
+
+def test_waiting_before_the_implementation_pr_opens_never_pages(env):
+    env.prs = [lane_pull()]
+    run(env)
+    assert env.pages == [] and not _since_path(env).exists()
+    run(env)
+    assert env.pages == [] and not _since_path(env).exists()
+
+
+def test_seen_marker_then_implementation_leaving_pages_from_that_pass(env):
+    env.prs = [lane_pull(), impl_pull()]
+    run(env)
+    seen = _seen_path(env)
+    assert seen.exists()
+    assert not _since_path(env).exists()
+    env.prs = [lane_pull()]               # the implementation PR leaves the listing
+    run(env)
+    since = _since_path(env)
+    assert since.exists() and env.pages == []
+    _backdate(since, 7)
+    run(env)
+    assert len(env.pages) == 1
+
+
+def test_seen_marker_survives_a_status_then_pages_at_a_new_head(env):
+    env.prs = [lane_pull()]
+    put(env, doc())
+    run(env)
+    assert meeting(env) == ("success", "met: 1 passed")
+    seen = _seen_path(env)
+    assert seen.exists()
+    new_head = "d" * 40
+    env.prs = [lane_pull(sha=new_head)]
+    run(env)
+    assert seen.exists()
+    since = _since_path(env, head=new_head)
+    assert since.exists() and env.pages == []
+    _backdate(since, 7)
+    run(env)
+    assert len(env.pages) == 1
+
+
+def test_lane_pr_closing_removes_the_seen_marker(env):
+    env.prs = [lane_pull()]
+    put(env, doc())
+    run(env)
+    seen = _seen_path(env)
+    assert seen.exists()
+    env.prs = []
+    run(env)
+    assert not seen.exists()
+
+
+def test_incomplete_listing_sends_no_meeting_page_and_keeps_the_since_marker(env):
+    env.prs = [lane_pull()]
+    corrupt_doc(env)
+    run(env)
+    since = _since_path(env)
+    _backdate(since, 7)
+    env.list_ok = False
+    run(env)
+    assert all(title != "eunomia/meeting absent" for title, _ in env.pages)
+    assert since.exists()
+    env.list_ok = True
+    run(env)
+    assert any(title == "eunomia/meeting absent" for title, _ in env.pages)
