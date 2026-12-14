@@ -92,7 +92,7 @@ def open_window(fc, days=1, opened_ago=0):
 def seed_spend(fc, usd, repo="operator/other", pr=99, when=None, window_id=None):
     con = fc._connect()
     sid = fc._insert(con, "credit_spend", window_id=window_id, repo=repo, pr=pr, model=FABLE,
-                     usd=usd, session_id="seed")
+                     usd=usd, session_id=f"seed-{time.time_ns()}")
     if when is not None:
         con.execute("UPDATE credit_spend SET created_at=? WHERE id=?", (when, sid))
     con.close()

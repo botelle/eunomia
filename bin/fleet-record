@@ -20,6 +20,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
@@ -138,6 +140,36 @@ def page(title, body):
               file=sys.stderr)
 
 
+def heartbeat(ok, why=""):
+    """Tell the outage monitor how this `once` pass went (never raises).
+
+    The push URL is read from the file named by FLEET_RECORD_HEARTBEAT_URL_FILE,
+    never from the environment or argv, because it carries the monitor's push
+    token; it is never logged. Unset: no heartbeat. `up` only after a clean pass
+    over every enrolled repository; anything else is `down` with the reason, and
+    a pass that never reaches here (a stopped unit) is caught by the monitor's
+    missed-heartbeat timeout."""
+    name = _env("FLEET_RECORD_HEARTBEAT_URL_FILE")
+    if not name:
+        return
+    try:
+        url = Path(os.path.expanduser(name)).read_text().strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("not an http(s) URL")
+        # A URL copied from Kuma's UI carries `?status=up&msg=OK&ping=`; keep
+        # only scheme/host/path so this pass's status is the only one sent.
+        parts = urllib.parse.urlsplit(url)
+        q = {"status": "up" if ok else "down", "msg": "ok" if ok else why[:200]}
+        target = urllib.parse.urlunsplit(parts._replace(
+            query=urllib.parse.urlencode(q), fragment=""))
+        # No proxy: the URL carries the push token and goes only to the monitor.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(target, timeout=15):
+            pass
+    except Exception as e:
+        print(f"fleet-record: HEARTBEAT(failed) ({e.__class__.__name__})", file=sys.stderr)
+
+
 def recorder_rev():
     r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                        capture_output=True, text=True)
@@ -151,22 +183,49 @@ def recorder_rev():
 _GREETING = re.compile(r"Hi there, ([^!\s]+)!")
 
 
+def ssh_target(url):
+    """(user, host, port) of an ssh remote URL, in either the
+    `ssh://[user@]host[:port]/path` or the scp `[user@]host:path` form. Raises
+    Identity for anything that is not ssh: a push that does not go over ssh has
+    no key-chosen account to certify."""
+    if "://" in url:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "ssh" or not u.hostname:
+            raise Identity(f"remote {url!r} is not an ssh URL; the recorder only "
+                           "pushes over ssh, where the greeting names the account")
+        try:
+            port = u.port
+        except ValueError:
+            raise Identity(f"remote {url!r} has an unreadable port")
+        return u.username, u.hostname, port
+    m = re.match(r"^(?:([^@/:]+)@)?([^@/:]+):(?!//)", url)
+    if not m:
+        raise Identity(f"remote {url!r} is not an ssh URL; the recorder only "
+                       "pushes over ssh, where the greeting names the account")
+    return m.group(1), m.group(2), None
+
+
 def check_ssh_identity():
     """Require the forge's ssh greeting to name the recorder account. The key,
-    chosen by the ssh alias, picks the account; this proves which one it picked.
-    There is no fallback to another key or remote."""
-    host, want = ssh_host(), recorder_account()
+    chosen by the ssh host in the remote URL, picks the account; this proves
+    which one it picked, by greeting that same user, host and port the push
+    goes to. There is no fallback to another key or remote."""
+    user, host, port = ssh_target(remote_url())
+    dest = f"{user}@{host}" if user else host
+    want = recorder_account()
+    cmd = ["ssh", "-T", "-o", "BatchMode=yes"]
+    if port:
+        cmd += ["-p", str(port)]
     try:
-        r = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", host],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run([*cmd, dest], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise Identity(f"ssh -T {host} could not run ({e.__class__.__name__})")
+        raise Identity(f"ssh -T {dest} could not run ({e.__class__.__name__})")
     m = _GREETING.search(r.stdout + "\n" + r.stderr)
     if r.returncode != 0 or not m:
-        raise Identity(f"ssh -T {host} gave no greeting (exit {r.returncode}); "
+        raise Identity(f"ssh -T {dest} gave no greeting (exit {r.returncode}); "
                        f"expected {want!r}")
     if m.group(1) != want:
-        raise Identity(f"ssh -T {host} greeted {m.group(1)!r}, expected {want!r}")
+        raise Identity(f"ssh -T {dest} greeted {m.group(1)!r}, expected {want!r}")
 
 
 def make_forge():
@@ -265,6 +324,21 @@ def _login(u):
     return (u or {}).get("login") or ""
 
 
+def _merged_by(forge, repo, pr):
+    """Login that merged `pr`. Forgejo's pulls LIST answers `merged_by: null`
+    for every merged PR; only the single-PR read fills it in (measured
+    2026-12-04, operator/evalrig#95: list null, GET /pulls/95 "operator"). So
+    a list item without it is read again, and an unreadable read is a
+    ReadError, never an empty merger."""
+    login = _login(pr.get("merged_by"))
+    if login:
+        return login
+    status, full = forge.get_pull(repo, pr["number"])
+    if status != 200 or not isinstance(full, dict):
+        raise ReadError(f"{repo}#{pr['number']} read answered {status}")
+    return _login(full.get("merged_by"))
+
+
 def _history(forge, repo, sha, limit=100):
     status, body = forge.list_commits(repo, sha=sha, limit=limit)
     if status != 200 or not isinstance(body, list):
@@ -299,7 +373,7 @@ def _merger_of(forge, repo, sha, before=None):
             if before and _parse_ts(pr["merged_at"]) > before:
                 continue
             if _carries(forge, repo, pr, sha):
-                return _login(pr.get("merged_by")) or None
+                return _merged_by(forge, repo, pr) or None
     if pages.outcome != fleetforge.EXHAUSTED:
         raise ReadError(f"{repo} pulls scan for {sha[:8]} ended {pages.outcome}")
     return None
@@ -451,7 +525,7 @@ def build_record(forge, repo, pr, source_for, rev):
         "schema": 1, "repo": repo, "pr": n, "title": pr.get("title") or "",
         "base_ref": pr["base"]["ref"], "head_sha": pr["head"]["sha"],
         "merge_sha": pr["merge_commit_sha"], "merged_at": pr["merged_at"],
-        "merged_by": _login(pr.get("merged_by")), "author": _login(pr.get("user")),
+        "merged_by": _merged_by(forge, repo, pr), "author": _login(pr.get("user")),
         "files": files, "plan": plan_section(forge, repo, pr),
         "reviews": review_section(forge, repo, n),
         "statuses": status_section(forge, repo, pr["head"]["sha"]),
@@ -466,25 +540,51 @@ def build_record(forge, repo, pr, source_for, rev):
 # -------------------------------------------------------------------- storage
 def git(*args, check=False):
     env = dict(os.environ)
+    # the push runs the same `ssh` from PATH that the greeting check ran
+    env.pop("GIT_SSH", None)
+    env.pop("GIT_SSH_COMMAND", None)
     name = recorder_account()
     env.update({"GIT_AUTHOR_NAME": name, "GIT_COMMITTER_NAME": name,
                 "GIT_AUTHOR_EMAIL": f"{name}@example.org",
                 "GIT_COMMITTER_EMAIL": f"{name}@example.org"})
-    r = subprocess.run(["git", "-C", str(clone_dir()), "-c", "commit.gpgsign=false", *args],
+    r = subprocess.run(["git", "-C", str(clone_dir()), "-c", "commit.gpgsign=false",
+                        "-c", "core.sshCommand=ssh", *args],
                        capture_output=True, text=True, env=env)
     if check and r.returncode != 0:
         raise ReadError(f"git {args[0]} failed: {r.stderr.strip()[:200]}")
     return r
 
 
+def _push_url():
+    r = git("remote", "get-url", "--push", "origin")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _point_origin():
+    """Make the clone push to the URL the identity check greeted. `get-url
+    --push` expands insteadOf and pushInsteadOf, so a rewrite shows here; one
+    that survives a `set-url` is in force and refuses."""
+    want = remote_url()
+    if _push_url() != want:
+        git("remote", "set-url", "origin", want, check=True)
+        got = _push_url()
+        if got != want:
+            raise Identity(f"the clone pushes to {got!r}, not the configured "
+                           f"remote {want!r}; a URL rewrite is in force")
+
+
 def sync_clone():
     d = clone_dir()
     if not (d / ".git").exists():
         d.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["git", "clone", "-q", remote_url(), str(d)],
-                           capture_output=True, text=True)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_SSH", "GIT_SSH_COMMAND")}
+        r = subprocess.run(["git", "-c", "core.sshCommand=ssh", "clone", "-q",
+                            remote_url(), str(d)],
+                           capture_output=True, text=True, env=env)
         if r.returncode != 0:
             raise ReadError(f"clone failed: {r.stderr.strip()[:200]}")
+    _point_origin()
     git("fetch", "-q", "origin", "main", check=True)
     git("checkout", "-q", "-B", "main", "origin/main", check=True)
     git("clean", "-fdq", check=True)
@@ -575,7 +675,8 @@ def _announce(pushed):
             log(f"recorded {p}")
 
 
-def cmd_once(forge):
+def cmd_once(forge, skipped=None, why=None):
+    why = [] if why is None else why
     schema, rev = load_schema(), recorder_rev()
     sync_clone()
     out = {}
@@ -583,17 +684,26 @@ def cmd_once(forge):
         marker = upstream_text(f"backfill/{repo}.json")
         if marker is None:
             log(f"skipping {repo}: no backfill file (run `fleet-record backfill`)")
+            if skipped is not None:
+                skipped.append(repo)
             continue
-        collect(forge, repo, _parse_ts(json.loads(marker)["ran_at"]),
-                _observed_or_late, schema, rev, out)
+        if not collect(forge, repo, _parse_ts(json.loads(marker)["ran_at"]),
+                       _observed_or_late, schema, rev, out):
+            why.append(f"{repo} not fully recorded (unreadable or invalid record)")
     failed = False
     if out:
         pushed = commit_and_push(out, f"records: {len(out)} merge(s)")
         if pushed is None:
             failed = True
+            why.append("push to recordstore rejected after retry")
         else:
             _announce(pushed)
-    return 1 if (failed or cmd_publish(forge) != 0) else 0
+    # a rejected record push skips publish, as before #1776: publish pushes to
+    # the same repository and would only page the same rejection twice.
+    if not failed and cmd_publish(forge) != 0:
+        failed = True
+        why.append("publish: spool file refused or push rejected")
+    return 1 if failed else 0
 
 
 def cmd_backfill(forge, since):
@@ -617,11 +727,17 @@ def cmd_backfill(forge, since):
 
 
 def _reject(base, f, rel):
-    """Move a refused spool file under rejected/, keeping its path, so the next
-    pass neither re-reads it nor pages for it again."""
+    """Move a refused spool file under rejected/, keeping its path (with `.<n>`
+    added when that path is taken), so the next pass neither re-reads it nor
+    pages for it again. Never replaces a file. Returns the path it used."""
     dest = base / REJECTED / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
+    n = 0
+    while dest.exists() or dest.is_symlink():
+        n += 1
+        dest = base / REJECTED / f"{rel}.{n}"
     os.replace(f, dest)
+    return dest
 
 
 def cmd_publish(forge=None):
@@ -637,16 +753,16 @@ def cmd_publish(forge=None):
             continue
         if (f.is_symlink() or ".." in rel.split("/")
                 or not rel.startswith(PUBLISH_PREFIXES)):
+            dest = _reject(base, f, rel)
             page("fleet-record: spool path refused",
                  f"{rel}: only reports/** and protection/** may be published; "
-                 f"moved to {REJECTED}/")
-            _reject(base, f, rel)
+                 f"moved to {dest.relative_to(base).as_posix()}")
             bad = True
         elif upstream_has(rel):
+            dest = _reject(base, f, rel)
             page("fleet-record: spool path refused",
                  f"{rel}: already in recordstore, never overwritten; "
-                 f"moved to {REJECTED}/")
-            _reject(base, f, rel)
+                 f"moved to {dest.relative_to(base).as_posix()}")
             bad = True
         else:
             files[rel] = f.read_text()
@@ -677,22 +793,48 @@ def main(argv=None):
             print(f"fleet-record: {conf} is missing, unreadable or lists no "
                   "repositories; refusing to run (it does not fall back to "
                   "this checkout's config/repos.conf)", file=sys.stderr)
+            if args.cmd == "once":
+                heartbeat(False, "pinned repository list unreadable")
             return 1
+    if args.cmd == "once":
+        skipped, why = [], []
+        try:
+            rc = _run(args, skipped, why)
+        except Exception as e:
+            heartbeat(False, f"crashed: {e.__class__.__name__}")
+            raise
+        if skipped:
+            why.append(f"{len(skipped)} repo(s) not recorded, no backfill file: "
+                       + ", ".join(skipped[:5]))
+        heartbeat(rc == 0 and not why, "; ".join(why) or f"exit {rc}")
+        return rc
+    return _run(args)
+
+
+def _run(args, skipped=None, why=None):
+    why = [] if why is None else why
     try:
         forge = make_forge()
     except Identity as e:
         page("fleet-record: identity check failed", str(e))
         print(f"fleet-record: identity check failed: {e}", file=sys.stderr)
+        why.append("identity check failed")
         return 1
     try:
         if args.cmd == "once":
-            return cmd_once(forge)
+            return cmd_once(forge, skipped, why)
         if args.cmd == "backfill":
             return cmd_backfill(forge, args.since)
         return cmd_publish(forge)
+    except Identity as e:
+        page("fleet-record: identity check failed", str(e))
+        print(f"fleet-record: identity check failed: {e}", file=sys.stderr)
+        why.append("identity check failed")
+        return 1
     except ReadError as e:
         page("fleet-record: cannot read repository", str(e))
         print(f"fleet-record: {e}", file=sys.stderr)
+        why.append("cannot read a repository")
         return 1
 
 

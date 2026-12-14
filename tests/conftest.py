@@ -87,6 +87,7 @@ import importlib.machinery
 import os
 import signal
 import sys
+import tempfile
 import urllib.request
 
 import pytest
@@ -195,6 +196,16 @@ def _no_reviewer_roots(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_owner_channel_plist(monkeypatch):
+    """Keep `bin/ownerchannel.py` off the real installed watcher plist (plan
+    0265). A suite run with `pytest -s` at a terminal on opshost has a real
+    terminal on stdin and a real plist in the default place, and
+    `_require_owner`'s callers would read it. A test of `adopt()` itself
+    points the variable at a plist it writes in `tmp_path`."""
+    monkeypatch.setenv("FLEET_OWNER_CHANNEL_PLIST", "/nonexistent/fleet-watch.plist")
+
+
+@pytest.fixture(autouse=True)
 def _no_host_review_path():
     """Keep fleet-watch's review-path probe (plan 0095) off the host's real
     talos contract and eunomia pin. On opshost both exist, and a test that spawns
@@ -226,6 +237,23 @@ def _no_host_claude_token(monkeypatch):
     that needs a token sets a stub itself, and one that forgets fails on every
     host instead of working on the one host that has a credential."""
     monkeypatch.setenv("FLEET_CLAUDE_TOKEN_CMD", f"echo '{NO_TOKEN_HELPER}' >&2; exit 1")
+
+
+NO_AUTHOR_TOKEN_HELPER = "a test must set FLEET_AUTHOR_TOKEN_CMD to a stub of its own"
+AUTHOR_TOKEN_MARKER = os.path.join(tempfile.gettempdir(),
+                                   f"eunomia-author-token-called-{os.getpid()}")
+NO_AUTHOR_TOKEN_CMD = (f"echo '{NO_AUTHOR_TOKEN_HELPER}' >&2; "
+                       f"touch '{AUTHOR_TOKEN_MARKER}'; exit 1")
+
+
+@pytest.fixture(autouse=True)
+def _no_host_author_token(monkeypatch):
+    """Plan 0277 D1: keep every test off the authoring token helper, as
+    `_no_host_claude_token` does for the Claude one. `token_for("authoring")`
+    falls back to `~/bin/fetch-forgejo-token.sh`, which on the operator's host
+    mints the real token. The default is a helper that fails loudly and leaves
+    a marker; a test that needs a token stubs it itself."""
+    monkeypatch.setenv("FLEET_AUTHOR_TOKEN_CMD", NO_AUTHOR_TOKEN_CMD)
 
 
 @pytest.fixture(autouse=True)
@@ -364,3 +392,15 @@ def pytest_terminal_summary(terminalreporter, config):
         terminalreporter.write_line(f"ORDER {worker}")
         for nodeid in order[:last + 1]:
             terminalreporter.write_line(("FAILED " if nodeid in failed else "") + nodeid)
+
+
+@pytest.fixture(autouse=True)
+def _no_host_angelia(monkeypatch):
+    """Keep every test off the host's real angelia (plan 0301). `bin/fleet-merge`
+    runs `bin/fleet-alarm` as a child when its critical-path read fails, and the
+    child inherits this process's environment: with the unit's `FLEET_ANGELIA_*`
+    in the operator's shell, a test of an unreadable policy would run the real
+    token helper and push a false fleet-wide hold page. A test that wants a
+    channel points these at a double of its own."""
+    for key in ("FLEET_ANGELIA_URL", "FLEET_ANGELIA_APP", "FLEET_ANGELIA_TOKEN_CMD"):
+        monkeypatch.delenv(key, raising=False)

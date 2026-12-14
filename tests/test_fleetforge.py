@@ -687,6 +687,10 @@ _ENUMERATED_CALL_SITES = [
     # outbound call in bin/ gets a human decision — but it will never migrate to
     # fleetforge, which speaks only Forgejo.
     ("orchestrator", 'with urllib.request.urlopen(req, timeout=timeout) as resp:'),
+    # fleet-alarm (plan 0301): the same angelia push, sent by a program that
+    # loads nothing from bin/, so it carries its own copy of the call, through an
+    # opener that never follows a redirect (the request carries the token).
+    ("fleet-alarm", "_OPENER = urllib.request.build_opener(_NoRedirect)"),
     # fleet-watch: the LOCAL forgejo-broker (a unix-socket daemon, not a
     # direct Forgejo call) — a different door, not this plan's door.
     ("fleet-watch", 'class _UnixHTTPConnection(http.client.HTTPConnection):'),
@@ -715,6 +719,16 @@ _ENUMERATED_CALL_SITES = [
     ("fleet-orphans", "urllib.request.urlopen(req, timeout=5).read()"),
     # fleet-drift (plan 0098): a service's own health URL, not a forge call.
     ("fleet-drift", "with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:"),
+    # build_opener() calls (review of #1812): the grep matched only `urlopen(`,
+    # so an opener-based call escaped the human decision this list exists for.
+    # None is a forge call; none migrates to fleetforge.
+    # fleet-cloud-review: a GitHub read; fleet-deploy: a service health probe;
+    # fleet-record: the Uptime Kuma push heartbeat (no proxy, it carries the
+    # push token); orchestrator: the local ollama endpoint.
+    ("fleet-cloud-review", "with urllib.request.build_opener().open(req, timeout=20) as r:"),
+    ("fleet-deploy", "with urllib.request.build_opener().open(url, timeout=5) as r:"),
+    ("fleet-record", "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))"),
+    ("orchestrator", "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))"),
 ]
 
 
@@ -724,7 +738,7 @@ def _grep_call_sites():
     (filename, stripped line text) — not (filename, line number): a site's
     identity is what it says, not where it currently sits (review 2146
     H1/M2)."""
-    pattern = re.compile(r"_api\(|_get\(|urlopen\(|http\.client")
+    pattern = re.compile(r"_api\(|_get\(|urlopen\(|build_opener\(|http\.client")
     hits = collections.Counter()
     bindir = REPO_ROOT / "bin"
     for path in sorted(bindir.iterdir()):

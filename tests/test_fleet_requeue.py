@@ -25,6 +25,8 @@ def rq(monkeypatch, tmp_path):
     mod = _load("fleet_requeue", BIN / "fleet-requeue")
     monkeypatch.setattr(mod.fwatch, "_token", lambda: ("t", None))
     monkeypatch.setattr(mod.fwatch, "marked_pr", lambda *a, **k: None)
+    monkeypatch.setattr(mod.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: False)
     return mod
 
 
@@ -102,6 +104,30 @@ def test_marked_pr_refused_names_gesture(rq, monkeypatch, capsys, state, gesture
 def test_unreadable_refused(rq, monkeypatch, capsys):
     _lease(rq); _failed(rq)
     monkeypatch.setattr(rq.fwatch, "marked_pr", lambda *a, **k: "unreadable")
+    assert _run(rq) == 1
+    assert "could not be read" in capsys.readouterr().err
+    assert not _releases(rq)
+
+
+def test_pushed_branch_without_a_pr_is_refused_with_the_held_lease_routes(
+        rq, monkeypatch, capsys):
+    _lease(rq); _failed(rq)
+    asked = []
+    monkeypatch.setattr(rq.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: asked.append(branch) or True)
+    assert _run(rq) == 1
+    err = capsys.readouterr().err
+    assert asked == ["feat/x"]            # the lease record's branch
+    assert "respawn" in err and "as implbot" in err
+    assert "delete feat/x" in err and "fleet-release --force" in err
+    assert not _releases(rq)
+    assert rq.lib.read_lease(LEASE)["state"] == "active"
+
+
+def test_unreadable_branch_read_refuses(rq, monkeypatch, capsys):
+    _lease(rq); _failed(rq)
+    monkeypatch.setattr(rq.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: None)
     assert _run(rq) == 1
     assert "could not be read" in capsys.readouterr().err
     assert not _releases(rq)

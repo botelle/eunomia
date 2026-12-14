@@ -16,7 +16,7 @@ from test_fleet_lane import (  # noqa: F401  (helpers reused by name)
     mod, REPO, PLAN_ID, DEFAULT_CAP,
     _build_target_repo, _run, _load_orch, _fake_claude, _good_claude_stdout,
     _write_fake_antigravity, _fake_antigravity_runner,
-    _lane, _rows, _spawns, _log_text, _Pages,
+    _capture_dir, _lane, _rows, _spawns, _log_text, _Pages,
 )
 
 STUB_TOKEN = "stub-claude-oauth-SECRETVALUE-0123456789"
@@ -82,8 +82,7 @@ def test_sub_antigravity_gets_no_claude_token(tmp_path, helper):
     rc, _ = _run(tmp_path, REPO, PLAN_ID, sha, "sub-antigravity", orch)
 
     assert rc == 0
-    lane_dir = mod.lib.work_root() / "lanes" / PLAN_ID / "sub-antigravity"
-    env_seen = json.loads((lane_dir / "cwd" / "env_capture.json").read_text())
+    env_seen = json.loads((_capture_dir(tmp_path) / "env_capture.json").read_text())
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env_seen
 
 

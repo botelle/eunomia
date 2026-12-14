@@ -41,7 +41,13 @@ def _setup(tmp_path, comments, intakebot=INTAKEBOT, asked=ASKED, where=None):
                    FLEET_INTAKEBOT_UID=intakebot)
     pulls = [{"user": {"login": "implbot"}, "state": "open", "number": 7,
               "body": "Plan: 0009-thing"}]
-    _fw_wire(mod, _api_factory(pulls=pulls, comments=comments), orch)
+    base = _api_factory(pulls=pulls, comments=comments)
+
+    def api(method, path, body=None, token=None):
+        if "/branches/feat/" in path:          # the dead session pushed its branch
+            return 200, {"name": path.rsplit("/branches/", 1)[1]}
+        return base(method, path, body, token)
+    _fw_wire(mod, api, orch)
     dead = _orphaned_lease_local(mod, fd)
     qid = f"q-{dead}-1"
     ev = {"type": "plan-question", "ts": asked, "repo": "operator/sniff",

@@ -559,7 +559,7 @@ def test_an_overlap_hold_detail_comes_from_the_event_not_dependency_hold(tmp_pat
     assert "0099-other" in waits["detail"]
 
 
-def test_left_to_do_appended_for_a_partial_built_event(tmp_path):
+def test_a_partial_built_event_points_at_the_pr_and_quotes_nothing(tmp_path):
     repo_root = _init_repo(tmp_path)
     f = _merge_plan(repo_root, "0716-partial", status="ready", pr=716,
                     committer_date="2026-03-17T00:00:00Z")
@@ -570,7 +570,23 @@ def test_left_to_do_appended_for_a_partial_built_event(tmp_path):
     data = _ledger([f], db.commit(), repo_root)
     waits = _waits(data, "0716-partial")
     assert waits["kind"] == "not_closed"
-    assert "Left to do: the migration script still needs a dry-run flag" in waits["detail"]
+    assert "PR #716 records that part of the plan was left undone." in waits["detail"]
+    assert "migration script" not in waits["detail"]
+    assert "Left to do" not in waits["detail"]
+    assert "no Remainder: line" not in waits["detail"]
+
+
+def test_the_no_remainder_placeholder_never_reaches_detail(tmp_path):
+    repo_root = _init_repo(tmp_path)
+    f = _merge_plan(repo_root, "0717-placeholder", status="ready", pr=717,
+                    committer_date="2026-03-17T00:00:00Z")
+    db = Db(tmp_path).run("0717-placeholder", "merged", pr=717)
+    db = db.plan_blocked("0717-placeholder", "pr:#717", "built", "partial",
+                         "no Remainder: line", "2026-03-17T01:00:00Z", pr=717)
+    data = _ledger([f], db.commit(), repo_root)
+    waits = _waits(data, "0717-placeholder")
+    assert waits["kind"] == "not_closed"
+    assert "Remainder" not in waits["detail"]
 
 
 # ------------------------------------------------- without a working index

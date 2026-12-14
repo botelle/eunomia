@@ -1,0 +1,643 @@
+{
+ "read_at": "2026-12-06T00:00:00Z",
+ "list_version": "07b67cb11571",
+ "plans": [
+  {
+   "repo": "operator/intakeapp",
+   "id": "0027-case-a",
+   "filing_pull_request": 131,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 131,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "completed",
+     "tries": 4,
+     "pull_request": 131,
+     "since": "2026-12-01T00:04:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 131,
+     "since": "2026-12-01T00:20:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:30:00Z"
+    },
+    {
+     "id": "implementation-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:31:00Z"
+    },
+    {
+     "id": "implementation-session",
+     "state": "completed",
+     "tries": 2,
+     "pull_request": 142,
+     "since": "2026-12-01T00:40:00Z"
+    },
+    {
+     "id": "ci",
+     "state": "completed",
+     "tries": 2,
+     "pull_request": 142,
+     "since": "2026-12-01T00:41:00Z"
+    },
+    {
+     "id": "review",
+     "state": "completed",
+     "tries": 4,
+     "pull_request": 142,
+     "since": "2026-12-01T00:45:00Z"
+    },
+    {
+     "id": "merge-code",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 142,
+     "since": "2026-12-01T00:50:00Z"
+    },
+    {
+     "id": "test-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T01:01:00Z"
+    },
+    {
+     "id": "tester",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 140,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "test-pull-request",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 140,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "second-approval",
+     "state": "waiting",
+     "tries": 0,
+     "pull_request": 140,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "meeting",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:39:00Z"
+    }
+   ]
+  },
+  {
+   "repo": "operator/intakeapp",
+   "id": "0028-case-b",
+   "filing_pull_request": 144,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 144,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 144,
+     "since": "2026-12-01T00:04:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 144,
+     "since": "2026-12-01T00:20:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:30:00Z"
+    },
+    {
+     "id": "implementation-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:31:00Z"
+    },
+    {
+     "id": "implementation-session",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 154,
+     "since": "2026-12-01T00:50:00Z"
+    },
+    {
+     "id": "ci",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 154,
+     "since": "2026-12-01T00:50:00Z"
+    },
+    {
+     "id": "review",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 154,
+     "since": "2026-12-01T00:50:00Z"
+    },
+    {
+     "id": "merge-code",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 154,
+     "since": "2026-12-01T00:50:00Z"
+    },
+    {
+     "id": "test-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T01:01:00Z"
+    },
+    {
+     "id": "tester",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 155,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "test-pull-request",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 155,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "second-approval",
+     "state": "skipped",
+     "tries": 1,
+     "pull_request": 155,
+     "since": "2026-12-01T01:30:00Z"
+    },
+    {
+     "id": "meeting",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:33:00Z"
+    },
+    {
+     "id": "mediator",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T01:35:00Z"
+    }
+   ]
+  },
+  {
+   "repo": "operator/intakeapp",
+   "id": "0029-case-c",
+   "filing_pull_request": 145,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 145,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "completed",
+     "tries": 2,
+     "pull_request": 145,
+     "since": "2026-12-01T00:04:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 145,
+     "since": "2026-12-01T00:20:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:30:00Z"
+    },
+    {
+     "id": "implementation-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:31:00Z"
+    },
+    {
+     "id": "implementation-session",
+     "state": "failed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T00:40:00Z"
+    },
+    {
+     "id": "ci",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "review",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "merge-code",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T01:01:00Z"
+    },
+    {
+     "id": "tester",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 163,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "test-pull-request",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 163,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "second-approval",
+     "state": "waiting",
+     "tries": 0,
+     "pull_request": 163,
+     "since": "2026-12-01T01:05:00Z"
+    },
+    {
+     "id": "meeting",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    }
+   ]
+  },
+  {
+   "repo": "operator/intakeapp",
+   "id": "0030-case-d",
+   "filing_pull_request": 146,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 146,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 146,
+     "since": "2026-12-01T00:04:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 146,
+     "since": "2026-12-01T00:20:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "waiting",
+     "tries": 0,
+     "pull_request": null,
+     "since": "2026-12-01T00:10:00Z"
+    },
+    {
+     "id": "implementation-lane",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "implementation-session",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "ci",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "review",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "merge-code",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-lane",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "tester",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-pull-request",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "second-approval",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "meeting",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    }
+   ]
+  },
+  {
+   "repo": "operator/eunomia",
+   "id": "0274-case-e",
+   "filing_pull_request": 1813,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 1813,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "skipped",
+     "tries": 0,
+     "pull_request": 1813,
+     "since": "2026-12-01T00:04:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 1813,
+     "since": "2026-12-01T00:20:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "completed",
+     "tries": 4,
+     "pull_request": null,
+     "since": "2026-12-01T00:40:00Z"
+    },
+    {
+     "id": "implementation-lane",
+     "state": "completed",
+     "tries": 4,
+     "pull_request": null,
+     "since": "2026-12-01T01:11:00Z"
+    },
+    {
+     "id": "implementation-session",
+     "state": "completed",
+     "tries": 5,
+     "pull_request": 1830,
+     "since": "2026-12-01T01:40:00Z"
+    },
+    {
+     "id": "ci",
+     "state": "completed",
+     "tries": 5,
+     "pull_request": 1830,
+     "since": "2026-12-01T01:50:00Z"
+    },
+    {
+     "id": "review",
+     "state": "failed",
+     "tries": 8,
+     "pull_request": 1830,
+     "since": "2026-12-01T02:30:00Z"
+    },
+    {
+     "id": "merge-code",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-lane",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": null,
+     "since": "2026-12-01T03:21:00Z"
+    },
+    {
+     "id": "tester",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 1833,
+     "since": "2026-12-01T03:25:00Z"
+    },
+    {
+     "id": "test-pull-request",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 1833,
+     "since": "2026-12-01T03:25:00Z"
+    },
+    {
+     "id": "second-approval",
+     "state": "waiting",
+     "tries": 0,
+     "pull_request": 1833,
+     "since": "2026-12-01T03:25:00Z"
+    },
+    {
+     "id": "meeting",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    }
+   ]
+  },
+  {
+   "repo": "operator/intakeapp",
+   "id": null,
+   "filing_pull_request": 200,
+   "steps": [
+    {
+     "id": "planning",
+     "state": "completed",
+     "tries": 1,
+     "pull_request": 200,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "plan-review",
+     "state": "running",
+     "tries": 0,
+     "pull_request": 200,
+     "since": "2026-12-01T00:02:00Z"
+    },
+    {
+     "id": "merge-plan",
+     "state": "waiting",
+     "tries": 0,
+     "pull_request": 200,
+     "since": "2026-12-01T00:01:00Z"
+    },
+    {
+     "id": "ignition",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "implementation-lane",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "implementation-session",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "ci",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "review",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "merge-code",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-lane",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "tester",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "test-pull-request",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "second-approval",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    },
+    {
+     "id": "meeting",
+     "state": "empty",
+     "tries": 0,
+     "pull_request": null,
+     "since": null
+    }
+   ]
+  }
+ ]
+}

@@ -9,7 +9,9 @@
   a deny may name one seat of a position and set a minimum model class (§8).
   ADR-0026 §1, §3–§6 and deny-only stand. [ADR-0019](0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md)
   §1 and §4: autonomy may be narrowed per path group, and mergebot neither merges
-  such a PR nor a change to the policy (§6, §7 below).
+  such a PR nor a change to the policy (§6, §7 below). [ADR-0024](0024-no-review-requires-a-named-model.md)
+  §1–§2 (no ordinal is tied to a model): a deny may name one seat by ordinal
+  (§8), which restricts that seat's model by policy, not by the ordinal's identity.
 - **Amended 2026-11-04 by the owner:** §2, a read deny refuses the model the
   whole repository, and no restricted view of a checkout is built.
 - **Relates:** ROADMAP row 22, `config/model-policy.json`, `bin/fleet-models`,

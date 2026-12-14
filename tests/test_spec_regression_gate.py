@@ -186,6 +186,9 @@ class Forge:
         p = self.pulls.get(n)
         return (200, p) if p else (404, None)
 
+    def list_reviews(self, repo, n, page=1, limit=50):
+        return 200, []
+
     def list_pull_files(self, repo, n, page_cap=20, limit=50):
         return 200, self._files
 
@@ -322,7 +325,8 @@ def test_checklist_is_not_passing_when_a_dispatched_lane_was_never_read(env, tmp
     at all."""
     mod = env
     reached = _reached(mod, tmp_path)
-    forge = Forge(pulls={IMPL_PR: _impl_pr(), 12: _lane_pr()})
+    forge = Forge(pulls={IMPL_PR: _impl_pr(), 12: _lane_pr(),
+                       13: _lane_pr(13, "a" * 40)})
     files = [{"filename": "api/speakhush/leads.py"}, {"filename": "docs/declared-behaviour.md"}]
     _write_findings(mod, outcomes=("pass",),
                      not_run=[{"pr": 13, "head_sha": "a" * 40, "reason": "no human read yet"}])

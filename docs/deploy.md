@@ -103,6 +103,101 @@ one cycle ignoring step 2's skip. `--sha` must match the current `origin/main`.
 Every check in step 3 and the lease still apply. It is for the owner at a
 terminal; nothing scheduled runs it.
 
+## Image artifacts and bindings on another host (plan 0255)
+
+`fleet-deploy` on opshost also deploys the podman containers on edgehost. A merge to
+`main` of such a service is built, restarted, health-checked and, if the check
+fails, rolled back, with every step on the ledger.
+
+**The image artifact.** A manifest may say `"artifact": "image"` and carry a
+`build` object: `containerfile` (a path inside the repository, default
+`Containerfile`) and `context` (a directory inside the repository, default
+`.`). `build` is refused on any other artifact. Everything else is as above:
+`v` is 1, `health.expect` is required, and nothing names a host, address, unit
+label or provider. An image name such as `localhost/intakebot` names a host, so it
+lives in the binding.
+
+**An image binding.** A binding line with `image=<name>` (tag-less, e.g.
+`image=localhost/intakebot`) is an image binding. Its unit is the `primary` of the
+`services.conf` row its `service=` names (a `supervisor=systemd` row), and its
+`service=` may name another host. The pin stays on opshost. Every command on the
+host goes through `fleet-svc`'s reuse-only ssh (`_ssh_call`), and the restart
+through `fleet-svc restart --remote` (docs/service-lease.md), so there is no
+second remote-control path.
+
+**The cycle.** An image binding is *current* when its last `deploy-verified`
+SHA is the target (not when pin HEAD is): a freshly cloned pin at `main` is
+deployed, never baselined, and the deployer never records a `deploy-verified`
+for something it did not build and verify. After the refusal checks (manifest,
+name, broker, `deps`; the descendant and dirty checks only when HEAD differs
+from the target):
+
+1. **First deploy only:** tag the running container's image
+   `<image>:fleet-deploy-baseline`. With no running container the binding
+   refuses and pages once ("no running image to preserve").
+2. **Build, outside the lease:** `git archive <target>` is streamed into a
+   `mktemp -d` directory under `~/.cache/fleet-deploy` (`0700`) on the host and
+   `podman build` makes `<image>:<sha12>`. It never tags `:latest`. The
+   directory is removed pass or fail. A failed build pages once with the stderr
+   tail, emits nothing and leaves the service alone; that target is skipped
+   until `main` moves or `fleet-deploy retry`.
+3. **Under the `service` lease:** `deploy-started`, then `<sha12>` is retagged
+   `:latest` (the first moment `:latest` names the new image), then
+   `fleet-svc restart --remote`.
+4. **Verify:** the unit is `active` with a new `MainPID`, the running
+   container's image ID is the new image's, and `base_url + health.path`
+   returns a body containing `health.expect`. Then `deploy-verified`, and the
+   pin moves.
+5. **Rollback,** still under the lease, to `<image>:<last verified sha12>`, or
+   on a first deploy to `fleet-deploy-baseline` (a `deploy-started` with
+   `kind=rollback`, the failed SHA and `detail.to`, and never a
+   `deploy-verified`). It pages either way; a missing rollback tag pages and
+   nothing is rebuilt. The pin does not move.
+6. **Prune:** the `<sha12>` tags of the last 3 verified SHAs are kept; older
+   tags this deployer built are removed. `fleet-deploy-baseline` and any tag it
+   did not create (`prev`, `rollback-…`, hand tags) are never touched.
+
+A build directory left by a run that died is removed (and warned about) at the
+start of the binding's next cycle.
+
+A change to a manifest `deps` file between HEAD and the target (for example the
+repo's `.container` or `.pod` file, which `fleet-deploy` never installs) is
+refused and paged as "host preparation needed". Quadlets, drop-ins, podman
+secrets and `~/.ssh/config` are never edited by this tool.
+
+**Waiting.** An image binding whose repository has no valid manifest at the
+target, or no Containerfile at `build.containerfile`, is *waiting*: `run` skips
+it and pages once per binding for each distinct thing missing. (A `repo`
+binding with an invalid manifest is still `refused: manifest`.)
+
+**No ControlMaster.** The binding is skipped that cycle. A marker under
+`~/dev/.fleet/deploy-pages/` records the first skip for (binding, target); a
+skip 10 or more minutes later pages once.
+
+**The edgehost master keeper.** `launchd/org.eunomia.fleet-edgehost-master.plist` keeps
+the ssh ControlMaster to edgehost up (every 60 s: `ssh -O check edgehost`, else one
+`ssh -o BatchMode=yes edgehost true`). Its header has the `Host edgehost` block that
+`~/.ssh/config` needs: `ControlMaster auto`, `ControlPath ~/.ssh/cm/%C`,
+`ControlPersist yes`, `ServerAliveInterval 30`, `ServerAliveCountMax 4`. It is
+enrolled as `opshost:edgehost-master`.
+
+**The edgehost services (measured 2026-12-03).** Nothing deploys until its
+repository has the manifest, because every binding waits without one.
+
+| binding | repo | port | still needs before it deploys |
+|---|---|---|---|
+| `dev:intakebot` | operator/intakebot | 8795 | a manifest, and a health route (`/healthz` is 404) |
+| `dev:minos` | operator/pr-proxy | 8790 | a manifest (health `/healthz` answers) |
+| `dev:oracle` | operator/oracle | 8792 | a manifest |
+| `dev:angelia` | operator/angelia | 8793 | a manifest and a Containerfile (it is built from `~/angelia/Containerfile` on edgehost today) |
+| `dev:sniff` | operator/sniff | 8003 | a manifest (`build.containerfile` = `deploy/edgehost/Containerfile`) |
+| `dev:sms-worker` | operator/intake | 8788 | a manifest (`build.containerfile` = `sms_worker/Containerfile`) |
+| `dev:intakeapp-mcp` | operator/intakeapp | 8797 | a manifest (`build.containerfile` = `mcp/Containerfile`) |
+| gmail-watcher | operator/speakhush | none | a health port and route, before it gets a binding |
+
+`mentorapp` is gone from edgehost; `dmz-ingress` and `intakebot-oracle-tunnel` run upstream
+images no operator repository builds, so they are out of scope.
+
 ## Reading a deploy off the ledger
 
 Events carry `repo`, the deployed `sha`, and in `detail`: `environment`,

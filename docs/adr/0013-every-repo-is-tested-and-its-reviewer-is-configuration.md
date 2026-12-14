@@ -26,6 +26,7 @@
 - **Amended by:** [ADR-0024](0024-no-review-requires-a-named-model.md), 2026-10-21 — §4:
   the two reviewers may run the same model; `revbot` and `rev2bot` name ordinals, not models.
 - **Amended by:** [ADR-0026](0026-any-runner-may-hold-any-position.md), 2026-10-22 — §2, §3: any runner, not any ADR-0011 §2 allows.
+- **Amended by:** [ADR-0026](0026-any-runner-may-hold-any-position.md) §5, 2026-11-30 — §3: a Claude reviewer runner follows its family; the review still records the full version.
 
 ## Context
 
@@ -58,13 +59,17 @@ discloses nothing new. Any runner ADR-0011 §2 allows at `tester` may replace it
 Where two testers disagree, the specification was ambiguous (ADR-0006 §3),
 which is the reason to configure a second.
 
-**3. The reviewer is per-repo configuration, and Fable is the default, not the
-rule.** `plan_reviewer` and `code_reviewer` ordinal 1 resolve through
+**3. The reviewer is per-repo configuration, and the owner-default row names the
+runner, not this ADR.** `plan_reviewer` and `code_reviewer` ordinal 1 resolve through
 `bin/fleet-models` like every other position. The `'default'` row names the
-runner pinned to `claude-fable-5-1`. Any runner ADR-0011 §2 allows at a
+runner the owner has configured there; this ADR names no model. Any runner ADR-0011 §2 allows at a
 reviewer position may be configured. *(Amended by [ADR-0026](0026-any-runner-may-hold-any-position.md), 2026-10-22: any runner;
 ADR-0011 §2 is withdrawn.)* No reviewer runner may name a model by
 alias: an A/B comparison needs to know which model produced each review.
+*(Amended by [ADR-0026](0026-any-runner-may-hold-any-position.md) §5, 2026-11-30:
+a Claude reviewer runner follows its family, and its full version is resolved
+from the installed CLI. The review still records the full version that wrote
+it, which is what the comparison needs.)*
 
 *(Amended by the owner, 2026-09-28. The sentence naming the Fable runner as the
 `'default'` row is withdrawn: which runner the `'default'` rows name is
@@ -136,7 +141,8 @@ is what the A/B evidence is for, and a refusal would prevent collecting it.
   `fleet-lane`'s consent gate goes. Its zone, adapter, wired, settings and
   contract gates stay.
 - `bin/fleet-models` loses the Fable-only refusal and gains `'default'` rows:
-  `sub-opus` at `tester`, the Fable runner at `plan_reviewer` and `code_reviewer`.
+  `sub-opus` at `tester`, and the owner-default runner at `plan_reviewer` and `code_reviewer`
+  (which runner that is, is configuration; see §3's 2026-09-28 amendment).
   Each repository's recorded `extlane` answer (eunomia and ares consent,
   speakhush refuses) becomes explicit tester rows that mean the same thing. The ADR-0011 class check is the
   only refusal left at the reviewer positions.

@@ -145,7 +145,7 @@ row, and each row asserts its own entry against what mopsus did.
 | the forge cannot read the pull request | interruption | work-exists-unverified | fleet: resumed |
 | the reviewer cannot start, and says why | interruption | transport | fleet: resumed |
 | the reviewer fails and prints only bookkeeping | interruption | unclassified | fleet: resumed |
-| the reviewer is held by a usage limit | interruption | unclassified | fleet, the review only |
+| the reviewer is held by a usage limit | interruption | review-quota | fleet, the review only |
 
 What the rows found:
 

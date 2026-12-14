@@ -9,7 +9,7 @@
   mopsus <handle> --format json
                          the same failure as data: class, ordered action
                          shortlist, PR and links (plan 0064)
-  mopsus review-probe    D7: claim the review-retry lock, start one reset
+  mopsus review-probe    D7: take the review pool slots, start one reset
                          probe detached, retry on a reset — scans at most
                          PROBE_SCAN_LIMIT held rows' own forge reads before
                          giving up on this call (plan 0090, ADR-0016; bound
@@ -85,6 +85,7 @@ import concurrent.futures
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -95,6 +96,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
@@ -129,6 +131,12 @@ fquota.NOTIFY = lambda title, body: orch.notify(title, body)
 # `pr_hold` (plan 0170): is an implementation PR held only by an unmet dependency?
 # Loaded the way fleet-deps loads fleet-watch, so "held" has one definition.
 fdeps = _load("fleet_deps_for_mopsus", BIN / "fleet-deps")
+# `runner_harness` (plan 0248): the harness a stopped model's probe is reached
+# through, read the same way `fleet-models` itself reads it — never re-derived.
+fmodels = _load("fleet_models", BIN / "fleet-models")
+# The review pools (plan 0320, ADR-0038): one slot per vendor account, shared
+# with the queue in bin/fleet-plan-review. Their marker lives there too.
+reviewslots = _load("reviewslots", BIN / "reviewslots.py")
 
 # The model a `session`/`weekly` gate is probed with (plan 0094 D4): a pinned id
 # (ADR-0013 §3) whose family has no UsageBar bucket of its own, so its answer
@@ -989,6 +997,18 @@ def _marked_pr_check(repo, plan_id):
         return "unreadable"
 
 
+def _branch_origin_check(repo, branch):
+    """True/False for `branch` on origin, None when it could not be read —
+    through fleet-watch's `_branch_on_origin`, so the answers cannot disagree."""
+    try:
+        token, err = fwatch._token()
+        if not token:
+            return None
+        return fwatch._branch_on_origin(repo, "", branch, token)
+    except Exception:
+        return None
+
+
 def _lease_holder_state(lease):
     rec = lib.read_lease(lease)
     if not isinstance(rec, dict):
@@ -1052,6 +1072,13 @@ def try_requeue(row, limit, db=None, gate_open=False):
     if row["class"] not in RETRYABLE_CLASSES and not (
             row["class"] in GATED_CLASSES and gate_open):
         return False, {}
+    if row["class"] == "credential" and "before any work" not in (
+            row.get("failure_reason") or row.get("reason") or ""):
+        # eunomia#757: the gate closes on either phase, but a lease with work
+        # behind it (or a reason with no phase, written before the phase was
+        # named) is never released — ADR-0012 §1.
+        return False, {"requeue_skip": "the credential stop did not say "
+                       "`before any work`; a requeue could rebuild pushed work"}
     if row.get("pr") is not None:
         return False, {"requeue_skip": f"marked PR #{row['pr']} exists"}
     holder, state = _lease_holder_state(row["lease"])
@@ -1062,6 +1089,22 @@ def try_requeue(row, limit, db=None, gate_open=False):
         return False, {"requeue_skip": "could not read the forge for a marked PR"}
     if marked is not None:
         return False, {"requeue_skip": f"marked PR #{marked.get('number')} exists"}
+    # eunomia#719, #757: a pushed branch with no PR is the owner's to place —
+    # requeueing would rebuild pushed work (ADR-0012 §1). Unreadable refuses.
+    branch = (lib.resource_of(lib.read_lease(row["lease"]) or {}).get("branch")
+              or f"feat/{fwatch.slug_of(row['plan_id'])}")
+    on_origin = _branch_origin_check(row["repo"], branch)
+    if on_origin is None:
+        return False, {"requeue_skip": f"could not read the forge for {branch}"}
+    if on_origin:
+        return False, {"requeue_skip": (
+            f"{branch} is already on origin with no pull request — requeueing "
+            "would rebuild pushed work. With the lease still held: open a pull "
+            f"request carrying `Plan: {row['plan_id']}` on {branch} as implbot "
+            "(a pull request opened as the owner is not read) and post "
+            f"`respawn` on it; or delete {branch} deliberately and run "
+            "fleet-requeue. Releasing the lease by hand (`fleet-release "
+            "--force`) leaves only the watcher's lease-less routes")}
     n = earlier_requeues(row["repo"], row["plan_id"], db)
     if n >= limit:
         return False, {"requeued": (n, limit)}
@@ -1178,25 +1221,82 @@ def _review_path_head(repo, pr, failed_at):
     return head, None
 
 
-@contextlib.contextmanager
-def _review_slot():
-    """ADR-0016 §4's one-at-a-time slot, claimed non-blocking; yields whether
-    it was free."""
-    lock_path = lib.fleet_dir() / "locks" / _REVIEW_LOCK
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+# --- the "mopsus wants a pool" marker (plan 0259 D3, plan 0320) --------------
+#
+# Advice for plan 0258's review queue, never a lock: mopsus still takes its pool
+# slots non-blocking and never waits on them. The queue reads the marker
+# (`reviewslots.wanted_pools()`, which owns the file name and the freshness
+# bound) only to leave a job waiting for a while. The drain lock and the
+# families-refresh lock are separate files and never write it.
+
+_slot_state = {"wanted": [], "pools": set(), "started": False,
+               "started_pools": set(), "items": []}   # this sweep's, reset by _slot_begin_sweep
+
+
+def _slot_begin_sweep():
+    _slot_state["wanted"] = []
+    _slot_state["pools"] = set()
+    _slot_state["started"] = False
+    _slot_state["started_pools"] = set()
+    _slot_state["items"] = []
+
+
+def _note_slot_wanted(what, pools):
+    """Record that this sweep had work for `pools` (every pool it needs, not only
+    the full ones: ADR-0038 §4) and found one full."""
+    if what not in _slot_state["wanted"]:
+        _slot_state["wanted"].append(what)
+    _slot_state["pools"] |= set(pools)
+    _slot_state["items"].append(set(pools))
+
+
+def _slot_end_sweep():
+    """Write the marker while work waited on a pool and no child holding that
+    pool was started; otherwise remove it. The marker names EVERY pool a missed
+    item needs, not only the ones no child holds: an item is left out only when
+    a child started this sweep already holds all of its pools. Subtracting
+    per pool would drop the pools a missed multi-pool retry still needs, and
+    the queue could then fill them ahead of it (ADR-0038 §4)."""
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        pools = set()
+        for item in _slot_state["items"]:
+            if item - _slot_state["started_pools"]:
+                pools |= item
+        if _slot_state["wanted"] and pools:
+            reviewslots.write_slot_wanted(_slot_state["wanted"], pools)
+        else:
+            reviewslots.clear_slot_wanted()
+    except OSError:
+        pass                     # advice only: a failed write never stops a sweep
+
+
+def _db_str(db=None):
+    return str(Path(db) if db else db_path())
+
+
+def _review_pools(repo, position=None, db=None):
+    """The pools a retry or resume in `repo` may spend: every active ordinal of
+    the position, since a retry may run any seat with no standing review. A row
+    that names no position covers both reviewer positions. Anything unreadable
+    takes every pool (`reviewslots.pools_for_seats`)."""
+    positions = (position,) if position else ("code_reviewer", "plan_reviewer")
+    pools = set()
+    try:
+        con = sqlite3.connect(_db_str(db))
+    except sqlite3.Error:
+        return set(reviewslots.POOLS)
+    try:
+        fmodels._load_orchestrator = lambda: orch    # resolve() validates against RUNNERS
+        for pos in positions:
+            try:
+                ordinals = fmodels.active_ordinals(con, repo, pos)
+            except sqlite3.Error:
+                return set(reviewslots.POOLS)
+            pools |= reviewslots.pools_for_seats(con, repo, pos, ordinals or [1],
+                                                 orch, fmodels)
     finally:
-        os.close(fd)
+        con.close()
+    return pools
 
 
 def _resume_review_path(row, entry, db=None):
@@ -1204,7 +1304,7 @@ def _resume_review_path(row, entry, db=None):
     resume request is written; ("failed", brief_kwargs) when a check fails, and
     nothing was written. Only the gate the probe opened lets this run. In
     order: head unchanged and PR open (ADR-0016 §2) with the dispatch lease
-    orphaned, the single slot free, the retry limit not reached, then
+    orphaned, every pool slot free, the retry limit not reached, then
     `review-requeued` BEFORE the request."""
     g = fquota.gate(entry["held"], db)
     if g is None or g["state"] != "open":
@@ -1227,9 +1327,12 @@ def _resume_review_path(row, entry, db=None):
     lease_id = rec.get("id")
     limit = review_retry_limit(db)
     n = _review_requeue_count(repo, pr, head, db)
-    with _review_slot() as free:
-        if not free:
-            return "failed", {"requeue_skip": "the review-retry slot is taken"}
+    pools = _review_pools(repo, None, db)
+    slots = reviewslots.acquire(pools, _db_str(db))
+    if not slots:
+        _note_slot_wanted("a review-path resume", pools)
+        return "held", None       # plan 0259 D1: a full pool is a wait, not a failure
+    with slots:
         if limit <= 0 or n >= limit:
             return "failed", {"requeued": (n, limit)}
         detail = {"kind": "plan", "repo": repo, "pr": pr, "head": head,
@@ -1421,7 +1524,7 @@ def _resume_interrupted(row, cause, db=None):
 
     In order: an open marked pull request, read from the forge; the failed
     lease still the plan's dispatch lease, and orphaned; the review path not
-    held; no request already waiting; the review-retry slot free; both limits;
+    held; no request already waiting; every review pool slot free; both limits;
     then `review-requeued` BEFORE the request, as every other writer does."""
     repo, plan_id, lease = row["repo"], row["plan_id"], row["lease"]
     pr = row.get("pr")
@@ -1459,9 +1562,13 @@ def _resume_interrupted(row, cause, db=None):
     if n_pr >= INTERRUPTED_RESUME_PR_LIMIT:
         return NOT_RESUMED, {"resumed": (n_pr, INTERRUPTED_RESUME_PR_LIMIT,
                                          "on this pull request")}
-    with _review_slot() as free:
-        if not free:
-            return PENDING, {"resume_skip": "the review-retry slot is taken"}
+    pools = _review_pools(repo, None, db)
+    slots = reviewslots.acquire(pools, _db_str(db))
+    if not slots:
+        _note_slot_wanted("an interrupted resume", pools)
+        return PENDING, {"resume_skip": "a review pool is full",
+                         "slot_taken": True}
+    with slots:
         detail = {"kind": "plan", "repo": repo, "pr": pr, "head": head,
                   "plan": plan_id, "lease": lease, "attempt": n_head + 1,
                   "limit": INTERRUPTED_RESUME_LIMIT, "reason": INTERRUPTED,
@@ -1509,6 +1616,9 @@ def _recheck_interrupted(row, entry, mode, db=None):
     if outcome == RESUMED:
         return {"entry": _resumed_entry(cause)}
     if outcome == PENDING:
+        if kw.pop("slot_taken", False):
+            # plan 0259 D2: a taken slot is a wait that does not count
+            return {"entry": dict(entry, since=lib.ts(lib.now_utc()))}
         waited = _minutes_since(entry.get("since"))
         if waited is not None and waited <= INTERRUPTED_PENDING_MINUTES:
             return None
@@ -1550,6 +1660,22 @@ def _scope_for_model(model):
             return fquota.vendor_scope(own[0] if own
                                        else orch._VENDOR_ACCOUNT[runner.family])
     return None
+
+
+def _probe_harness(model):
+    """D1 (plan 0248): the subscription harness a stopped `model`'s probe is
+    reached through — `codex`, `antigravity` or `muse` — or None when no
+    registered `local_cli` runner declares it, when every declarer is HOSTED
+    (an API key, never a subscription limit, however its `family` reads), or
+    when two declarers disagree on the harness. Read by the model id RUNNERS
+    records, exactly as `_scope_for_model` above (ADR-0026 §5) — never
+    guessed from the model string (a `gpt-` prefix is not the catalog)."""
+    harnesses = {fmodels.runner_harness(r) for r in orch.RUNNERS.values()
+                if r.model == model and r.needs == "local_cli"}
+    if len(harnesses) != 1:
+        return None
+    (harness,) = harnesses
+    return harness if harness in ("codex", "antigravity", "muse") else None
 
 
 def _runner_for_lease(lease, db=None):
@@ -1657,16 +1783,12 @@ def _gate_probe_model(g, db=None):
     not recover on its own — a human re-mints it.
 
     A `vendor:<account>` gate is never probed either (docs/quota-gate.md D1:
-    "mopsus probes no vendor gate") — `run_probe` reaches a vendor account only
-    through `~/agent/dispatch-review.py --probe-limit`, and that call is
-    Claude-only end to end (its own `probe_limit()` fetches a Claude OAuth token
-    through `CLAUDE_TOKEN_HELPER` and runs the `claude` CLI regardless of what
-    `--model` names). A codex/gemini/muse model string handed to it does not
-    reach that vendor's account at all — it runs under the REVIEWER's own
-    Claude credential, which is a different account's window from the
-    operator's `vendor:<account>` gate (plan 0184 Boundaries: never reopen one
-    account from another account's probe). A `vendor:<account>` gate opens by
-    the meter alone (`fleet-quota observe`), exactly as before this plan."""
+    "mopsus probes no vendor gate") — not because `run_probe` cannot reach a
+    non-Claude harness (plan 0248, it can), but because the probe runs as a
+    REVIEWER's login, a different account's window from the operator's own
+    `vendor:<account>` gate (plan 0184 Boundaries: never reopen one account
+    from another account's probe). A `vendor:<account>` gate opens by the
+    meter alone (`fleet-quota observe`), exactly as before this plan."""
     if g["scope"] == "credential" or fquota.is_principal_credential(g["scope"]):
         return None
     if g["scope"] in fquota.HOLDING_SCOPES:
@@ -1729,8 +1851,8 @@ def _gate_probe_due(g, model, minutes, db=None):
 
 
 def quota_probe_sweep(db=None, dry_run=False):
-    """D4: probe a closed gate that is due, detached under the one review-retry
-    lock (a probe can take many minutes; the sweep never waits on one). An
+    """D4: probe a closed gate that is due, detached under a review pool slot
+    (a probe can take many minutes; the sweep never waits on one). An
     answered probe opens the gate it was run for, `by probe`
     (_cmd_review_lock_run). Dispatch-holding gates go first."""
     if dry_run:
@@ -1750,9 +1872,83 @@ def quota_probe_sweep(db=None, dry_run=False):
             continue
         if _try_start_locked(json.dumps({"model": model, "gate": g["scope"]}), db):
             return
+        return                   # a pool is full: every later gate would find it so
 
 
 # --- the sweep --------------------------------------------------------------
+
+
+_FAMILIES_REFRESH_LOCK = "families-refresh.lock"
+
+
+def _refresh_families(db=None):
+    """Kicks off `fleet-families refresh` once at the start of every sweep
+    (plan 0262 D3), DETACHED under its own lock file through the same
+    `_try_start_locked` the review probe and retry use (ADR-0016 §4, above)
+    — a refresh is a real subprocess call to the installed `claude`, one
+    per family, too slow to run inline on every cycle. At most one refresh
+    runs fleet-wide at a time; a cycle that finds the lock already held
+    starts nothing — the one already running covers it. A non-zero exit, a
+    missing program, or any other failure is appended by the detached
+    child to `<fleet-dir>/mopsus/families-refresh.log`; `sweep()` itself
+    never waits for it and is never blocked by it.
+
+    (Measured 2026-11-30, plan 0261's PR: mopsus's own launchd plist sets no
+    `PATH`, so `shutil.which("claude")` inside `fleet-families` finds nothing
+    there. `_cmd_families_refresh_run` reads `FLEET_FAMILIES_CLAUDE_PATH` for
+    an explicit `PATH` of its own (below); until the owner adds that to the
+    plist, the child sees no `PATH` at all, the same gap production has
+    today, rather than guessing at where the real CLI lives.)"""
+    _try_start_locked("", db, lock=_FAMILIES_REFRESH_LOCK,
+                      command="_families-refresh-run")
+
+
+def _cmd_families_refresh_run(argv):
+    """`mopsus _families-refresh-run <fd> <payload, unused> <db-or-empty>` —
+    never run by a person; `_refresh_families`'s call through
+    `_try_start_locked` is the only spawner. Runs `fleet-families refresh`
+    once, appends any failure to `<fleet-dir>/mopsus/families-refresh.log`,
+    then releases the lock."""
+    fd = int(argv[0])
+    db = argv[2] if len(argv) > 2 and argv[2] else None
+    try:
+        env = _clean_env()
+        # Never forward whatever PATH this process happens to have inherited:
+        # a manual run or a test harness's scripted `claude` stand-in
+        # (prepended for an unrelated subprocess, tests/fakes/claude, or any
+        # other PATH a test sets for its own purpose) would otherwise answer
+        # this probe — with a fake, or for real — instead of leaving it
+        # exactly where every test and every host's own undeployed plist
+        # already expect it: "no claude on PATH". `FLEET_FAMILIES_CLAUDE_PATH`
+        # is the explicit, owner-set override for the one host where this
+        # should instead find the real CLI (nobody else sets it, so nobody
+        # else spawns it).
+        fixed_path = os.environ.get("FLEET_FAMILIES_CLAUDE_PATH")
+        if fixed_path:
+            env["PATH"] = fixed_path
+        else:
+            env.pop("PATH", None)
+        if db:
+            env["FLEET_DB"] = str(db)
+        try:
+            r = subprocess.run([sys.executable, str(BIN / "fleet-families"), "refresh"],
+                               capture_output=True, text=True, env=env, timeout=180)
+            failed = r.returncode != 0
+            detail = f"exited {r.returncode}: {(r.stderr or '').strip()}"
+        except (OSError, subprocess.SubprocessError) as e:
+            failed, detail = True, f"failed to run: {e}"
+        if failed:
+            log_path = lib.fleet_dir() / "mopsus" / "families-refresh.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a") as f:
+                f.write(f"{lib.ts(lib.now_utc())} fleet-families refresh {detail}\n")
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+    return 0
 
 
 def sweep(conf_path=None, db=None, dry_run=False):
@@ -1762,11 +1958,15 @@ def sweep(conf_path=None, db=None, dry_run=False):
     delivered (bin/orchestrator's own notify() already logs delivery; a
     channel outage must not turn into a re-page storm on top of it).
 
+    Kicks off `_refresh_families` first (plan 0262 D3) — detached, so this
+    never waits on it.
+
     D5: the trigger for the first-run summary is the STATE FILE being
     absent before this call — never a row count, which would collapse two
     genuine failures landing in one ordinary cycle into a single page. A
     first-ever sweep still writes a brief and a handle for every newly-seen
     failure; it just pages ONE summary for the lot instead of one each."""
+    _refresh_families(db)
     first_run = not dry_run and not _state_path().exists()
     values = load_conf(conf_path)
     rows = failed_dispatches(db)
@@ -1837,6 +2037,10 @@ def sweep(conf_path=None, db=None, dry_run=False):
                 if outcome == PENDING:
                     # Stays held and is read again next sweep, so a gate that
                     # closes again is seen. The wait is bounded like any other.
+                    if kw.pop("slot_taken", False):
+                        # plan 0259 D2: a taken slot restarts the clock
+                        entry["resume_since"] = lib.ts(lib.now_utc())
+                        continue
                     since = entry.setdefault("resume_since", lib.ts(lib.now_utc()))
                     waited = _minutes_since(since)
                     if waited is None or waited <= INTERRUPTED_PENDING_MINUTES:
@@ -1983,6 +2187,13 @@ WHERE outcome IN ('quota', 'no-verdict', 'budget')
 # `quota` rows), and it is retried on credits only while `fleet-credits` says so.
 BUDGET = "budget"
 
+# plan 0264 (plan 0237 D3): a reviewer seat set to `auto-<tier>` that held at
+# dispatch. talos records one `review_attempt` row per held slot with this
+# outcome (under `--post` only) — never in `held_review_queue`'s DEFAULT
+# outcomes (`cmd_review_probe` must never see one, review of #1544 at
+# `f9e5f776`), only when `review_retry_sweep` passes it explicitly.
+AUTO_HOLD = "auto-hold"
+
 # ADR-0021: a stop recorded as `no-verdict` is retried once, with no probe.
 NO_VERDICT = "no-verdict"
 NO_VERDICT_LIMIT = 1
@@ -1995,13 +2206,43 @@ NO_VERDICT_INFLIGHT_MINUTES = 90
 # to anchor to yet — the id is what this pattern is for.
 _PLAN_MARKER_RE = re.compile(rf"^{re.escape(fwatch.MARKER)}(\S+)\s*$", re.M)
 
-_REVIEW_LOCK = "review-retry.lock"
-
-
 def _table_exists(con, name):
     return con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
         (name,)).fetchone() is not None
+
+
+class ReviewersUnreadable(Exception):
+    """The seat's active ordinals could not be read."""
+
+
+def account_for_ordinal(repo, position, ordinal, db=None, roles=None):
+    """The account that judges a seat, by the seat's ORDER among
+    `fleet-models`' `active_ordinals(con, repo, position)` (plan 0259 D4), as
+    `bin/orchestrator`'s `expected_reviewers` reads it: fleet-models never
+    reuses an ordinal, so a re-added second reviewer is ordinal 3 and still the
+    second. A row with no position, or an ordinal not in the active list, keeps
+    the old mapping (`second_reviewer` at ordinal 2, else `reviewer`). Raises
+    ReviewersUnreadable when the list cannot be read: never settle a row on it.
+    A fleet.db with no `repo_model` table lists no ordinals."""
+    roles = roles or lib.agent_roles()
+    place = 1 if ordinal == 2 else 0
+    if position and ordinal is not None:
+        path = Path(db) if db else db_path()
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                if _table_exists(con, "repo_model"):
+                    active = fmodels.active_ordinals(con, repo, position)
+                else:
+                    active = []
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            raise ReviewersUnreadable(str(e)) from e
+        if ordinal in active and active.index(ordinal) < 2:
+            place = active.index(ordinal)
+    return roles["second_reviewer" if place == 1 else "reviewer"].account
 
 
 def _not_superseded_review_attempts(db=None, outcomes=("quota", NO_VERDICT, BUDGET)):
@@ -2036,8 +2277,11 @@ def _not_superseded_review_attempts(db=None, outcomes=("quota", NO_VERDICT, BUDG
             if con.execute(sql, args).fetchone()[0]:
                 continue
             if has_review:
-                own = roles["second_reviewer" if row["ordinal"] == 2
-                            else "reviewer"].account
+                try:
+                    own = account_for_ordinal(row["repo"], row.get("position"),
+                                              row["ordinal"], db, roles)
+                except ReviewersUnreadable:
+                    continue         # undecided: neither settled nor retried
                 sql = ("SELECT COUNT(*) FROM review WHERE repo=? AND pr=? "
                        "AND head_sha=? AND lower(reviewer)=lower(?) "
                        "AND COALESCE(dismissed, 0)=0 AND COALESCE(stale, 0)=0")
@@ -2078,7 +2322,7 @@ def held_review_queue(token, db=None, allow=None, outcomes=("quota", NO_VERDICT,
     for row in _not_superseded_review_attempts(db, outcomes):
         if allow is not None and row["repo"] not in allow:
             continue
-        reason, pr_body = _pr_liveness(forge, row, roles)
+        reason, pr_body = _pr_liveness(forge, row, roles, db)
         if reason:
             left_out(row, reason)
             continue
@@ -2090,7 +2334,26 @@ def held_review_queue(token, db=None, allow=None, outcomes=("quota", NO_VERDICT,
     return eligible
 
 
-def _pr_liveness(forge, row, roles):
+_fleet_meet = None
+_LANE_BRANCH_RE = re.compile(r"agent/tests/([^/]+)/[A-Za-z0-9._-]+")
+
+
+def _is_lane(pull):
+    """Plan 0259 D5 (plan 0258 D1's rule): a head branch `agent/tests/<plan>/<runner>`
+    and `fleet-meet`'s `lane_problem` clean for that plan. Every lane is a draft
+    until `fleet-merge` lands it, so a draft that is a lane is still live."""
+    global _fleet_meet
+    try:
+        if _fleet_meet is None:
+            _fleet_meet = _load("_fleet_meet_for_0259", BIN / "fleet-meet")
+        m = _LANE_BRANCH_RE.fullmatch(_fleet_meet.lane_branch(pull) or "")
+        return bool(m) and _fleet_meet.lane_problem(
+            pull, m.group(1), lib.agent_roles()) is None
+    except Exception:                                    # noqa: BLE001
+        return False                                     # unreadable never widens
+
+
+def _pr_liveness(forge, row, roles, db=None):
     """(reason, pr_body) — `reason` is `closed`, `merged`, `draft`,
     `head moved`, `reviewed` or `unreadable` when this row's PR is no longer a
     live review candidate at its own recorded head, else `(None, pr_body)`.
@@ -2107,7 +2370,7 @@ def _pr_liveness(forge, row, roles):
         return "unreadable", None
     if pr_body.get("state") != "open":
         return ("merged" if pr_body.get("merged") else "closed"), None
-    if pr_body.get("draft"):
+    if pr_body.get("draft") and not _is_lane(pr_body):
         return "draft", None
     cur_sha = ((pr_body.get("head") or {}).get("sha")) or None
     if cur_sha != row["head_sha"]:
@@ -2122,8 +2385,11 @@ def _pr_liveness(forge, row, roles):
                               forge, fwatch.fleetforge)
     if reviews is None:
         return "unreadable", None
-    own = roles["second_reviewer" if row["ordinal"] == 2
-                else "reviewer"].account.lower()
+    try:
+        own = account_for_ordinal(row["repo"], row.get("position"), row["ordinal"],
+                                  db, roles).lower()
+    except ReviewersUnreadable:
+        return "unreadable", None
     if any(((r.get("user") or {}).get("login") or "").lower() == own
            for r in reviews):
         return "reviewed", None
@@ -2267,16 +2533,34 @@ def _record_probe(model, outcome, db=None):
         con.close()
 
 
-def run_probe(model, db=None):
+def run_probe(model, db=None, ordinal=None):
     """D2: one reset probe, through the SAME dispatcher the review itself
     uses (`orch.review_command()`), never a Claude credential of mopsus's
     own. Exit 0 -> reset, 75 -> held, anything else (including a timeout or a
     spawn failure) -> error — an error is never read as a reset (Boundaries).
-    Always records the outcome, and returns it."""
+    Always records the outcome, and returns it.
+
+    `model` with a single registered subscription harness (`_probe_harness`,
+    plan 0248) reaches it through `--probe-harness`, as `ordinal`'s own
+    account (never defaulted away FROM 2: the ordinal IS the account,
+    Boundaries). A row with no recorded ordinal (`None` — a `review_attempt`
+    the table's own NULL allows) sends `--ordinal 1`, the same "NULL reads as
+    the first/`reviewer` seat" convention this file already applies to that
+    column elsewhere (`row["ordinal"] == 2 else "reviewer"`) — stated here
+    rather than left to talos's own `ordinal or 1` default (`dispatch-review.py`
+    `probe_limit_subscription`, plan 0061) matching it by coincidence. Every
+    other model — a Claude bucket, an ambiguous or hosted model — keeps
+    today's argv, with no `--probe-harness` and no `--ordinal`."""
     env = _clean_env()
+    argv = orch.review_command() + ["--probe-limit", "--model", model]
+    harness = _probe_harness(model)
+    if harness is not None:
+        # A call into operator/talos: ~/agent/dispatch-review.py `--probe-limit
+        # --probe-harness`, landed on talos main at 4368617 (plan 0061,
+        # merged 2026-11-22).
+        argv += ["--probe-harness", harness, "--ordinal", str(ordinal or 1)]
     try:
-        r = subprocess.run(orch.review_command() + ["--probe-limit", "--model", model],
-                           capture_output=True, text=True, env=env, timeout=2700)
+        r = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=2700)
         rc = r.returncode
     except (subprocess.TimeoutExpired, OSError):
         rc = None
@@ -2406,24 +2690,122 @@ def _attempt_retry(payload, db=None):
     return RETRY_RESUME
 
 
+def _payload_pools(payload_json, db=None):
+    """(what, pools) a `_review-lock-run` child started on this payload must hold
+    for its whole life. A gate probe takes its scope's pool
+    (`reviewslots.pool_for_scope`). A review retry takes every pool its row's
+    seats may spend, because the child's probe and, on a reset, its retry both
+    run under them; the child takes nothing of its own."""
+    try:
+        payload = json.loads(payload_json) if payload_json else {}
+    except ValueError:
+        payload = {}
+    if payload.get("gate"):
+        return "a gate probe", reviewslots.pool_for_scope(payload["gate"])
+    if payload.get("repo"):
+        return "a review retry", _review_pools(payload["repo"], payload.get("position"), db)
+    return "a review retry", set(reviewslots.POOLS)
+
+
 def _try_start_locked(payload_json, db=None, lock=None, command="_review-lock-run"):
-    """Non-blocking: claim the fleet-wide review-retry lock and start a
-    DETACHED mopsus child holding it — D2/D3/D7's "one at a time" and the
+    """Non-blocking: take a slot in every pool the work needs, or start nothing,
+    and start a DETACHED mopsus child holding them — ADR-0038's pools, and the
     boundary against holding the sweep open for a review or a probe.
 
-    `pass_fds` carries the already-locked fd across exec: flock() locks the
+    With `lock=None` (a review retry or a gate probe) the slots are
+    `reviewslots.acquire`d: all of them or none, never waiting on one while
+    holding another. A miss notes every pool the work needs for the marker
+    (ADR-0038 §4) and starts nothing.
+
+    `pass_fds` carries the already-locked fds across exec: flock() locks the
     OPEN FILE DESCRIPTION, which fork+exec duplicates rather than closes, so
-    the lock stays held by the child after this process closes its own copy
+    the locks stay held by the child after this process closes its own copies
     and returns — no window in which a second caller's own non-blocking
     attempt could slip in between "start the child" and "the child grabs the
     lock", because the child never has to grab it; it already holds it.
 
-    The drain (plan 0169) uses the same pattern with its own lock file and
-    command, so a drain lasting hours holds no probe back.
+    The drain (plan 0169) and the families refresh pass `lock=` and use the
+    same pattern with their own lock file and command, one fd each: a drain
+    lasting hours holds no probe back, and takes no pool slot.
 
     Returns True if a child was started (the retry may still, itself, find
-    nothing to do), False if the lock is already held by something else."""
-    lock_path = lib.fleet_dir() / "locks" / (lock or _REVIEW_LOCK)
+    nothing to do), False if a pool or the lock is already full."""
+    if lock is not None:
+        return _start_under_lock(payload_json, db, lock, command)
+    what, pools = _payload_pools(payload_json, db)
+    # One child per retry row at a time. The single review lock used to give
+    # that for free; with more than one slot in a pool a second sweep (or a
+    # review-probe) would start a duplicate child while the first's probe still
+    # runs, and both would reset, emit review-requeued and dispatch the same
+    # head. The row's lock is passed to the child with its slots.
+    row_fd = _row_guard(payload_json)
+    if row_fd == -1:
+        return False                 # that row's child is still running
+    slots = reviewslots.acquire(pools, _db_str(db))
+    if not slots:
+        if row_fd is not None:
+            _close_fd(row_fd)
+        _note_slot_wanted(what, pools)
+        return False
+    fds = list(slots.fds) + ([row_fd] if row_fd is not None else [])
+    argv = [sys.executable, str(BIN / "mopsus"), command,
+            ",".join(str(fd) for fd in fds), payload_json, str(db) if db else ""]
+    try:
+        subprocess.Popen(argv, env=_clean_env(), pass_fds=tuple(fds),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except BaseException:
+        slots.release()
+        if row_fd is not None:
+            _close_fd(row_fd)
+        raise
+    slots.hand_off()
+    if row_fd is not None:
+        _close_fd(row_fd, unlock=False)
+    if slots.slots:
+        _slot_state["started"] = True
+        _slot_state["started_pools"] |= set(slots.slots)
+    return True
+
+
+def _close_fd(fd, unlock=True):
+    if unlock:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _row_guard(payload_json):
+    """A locked fd on this review retry's (repo, pr, head), None for a payload
+    that is not a review retry (a gate probe), or -1 when another child already
+    holds it. Not per ordinal: a retry child resets and re-dispatches the whole
+    round at the head, so two rows of one head (an auto-hold at ordinal 1 and a
+    quota row at ordinal 2) must not each start one and double-spend it."""
+    try:
+        p = json.loads(payload_json) if payload_json else {}
+    except ValueError:
+        return None
+    if not isinstance(p, dict) or not p.get("repo") or p.get("gate"):
+        return None
+    key = hashlib.sha1(json.dumps([p.get("repo"), p.get("pr"), p.get("head")]).encode()).hexdigest()
+    path = lib.fleet_dir() / "locks" / "review-retry-rows" / f"{key}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return -1
+    return fd
+
+
+def _start_under_lock(payload_json, db, lock, command):
+    lock_path = lib.fleet_dir() / "locks" / lock
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -2432,7 +2814,7 @@ def _try_start_locked(payload_json, db=None, lock=None, command="_review-lock-ru
         os.close(fd)
         return False
     argv = [sys.executable, str(BIN / "mopsus"), command, str(fd),
-           payload_json, str(db) if db else ""]
+            payload_json, str(db) if db else ""]
     try:
         subprocess.Popen(argv, env=_clean_env(), pass_fds=(fd,),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -2443,11 +2825,14 @@ def _try_start_locked(payload_json, db=None, lock=None, command="_review-lock-ru
 
 
 def _cmd_review_lock_run(argv):
-    """`mopsus _review-lock-run <fd> <payload-json> <db-or-empty>` — never run
-    by a person; `_try_start_locked` is the only spawner. Holds the inherited
-    lock for exactly one probe, and — only on a reset — one retry, then
-    releases it."""
-    fd = int(argv[0])
+    """`mopsus _review-lock-run <fds> <payload-json> <db-or-empty>` — never run
+    by a person; `_try_start_locked` is the only spawner. `<fds>` is the
+    comma-separated list of pool slots it inherited (empty for a seat that spends
+    no subscription). Holds them for exactly one probe, and — only on a reset —
+    one retry, then releases every one."""
+    fds = [int(x) for x in argv[0].split(",") if x]
+    for fd in fds:
+        reviewslots.record_holder(fd)      # the holder is now this child, not the sweep
     payload = json.loads(argv[1])
     db = argv[2] if len(argv) > 2 and argv[2] else None
     try:
@@ -2455,12 +2840,27 @@ def _cmd_review_lock_run(argv):
             # ADR-0021 §3: nothing ran out, so there is nothing to probe for.
             _attempt_retry(payload, db=db)
             return 0
+        if payload.get("reason") == AUTO_HOLD:
+            # plan 0264 D3: `review_retry_sweep` only reaches this payload once
+            # its own read of the Auto slot has already resolved — the row's
+            # `model` column holds the stored `auto-…` value, not a model, and
+            # `run_probe` has no rule for that string. Probing it would hold
+            # this retry forever and never page (it is the limit probe D3 says
+            # an `auto-hold` row never gets).
+            _attempt_retry(payload, db=db)
+            return 0
         if payload.get("bill") == "credits":
             # plan 0146: the sweep's `decide --peek` already said credits; the
             # model is known to be answerable by the window, so nothing to probe.
             _attempt_retry(payload, db=db)
             return 0
-        outcome = run_probe(payload["model"], db=db)
+        # "ordinal" in payload at all (not just non-None) distinguishes a review
+        # retry's payload (`_retry_payload`, always carries the key) from a gate
+        # probe's (`quota_probe_sweep`, which carries none, D2) — kept as a
+        # conditional kwarg so a caller that stubs `run_probe` with the
+        # pre-plan-0248 signature (`model, db=None`) still works for a gate probe.
+        kwargs = {"ordinal": payload["ordinal"]} if "ordinal" in payload else {}
+        outcome = run_probe(payload["model"], db=db, **kwargs)
         if outcome == "reset":
             # plan 0094 D4: the answer opens the gate the probe was run for, and
             # a review probe likewise opens its own model's gate.
@@ -2470,11 +2870,16 @@ def _cmd_review_lock_run(argv):
             if payload.get("repo"):
                 _attempt_retry(payload, db=db)
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+        for fd in fds:
+            reviewslots.clear_holder(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return 0
 
 
@@ -2655,9 +3060,14 @@ def _review_path_open(queue, db=None):
 def _row_limit(row, limit):
     """(limit, reason) for a held row. A `no-verdict` row has its own limit of
     one, never more than `review_retry_limit` allows, counted over its own
-    retries (`reason`); a `quota` row keeps `review_retry_limit` (ADR-0021 §2)."""
+    retries (`reason`); a `quota` row keeps `review_retry_limit` (ADR-0021 §2).
+    An `auto-hold` row (plan 0264 D3) keeps the full limit too — waiting while
+    the seat still holds is never counted as a retry (`review_retry_sweep`'s
+    own read gate), so only an actual re-dispatch ever spends it."""
     if row["outcome"] == NO_VERDICT:
         return min(limit, NO_VERDICT_LIMIT), NO_VERDICT
+    if row["outcome"] == AUTO_HOLD:
+        return limit, AUTO_HOLD
     return limit, None
 
 
@@ -2667,6 +3077,7 @@ def _retry_payload(row, limit, reason, bill=None):
         "model": row["model"], "repo": row["repo"], "pr": row["pr"],
         "head": row["head_sha"], "kind": kind, "plan_id": plan_id,
         "lease": lease, "limit": limit, "reason": reason,
+        "ordinal": row["ordinal"], "position": row.get("position"),
     }
     if bill:
         payload["bill"] = bill
@@ -2735,6 +3146,37 @@ def _credits_retry_bill(row, reason, db=None):
     return "credits"
 
 
+def _auto_hold_still_held(row, db=None):
+    """Is the Auto reviewer slot `row` named still held, read fresh (plan
+    0264 D3)? The gate for an `auto-hold` row is this read, never `row`'s
+    own stored outcome — a read of a held Auto seat exits 0, carrying a
+    `"held"` key on the slot at this exact ordinal, never `--launch`
+    (which would write, page and retry on its own). Any read failure
+    (unreadable output, a missing program) reads as still held, the same
+    conservative default `_review_still_held` uses: unclear is never
+    evidence the seat resolved."""
+    position = row.get("position")
+    if not position:
+        return True
+    env = _clean_env()
+    if db:
+        env["FLEET_DB"] = str(db)
+    try:
+        r = subprocess.run([sys.executable, str(BIN / "fleet-models"), "reviewers",
+                            row["repo"], position, "--json"],
+                           capture_output=True, text=True, env=env, timeout=60)
+        if r.returncode != 0:
+            return True
+        rows = json.loads(r.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+    if not isinstance(rows, list):
+        return True
+    entry = next((e for e in rows if isinstance(e, dict)
+                 and e.get("ordinal") == row["ordinal"]), None)
+    return bool(entry is None or entry.get("held"))
+
+
 def review_retry_sweep(db=None, dry_run=False):
     """The D1-D3/D6 cycle `main()` runs alongside the dispatch-failure
     `sweep()` above, every invocation. `review_retry_limit <= 0` turns the
@@ -2750,7 +3192,11 @@ def review_retry_sweep(db=None, dry_run=False):
     if not token:
         return
     allow = set(fwatch.repos())
-    queue = _review_path_open(held_review_queue(token, db=db, allow=allow), db)
+    # plan 0264 D3: `auto-hold` rows join the queue only here, never in
+    # `cmd_review_probe`'s default (review of #1544 at `f9e5f776`, M1).
+    queue = _review_path_open(
+        held_review_queue(token, db=db, allow=allow,
+                          outcomes=("quota", NO_VERDICT, BUDGET, AUTO_HOLD)), db)
     if not queue:
         return
     draining = _drain_active_scopes()
@@ -2761,6 +3207,11 @@ def review_retry_sweep(db=None, dry_run=False):
     for row in queue:
         if _held_back_by_drain(row, draining):
             continue                   # the drain owns this bucket's `quota` rows (plan 0169 D1)
+        if row["outcome"] == AUTO_HOLD and _auto_hold_still_held(row, db):
+            # Passed over, not a retry: no event, no page, no spent count
+            # (plan 0264 D3) — waiting for a seat that still holds is not a
+            # failed retry.
+            continue
         row_limit, reason = _row_limit(row, limit)
         n = _review_requeue_count(row["repo"], row["pr"], row["head_sha"], db,
                                   reason=reason)
@@ -2985,8 +3436,11 @@ def _landed_since(rows, at, db=None):
     if not path.exists():
         return False
     roles = lib.agent_roles()
-    own = {roles["second_reviewer" if r["ordinal"] == 2 else "reviewer"].account.lower()
-           for r in rows}
+    try:
+        own = {account_for_ordinal(r["repo"], r.get("position"), r["ordinal"],
+                                   db, roles).lower() for r in rows}
+    except ReviewersUnreadable:
+        return False             # undecided: still in flight, so not retried
     con = sqlite3.connect(str(path))
     try:
         for stamp, stopped in con.execute(
@@ -3288,7 +3742,7 @@ def _recheck_dispatch(forge, row, db, limit, roles):
     0169 round 3 MEDIUM, "classifies candidates once and dispatches ... so
     ... the drain then retries the same head again"). Returns (reason, detail)
     to skip instead, or None to go ahead."""
-    reason, _pr_body = _pr_liveness(forge, row, roles)
+    reason, _pr_body = _pr_liveness(forge, row, roles, db)
     if reason:
         return reason, ""
     return _row_skip(forge, [row], db, limit=limit)
@@ -3757,6 +4211,9 @@ def main(argv=None):
     if argv and argv[0] == "_review-lock-run":
         # Never run by a person — see _try_start_locked's docstring.
         return _cmd_review_lock_run(argv[1:])
+    if argv and argv[0] == "_families-refresh-run":
+        # Never run by a person — see _try_start_locked's docstring.
+        return _cmd_families_refresh_run(argv[1:])
 
     ap = argparse.ArgumentParser(prog="mopsus", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3785,6 +4242,7 @@ def main(argv=None):
     if args.handle:
         return open_session(args.handle)
 
+    _slot_begin_sweep()
     try:
         n_paged, n_refused = sweep(args.conf, args.db, args.dry_run)
     except ConfigError as e:
@@ -3798,6 +4256,7 @@ def main(argv=None):
     review_retry_sweep(args.db, args.dry_run)
     stuck_sweep(args.dry_run)
     if not args.dry_run:
+        _slot_end_sweep()
         credits_window_tick(args.db)
     print(f"mopsus: {n_paged} paged, {n_refused} refused (mode not built)")
     return 2 if n_refused else 0

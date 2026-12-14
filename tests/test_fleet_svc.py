@@ -640,3 +640,151 @@ def test_off_opshost_bind_internal_writes_the_local_ledger(tmp_path):
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "OK"
     assert _read_lease(fleet, lid)["binding"] == binding
+
+
+# ---------------------------------------------------------------- --remote (plan 0255)
+
+EDGEHOST = "edgehost:svc"
+
+
+def _remote_stub_ssh(tmp_path, up=True, restart_rc=0):
+    """Fake ssh: `-O check` answers per `up`; every other call is logged with
+    its command and its stdin, and answers like a host whose unit is active."""
+    logf = tmp_path / "rssh.log"
+    ssh = tmp_path / "ssh"
+    ssh.write_text(f"""#!/bin/bash
+echo "$*" >> {logf}
+if [[ "$*" == *"-O check"* ]]; then exit {0 if up else 255}; fi
+cmd="${{@: -1}}"
+case "$cmd" in
+  "systemctl --user restart"*) echo "Job for svc failed" >&2; exit {restart_rc} ;;
+  *"show"*) printf 'MainPID=777\\nActiveState=active\\nLSTART=Mon Dec  1 10:00:00 2026\\n'; exit 0 ;;
+  cat) cat > {tmp_path}/stdin.bin; echo "sent"; echo "warn: tail" >&2; exit 3 ;;
+esac
+exit 0
+""")
+    ssh.chmod(0o755)
+    return logf
+
+
+def _remote_env(tmp_path, rows=None, **kw):
+    conf = _conf(tmp_path, rows or [_row(key=EDGEHOST, supervisor="systemd", domain="user",
+                                           primary="svc.service")])
+    env, fleet = _env(tmp_path, conf=conf, **kw)
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    return env, fleet
+
+
+def test_remote_is_opt_in_and_without_it_step_1_refuses_as_before(tmp_path):
+    env, fleet = _remote_env(tmp_path)
+    log = _remote_stub_ssh(tmp_path)
+    _lease(fleet, _lease_id(EDGEHOST), _resource(EDGEHOST), "sess-a")
+    r = _run(["restart", EDGEHOST], env)
+    assert r.returncode != 0
+    assert "fleet-svc only acts on its own host" in r.stderr
+    assert not log.exists()
+
+
+def test_remote_refuses_a_launchd_row(tmp_path):
+    env, fleet = _remote_env(tmp_path, rows=[_row(key=EDGEHOST)])
+    log = _remote_stub_ssh(tmp_path)
+    _lease(fleet, _lease_id(EDGEHOST), _resource(EDGEHOST), "sess-a")
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "launchd" in r.stderr and "systemd units only" in r.stderr
+    assert not log.exists()
+
+
+def test_remote_refuses_off_the_ledger_host(tmp_path):
+    env, fleet = _remote_env(tmp_path, ledger_host="opshost")
+    log = _remote_stub_ssh(tmp_path)
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "EUNOMIA_LEDGER_HOST" in r.stderr
+    assert not log.exists()
+
+
+def test_remote_with_no_lease_or_two_holders_refuses_before_any_ssh(tmp_path):
+    env, fleet = _remote_env(tmp_path)
+    log = _remote_stub_ssh(tmp_path)
+    (fleet / "leases").mkdir(parents=True)
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "no ACTIVE service lease" in r.stderr
+    _lease(fleet, _lease_id(EDGEHOST, 1), _resource(EDGEHOST), "sess-a")
+    _lease(fleet, _lease_id(EDGEHOST, 2), _resource(EDGEHOST), "sess-b")
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "MORE THAN ONE active lease" in r.stderr
+    assert not log.exists()
+
+
+def test_remote_with_a_lease_restarts_over_ssh_and_binds_the_remote_pid(tmp_path):
+    env, fleet = _remote_env(tmp_path)
+    log = _remote_stub_ssh(tmp_path)
+    lid = _lease_id(EDGEHOST)
+    _lease(fleet, lid, _resource(EDGEHOST), "sess-a")
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    restart = [l for l in lines if "systemctl --user restart svc.service" in l]
+    assert len(restart) == 1
+    assert "ControlMaster=no" in restart[0] and "ProxyCommand=false" in restart[0]
+    assert " edgehost " in restart[0]
+    b = _read_lease(fleet, lid)["binding"]
+    assert b["pid"] == 777 and b["started_at"] == "Mon Dec  1 10:00:00 2026"
+    assert b["label"] == "svc.service"
+
+
+def test_remote_with_no_control_master_refuses_and_runs_nothing(tmp_path):
+    env, fleet = _remote_env(tmp_path)
+    log = _remote_stub_ssh(tmp_path, up=False)
+    lid = _lease_id(EDGEHOST)
+    _lease(fleet, lid, _resource(EDGEHOST), "sess-a")
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "no ssh ControlMaster" in r.stderr
+    assert all("-O check" in l for l in log.read_text().splitlines())
+    assert "binding" not in _read_lease(fleet, lid)
+
+
+def test_remote_restart_failure_names_the_remote_stderr(tmp_path):
+    env, fleet = _remote_env(tmp_path)
+    _remote_stub_ssh(tmp_path, restart_rc=1)
+    _lease(fleet, _lease_id(EDGEHOST), _resource(EDGEHOST), "sess-a")
+    r = _run(["restart", "--remote", EDGEHOST], env)
+    assert r.returncode != 0 and "Job for svc failed" in r.stderr
+
+
+def test_remote_pid_of_an_inactive_unit_is_none(tmp_path, monkeypatch):
+    mod = _load_mod(tmp_path, _conf(tmp_path, [_row(key=EDGEHOST, supervisor="systemd",
+                                                    domain="user", primary="svc.service")]))
+    row = mod._parse_services_conf()[EDGEHOST]
+    monkeypatch.setattr(mod, "_ssh_call", lambda h, c, t=10, stdin=None: (
+        0, "MainPID=0\nActiveState=inactive\n", ""))
+    assert mod._current_pid(row, remote=True) == (None, None)
+    monkeypatch.setattr(mod, "_ssh_call", lambda h, c, t=10, stdin=None: (
+        0, "MainPID=55\nActiveState=activating\n", ""))
+    assert mod._current_pid(row, remote=True) == (None, None)
+
+
+def test_ssh_call_passes_stdin_through_and_returns_the_stderr_tail(tmp_path, monkeypatch):
+    _remote_stub_ssh(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    mod = _load_mod(tmp_path, _conf(tmp_path, [_row()]))
+    src = tmp_path / "payload"
+    src.write_bytes(b"\x00bin\xffary")
+    with open(src, "rb") as fh:
+        res = mod._ssh_call("edgehost", "cat", 10, stdin=fh)
+    assert res == (3, "sent\n", "warn: tail")
+    assert (tmp_path / "stdin.bin").read_bytes() == b"\x00bin\xffary"
+    assert mod._ssh_run("edgehost", "cat") is None                # non-zero exit -> None
+    assert mod._ssh_run("edgehost", "true") == ""                 # zero exit -> stdout
+
+
+def test_ssh_call_is_none_with_no_master_and_caps_the_stderr_tail(tmp_path, monkeypatch):
+    log = _remote_stub_ssh(tmp_path, up=False)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    mod = _load_mod(tmp_path, _conf(tmp_path, [_row()]))
+    assert mod._ssh_call("edgehost", "true") is None
+    assert mod._ssh_call("-oProxyCommand=x", "true") is None
+    ssh = tmp_path / "ssh"
+    ssh.write_text('#!/bin/bash\n[[ "$*" == *"-O check"* ]] && exit 0\n'
+                   'python3 -c "import sys; sys.stderr.write(\'e\' * 5000)"; exit 1\n')
+    rc, out, err = mod._ssh_call("edgehost", "true")
+    assert rc == 1 and len(err) == 2000

@@ -14,7 +14,9 @@ until that happened.
 This program, its unit, its configuration, the deploy key and the
 known-hosts file it reads are all installed by the owner, by hand, each
 time one of them changes — never by this repository's own merges. The one
-script that does it is operator/hosttools plan 0035. This repository's own
+script that does it is operator/hosttools plan 0035. The sudoers files
+on this host are the owner's to install in the same way; this job adds no
+sudoers line and never writes one. This repository's own
 pull request only ships the source; nothing on opshost changes until that
 script runs.
 
@@ -54,26 +56,58 @@ script runs.
 ## What to do about a skip or a failure
 
 `bin/fleet-root-install status` prints the last run's result without
-needing root. Every reason it can print is named in
-`docs/declared-behaviour/fleet-root-install.md`; most are the job
-correctly declining to act on something it cannot verify:
+needing root. The result file is
+`/usr/local/var/fleet/root-install-result.json`; the commit last installed
+for each pin is beside it, in `/usr/local/var/fleet/root-install-state.json`.
+Every reason below is quoted as the result prints it, and is declared in
+`docs/declared-behaviour/fleet-root-install.md`. Most are the job correctly
+declining to act on something it cannot verify.
 
-- **A pin's commit is older than the last install, or the pin has nothing
-  recorded yet and is not at `origin/main`.** This job never goes
-  backwards. Rolling a pin's installed files back to an older reviewed
-  commit is an owner step, by hand, with `sudo install` — the same
-  reinstall `bin/fleet-install-copies` (plan 0251) already does, run once
-  for that file.
-- **A row is not on root's `allow` list, or is one of the paths this job
-  never installs.** A file newly added to `config/installed-copies.conf`
-  is installed by hand once, and the owner adds its installed path to
-  root's own configuration before this job will ever touch it (ADR-0034
-  §5). The job's own program, its unit, its configuration and the secret
-  guard are never on that list, by design — see `docs/secret-guard.md` for
-  the guard's own reinstall.
-- **A row is missing, not a regular file, or not root-owned.** Something
-  removed or replaced the installed file outside this job. Investigate
-  before reinstalling by hand; this job creates nothing.
+A pin skipped whole (none of its rows are touched):
+
+- **`pin HEAD is not a commit id`.** The pin's `HEAD` does not resolve to a
+  40-character commit id: its `HEAD` names a branch instead of a commit,
+  or the pin is damaged. The job reads `HEAD` as a file and follows no
+  branch name, so look at the pin and put it back at a commit. Nothing is
+  installed for it until then.
+- **`no root clone for this pin`.** Root's configuration has no `pin` row
+  for it. The owner adds the row, and the clone it names, with the
+  hosttools script below; until then this pin's files are reinstalled by
+  hand.
+- **`commit is not on main`.** The pin's commit is not `origin/main` in
+  root's clone, nor an ancestor of it. Either the pin holds something that
+  never merged (investigate: this is the case the job exists to refuse), or
+  root's clone could not fetch and is behind; the result says when a fetch
+  failed, and the next run that fetches clears it.
+- **`commit is older than the last install`**, or **`no install recorded
+  yet and the pin is not at main`.** This job never goes backwards. Rolling
+  a pin's installed files back to an older reviewed commit is an owner
+  step, by hand, with `sudo install`: the same reinstall
+  `bin/fleet-install-copies` (plan 0251) already does, run once for that
+  file.
+
+A row skipped (nothing is installed for it):
+
+- **`not on root's list`**, or **`never installed by this job`.** A file
+  newly added to `config/installed-copies.conf` is installed by hand once,
+  and the owner adds its installed path to root's own configuration before
+  this job will ever touch it (ADR-0034 §5). The job's own program, its
+  unit, its configuration and the secret guard are never installed by this
+  job, by design; see `docs/secret-guard.md` for the guard's own reinstall.
+- **`outside the install root`.** The row's installed path resolves outside
+  `/usr/local/libexec/fleet/`, usually through a symlink. The owner looks
+  at what the path points at and removes the link; this job never follows
+  one out of its tree.
+- **`missing`**, **`not a regular file`**, or **`not root-owned`.**
+  Something removed or replaced the installed file outside this job.
+  Investigate before reinstalling by hand; this job creates nothing.
+- **`not a file at this commit`.** The manifest names a file that is not a
+  regular file in root's clone at the pin's commit: the row is wrong, or
+  the file was moved. Fix the row in `config/installed-copies.conf` by pull
+  request; the row installs on the run after that merge reaches the pin.
+
+Not a skip:
+
 - **A row failed.** The `install` call ran but the file's digest did not
   match the blob afterward. The pin's state is not advanced past its last
   good commit, so the next run tries this row again once the problem is

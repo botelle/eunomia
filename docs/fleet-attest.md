@@ -49,16 +49,26 @@ Notes that are easy to get wrong:
   had a reviewer approval at the head, and how many were authored by the owner.
 - A8 counts records with `source` `late` or `backfill` separately; they are not
   exceptions. Expect them for the time before the recorder ran.
-- An A7 snapshot is written to `protection/<owner>/<repo>.json`. The first is a
-  baseline, not an exception.
+- An A7 snapshot is written to
+  `protection/<owner>/<repo>/<YYYYMMDDTHHMMSSZ>-<sha12>.json`, one new file per
+  change, because `fleet-record publish` never overwrites a published path. The
+  last snapshot is the greatest such name across the evidence checkout and the
+  spool, or the legacy single file `protection/<owner>/<repo>.json` when there is
+  none (it counts as the oldest). An unchanged rule writes nothing; a change,
+  including a return to an earlier rule, writes a new file and is a
+  `control-change`. The first snapshot is a baseline, not an exception.
+- A2 does not apply to an agent-merged `tests` pull request: it has no `Plan:`
+  by construction (`Tests-for:` instead), and is recognised by its files, all
+  under `tests/lane/`, as A6 does. A3-A5 still run.
 
 ## Exceptions and dispositions
 
-Every exception has a stable id, `<check>-<owner>--<repo>-<key>`, with no `/`.
-`<key>` is the commit's first 12 characters for a per-commit exception; for a
-repository-level one it is the 12 characters of the tip (`history-rewritten`,
-"no start SHA"), of the snapshot (a protection change) or of the ledger line (an
-autonomy change). Classes are listed in `docs/change-management.md` §5.
+Every exception has a stable id, `<check>-<class>-<owner>--<repo>-<key>`, with no
+`/` (plan 0278 D8; the pre-0278 form had no class). `<key>` is the commit's first 12
+characters for a per-commit exception; `<old start>..<new tip>` (12 each) for
+`history-rewritten`; `nostart` for "no start SHA"; the snapshot's 12 characters
+(a protection change); the ledger event's id (an autonomy change). See "Plan 0278:
+exception ids" below, and `docs/change-management.md` §5 for the classes.
 
 To give an exception a disposition, the owner adds `dispositions/<id>.md` to
 `operator/recordstore` by pull request. The report shows it `disposed` if that
@@ -84,7 +94,7 @@ starting at 2) over the same starting points and names the report it follows.
 ## Running `check` for an ad-hoc period
 
 ```bash
-bin/fleet-attest check --from operator/eunomia=<sha> --from operator/ladon=<sha>
+bin/fleet-attest check --from operator/eunomia=<sha> --from operator/trusthost=<sha>
 bin/fleet-attest check --no-page          # read the result without paging
 ```
 
@@ -95,3 +105,21 @@ bin/fleet-attest check --no-page          # read the result without paging
 `FLEET_ATTEST_STATE`. The clones are fetch-only.
 
 The launchd unit that schedules this is plan 0121's.
+
+## Plan 0278: exception ids
+
+An exception id is `<check>-<class>-<owner>--<repo>-<key>`; the class is in the id so
+an unrecorded direct push that is also the rewritten tip is two exceptions. Keys:
+sha12 of the commit (per-commit), `<old start sha12>..<new tip sha12>`
+(`history-rewritten`), the ledger event's id (`control-change` from the ledger), the
+sha12 of the snapshot (a protection change), `nostart` ("no start SHA", so it keeps
+one id until `--from` is supplied and pages once).
+
+A disposition file named with the old id form still disposes the one exception of the
+new form that shares its check and key. When two do, it disposes neither and the report
+names the file as ambiguous. The old id of "no start SHA" was keyed to the tip of the
+day, but an old-form A1 id carries no class: a per-commit disposition (an unrecorded
+direct push) has the same name and its commit is in the tip's history too. So an
+old-form file whose key is an earlier commit disposes nothing; the report names it as
+ambiguous and names the new-form file that would dispose the exception. Disposition files are the owner's record and are never
+renamed.

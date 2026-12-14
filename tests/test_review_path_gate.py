@@ -258,6 +258,62 @@ def test_a_missing_pin_directory_exits_75(fq, pin, monkeypatch, tmp_path):
     assert code == 75 and "FileNotFoundError" in line
 
 
+# --- plan 0237: a --launch call is never run by the probe --------------------------
+
+
+def test_a_launch_call_is_never_run_whatever_its_rule(fq, pin, tmp_path):
+    """The probe runs the dispatcher's contract argv as written (plan 0237 H1):
+    a reviewers call that carries --launch is skipped like a call with no rule
+    here, even when it is filed under a rule the probe does implement."""
+    bindir, contract = pin
+    log = tmp_path / "ran"
+    launch = {"id": "fleet-models-reviewers-launch", "program": "fleet-models",
+              "argv": ["reviewers", "{repo}", "{position}", "--json", "--launch"],
+              "positions": ["code_reviewer"],
+              "accept": {"rule": "json-list-first-ordinal-1-or-held"}}
+    data = json.loads(contract.read_text())
+    data["calls"].append(launch)
+    contract.write_text(json.dumps(data))
+    f = bindir / "fleet-models"
+    f.write_text("#!/bin/sh\n"
+                 f'case " $* " in *" --launch "*) echo ran >> {log}; exit 1 ;; esac\n'
+                 'echo \'[{"ordinal": 1, "model": "m"}]\'\n')
+    f.chmod(0o755)
+    code, line, entry = fq.probe_review_path("operator/x")
+    assert code == 0 and "fleet-models-reviewers-launch" in line
+    assert not log.exists()
+    # It has a rule; it was skipped for the flag, and the line says so.
+    assert "not run, --launch: fleet-models-reviewers-launch" in line
+    assert "no rule: fleet-models-reviewers-launch" not in line
+
+
+def test_a_launch_call_with_a_lost_exec_bit_still_closes_the_gate(fq, pin, tmp_path):
+    bindir, contract = pin
+    launch = {"id": "fleet-models-reviewers-launch", "program": "fleet-launch-only",
+              "argv": ["reviewers", "{repo}", "{position}", "--json", "--launch"],
+              "positions": ["code_reviewer"],
+              "accept": {"rule": "json-list-first-ordinal-1-or-held"}}
+    data = json.loads(contract.read_text())
+    data["calls"].append(launch)
+    contract.write_text(json.dumps(data))
+    code, line, entry = fq.probe_review_path("operator/x")
+    assert code == 75 and entry == "fleet-models-reviewers-launch"
+    assert "not executable" in line
+    assert "(not run: --launch)" in line
+
+
+@pytest.mark.parametrize("stdout,ok", [
+    ('[{"ordinal": 1}]', True),
+    ('{"held": [{"position": "code_reviewer", "ordinal": 1, "tier": "complex", '
+     '"reasons": {}, "next_check": "2026-11-20T00:00:00Z"}]}', True),
+    ('{"held": []}', False),
+    ('{}', False),
+])
+def test_the_or_held_rule_accepts_a_list_or_a_held_object(fq, stdout, ok):
+    call = {"id": "x", "accept": {"rule": "json-list-first-ordinal-1-or-held"}}
+    assert fq._accepts(call, stdout) is ok
+
+
 def test_the_cli_prints_one_line_and_exits_with_the_code(fq, pin, capsys):
     assert fq.main(["probe-review-path", "operator/x"]) == 0
     assert fq.gate("review-path:operator/x") is None      # nothing to open
@@ -391,6 +447,30 @@ def test_the_sweep_also_holds_and_leaves_the_resume_request_unconsumed(
     assert mod.cycle() == 1
     assert _wait_spawns(log, 2)[-1].startswith("--resume ")
     assert con.execute(consumed, (dead,)).fetchone()[0] is not None
+
+
+def test_the_sweeps_redispatch_obeys_the_gate_and_waits_for_it(
+        pin, tmp_path, monkeypatch):
+    """eunomia#806: a `redispatch` comment on a closed marked PR, in a
+    repository whose review path is held, starts nothing, retires nothing and
+    leaves the comment unconsumed; the first cycle after the gate opens
+    dispatches."""
+    from test_fleet_watch import _merged_pr, _redispatch
+    orch, log = _stub_orchestrator(tmp_path)
+    fd = tmp_path / ".fleet"
+    mod = _fw_load(fd, FLEET_WATCH_REPOS="operator/x", FLEET_OPERATOR_UID="3")
+    _fw_wire(mod, _api_factory(pulls=[_merged_pr()], comments=[_redispatch()],
+                               plan_text=PLAN_ANY_REPO), orch)
+    monkeypatch.setattr(mod, "notify", lambda t, b, *a, **k: True)
+    dead = _orphaned_lease(mod, fd)
+    (pin[0] / "fleet-config").chmod(0o644)
+    assert mod.cycle() == 0
+    assert len(_wait_spawns(log, 1)) == 1                # only the seed spawn
+    assert mod.lib.read_lease(dead)["state"] != "released"
+    (pin[0] / "fleet-config").chmod(0o755)               # the same cycle, the path fixed
+    assert mod.cycle() == 1
+    assert len(_wait_spawns(log, 2)) == 2
+    assert mod.lib.read_lease(dead)["state"] == "released"
 
 
 def _orphaned_lease(mod, fd, plan_id="0009-thing"):
@@ -598,7 +678,7 @@ def _held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch, **kw):
     return lease, db, conf, forge
 
 
-@pytest.mark.parametrize("why", ["head moved", "closed", "slot", "limit"])
+@pytest.mark.parametrize("why", ["head moved", "closed", "limit"])
 def test_a_failed_check_gives_no_resume_and_an_ordinary_page(
         why, mp, fc, fq, pin, tmp_path, monkeypatch, pages):
     lease, db, conf, forge = _held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch)
@@ -608,28 +688,28 @@ def test_a_failed_check_gives_no_resume_and_an_ordinary_page(
     elif why == "closed":
         forge.pulls[("operator/mech", 7)] = _open_pr(state="closed")
         want = "is not open"
-    elif why == "slot":
-        import fcntl
-        lock = mp.lib.fleet_dir() / "locks" / mp._REVIEW_LOCK
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        want = "slot is taken"
     else:
         monkeypatch.setattr(mp, "review_retry_limit", lambda db=None: 1)
         monkeypatch.setattr(mp, "_review_requeue_count", lambda *a, **k: 1)
         want = "limit reached"
     n = len(pages)
-    try:
-        assert mp.sweep(conf_path=conf, db=db) == (1, 0)
-    finally:
-        if why == "slot":
-            os.close(fd)
+    assert mp.sweep(conf_path=conf, db=db) == (1, 0)
     assert len(pages) == n + 1
     assert _requests(db) == [] and _ledger(tmp_path, "review-requeued") == []
     entry = mp._load_state()["leases"][lease]
     assert "held" not in entry
     assert want in mp._read_brief(entry["handle"])
+
+
+def test_a_taken_slot_holds_the_resume_and_does_not_page(
+        mp, fc, fq, pin, tmp_path, monkeypatch, pages):
+    from test_mopsus_review_retry import _slot_taken
+    lease, db, conf, forge = _held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch)
+    n = len(pages)
+    with _slot_taken(mp):
+        mp.sweep(conf_path=conf, db=db)
+    assert len(pages) == n
+    assert _requests(db) == [] and _ledger(tmp_path, "review-requeued") == []
 
 
 def test_a_resume_counts_on_the_counter_a_quota_retry_uses(

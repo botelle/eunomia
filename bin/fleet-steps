@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+"""fleet-steps — print the steps of a plan's dispatch, from config/dispatch-steps.json.
+
+The list is the one place the dispatch's steps are held (plan 0289). The diagram
+generator takes its step boxes from it, and a client takes its strip of steps from
+`list --format json`. `show` (plan 0290) prints the state of each step of one or
+more plans, read from the records eunomia already keeps. Read-only.
+
+Does not import fleet-plan: the seven ledger stage names are written here and a test
+pins them equal to STAGE_NAMES in bin/fleet-plan, and `show` runs `fleet-plan ledger`
+as a subprocess, once per call. `follow` (plan 0291) prints one JSON line per step change as the run logs, the event log and
+`fleet.db` change; it never calls `show` or the ledger. `show` loads fleetlib by path, for the one liveness
+verdict (`is_orphaned`) every reader of a lease uses.
+
+The list is checked on every read. A bad list is exit 2, one line on stderr naming
+the entry, and nothing on stdout.
+"""
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+LIST = Path(__file__).resolve().parent.parent / "config" / "dispatch-steps.json"
+
+STAGE_NAMES = ("submitted", "approved", "test", "implementation", "ci", "review", "merged")
+KEYS = ("id", "label", "boxes", "lane", "actor", "strip", "stage")
+LANES = ("plan", "build", "test", "meet")
+ACTORS = ("agent", "mechanical", "human")
+STRIPS = ("always", "when-run", "never")
+ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+
+BIN = Path(__file__).resolve().parent
+
+STATES = ("empty", "running", "waiting", "completed", "failed", "skipped", "unknown")
+USAGE = ("usage: fleet-steps list [--format text|json]\n"
+         "       fleet-steps show --repo <owner/repo> [--format text|json] <plan path>...\n"
+         "       fleet-steps show --repo <owner/repo> [--format text|json] "
+         "--pull-request <n> [--pull-request <n>]...\n"
+         "       fleet-steps follow [--since <RFC 3339 time>]")
+
+
+class BadList(Exception):
+    pass
+
+
+def check(doc):
+    """Raise BadList, naming the entry, unless `doc` is a valid list."""
+    if not isinstance(doc, dict) or set(doc) != {"steps"} or not isinstance(doc["steps"], list):
+        raise BadList('the file is not {"steps": [...]}')
+    seen = set()
+    for n, st in enumerate(doc["steps"], 1):
+        if not isinstance(st, dict):
+            raise BadList(f"step {n}: not an object")
+        name = f"step {n} ({st['id']})" if isinstance(st.get("id"), str) else f"step {n}"
+        for k in KEYS:
+            if k not in st:
+                raise BadList(f"{name}: missing key {k!r}")
+        for k in st:
+            if k not in KEYS:
+                raise BadList(f"{name}: unknown key {k!r}")
+        sid = st["id"]
+        if not isinstance(sid, str) or not ID_RE.match(sid):
+            raise BadList(f"{name}: id does not match {ID_RE.pattern}")
+        if sid in seen:
+            raise BadList(f"{name}: duplicate id")
+        seen.add(sid)
+        if not isinstance(st["label"], str) or not st["label"]:
+            raise BadList(f"{name}: label is not a non-empty string")
+        boxes = st["boxes"]
+        if not isinstance(boxes, list) or not boxes or not all(isinstance(b, str) and b for b in boxes):
+            raise BadList(f"{name}: boxes is empty or not a list of titles")
+        for k, allowed in (("lane", LANES), ("actor", ACTORS), ("strip", STRIPS)):
+            if st[k] not in allowed:
+                raise BadList(f"{name}: {k} {st[k]!r} is not one of {', '.join(allowed)}")
+        if st["stage"] is not None and st["stage"] not in STAGE_NAMES:
+            raise BadList(f"{name}: stage {st['stage']!r} is not a ledger stage or null")
+
+
+def load(path=LIST):
+    """Return (steps, list_version) from the file at `path`, or raise BadList."""
+    try:
+        raw = Path(path).read_bytes()
+        doc = json.loads(raw)
+    except (OSError, ValueError) as err:
+        raise BadList(f"cannot read {Path(path).name}: {type(err).__name__}") from None
+    check(doc)
+    return doc["steps"], hashlib.sha256(raw).hexdigest()[:12]
+
+
+def render(steps, version, fmt):
+    if fmt == "json":
+        return json.dumps({"list_version": version, "steps": steps}, ensure_ascii=False) + "\n"
+    return "".join("\t".join((s["id"], s["label"], s["lane"], s["actor"], s["strip"], s["stage"] or "-")) + "\n"
+                   for s in steps)
+
+
+# ------------------------------------------------------------------- show
+# Plan 0290. The rules are in docs/plan-steps.md; each handler below is one row of
+# its table. Nothing here writes, and nothing here calls the forge: a pull request's
+# state is the `pull_request` index's row.
+
+class Unreadable(Exception):
+    """A record this step depends on could not be read: the step reads `unknown`."""
+
+
+_LOG_LINE = re.compile(r"^(\S+) (\S+)(?: (.*))?$")
+_FACT = re.compile(r"(\w+)=(\S+)")
+_PLAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _fleetlib():
+    loader = importlib.machinery.SourceFileLoader("fleetlib_for_steps", str(BIN / "fleetlib.py"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("fleetlib_for_steps", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def rfc(value):
+    """RFC 3339 UTC seconds from an ISO string or a Unix time, or None."""
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            dt = datetime.fromtimestamp(value, tz=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_ledger(repo, paths):
+    """`fleet-plan ledger --format json` for these plan paths: one call for them all.
+    A test replaces this function; there is no flag for it."""
+    r = subprocess.run([sys.executable, str(BIN / "fleet-plan"), "ledger", "--format", "json",
+                        "--repo", repo, *paths], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise Unreadable("ledger")
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        raise Unreadable("ledger") from None
+
+
+def step(state, tries=0, pr=None, since=None):
+    return {"state": state, "tries": tries, "pull_request": pr, "since": rfc(since)}
+
+
+UNKNOWN = step("unknown")
+EMPTY = step("empty")
+
+
+class Records:
+    """What one `show` call reads, held once: the database (read-only), the run-log
+    directory and the lease files. Every read that fails raises Unreadable."""
+
+    def __init__(self, repo):
+        self.repo = repo.lower()
+        self.lib = _fleetlib()
+        self.work = self.lib.work_root()
+        self.con = None
+        self._live = {}
+        self._lanes = None
+        self._sync = None
+        db = Path(os.environ.get("FLEET_DB") or self.lib.fleet_dir() / "fleet.db").expanduser()
+        if db.is_file():
+            try:
+                self.con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+                self.con.row_factory = sqlite3.Row
+                self.con.execute("PRAGMA query_only = ON")
+            except sqlite3.Error:
+                self.con = None
+
+    def q(self, sql, params=()):
+        if self.con is None:
+            raise Unreadable("fleet.db")
+        try:
+            return [dict(r) for r in self.con.execute(sql, params)]
+        except sqlite3.Error:
+            raise Unreadable("table") from None
+
+    def pull_request(self, number):
+        """The index's row for this pull request, or None when the index is fully read
+        and has none. An index that is not fully read cannot say a row is absent."""
+        rows = self.q("SELECT state, opened_at, closed_at, merged_at FROM pull_request "
+                      "WHERE lower(repo)=? AND number=?", (self.repo, number))
+        if rows:
+            return rows[0]
+        if self._sync is None:
+            sync = self.q("SELECT complete_through FROM pull_request_sync WHERE id=1")
+            self._sync = bool(sync) and sync[0]["complete_through"] is not None
+        if not self._sync:
+            raise Unreadable("pull_request_sync")
+        return None
+
+    def dispatches(self, plan):
+        return self.q("SELECT lease, started_ts FROM dispatch WHERE lower(repo)=? AND plan_id=? "
+                      "ORDER BY started_ts, lease", (self.repo, plan))
+
+    def log(self, name):
+        """The parsed lines of logs/<name>.log: [(ts, phase, {facts})]."""
+        try:
+            text = (self.work / "logs" / f"{name}.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raise Unreadable("run log") from None
+        out = []
+        for line in text.splitlines():
+            m = _LOG_LINE.match(line)
+            if m:
+                out.append((m.group(1), m.group(2), dict(_FACT.findall(m.group(3) or ""))))
+        return out
+
+    def lease_live(self, lease_id):
+        """The heartbeat verdict, never the lease's own state field (plan 0179)."""
+        if lease_id not in self._live:
+            try:
+                rec = self.lib.read_lease(lease_id)
+            except SystemExit:
+                rec = None
+            self._live[lease_id] = bool(rec) and rec.get("state") in ("assigned", "active") \
+                and not self.lib.is_orphaned(rec)
+        return self._live[lease_id]
+
+    def live_lanes(self, plan):
+        """The runners of this plan whose lane lease is live (`lane:<plan>/<runner>`)."""
+        if self._lanes is None:
+            self._lanes = set()
+            for rec in self.lib.all_leases():
+                note = rec.get("note") or ""
+                if rec.get("state") in ("assigned", "active") and note.startswith("lane:") \
+                        and self.lib.resource_of(rec).get("repo") == self.repo \
+                        and not self.lib.is_orphaned(rec):
+                    self._lanes.add(note)
+        return {n.rsplit("/", 1)[-1] for n in self._lanes if n.startswith(f"lane:{plan}/")}
+
+
+# --- the steps, one handler each. `ctx` carries the plan, its filing pull request, the
+# --- ledger row (None when there is none to read) and the records.
+
+class Ctx:
+    def __init__(self, rec, plan, filing, row, on_main, ledger_ok):
+        self.rec, self.plan, self.filing = rec, plan, filing
+        self.row, self.on_main, self.ledger_ok = row, on_main, ledger_ok
+        self._cache = {}
+
+    def once(self, key, fn):
+        if key not in self._cache:
+            try:
+                self._cache[key] = ("ok", fn())
+            except Unreadable as e:
+                self._cache[key] = ("err", e)
+        kind, val = self._cache[key]
+        if kind == "err":
+            raise val
+        return val
+
+    def lane_rows(self):
+        return self.once("lane_run", lambda: self.rec.q(
+            "SELECT runner, started_at, ended_at, spawned, outcome, pr FROM lane_run "
+            "WHERE lower(repo)=? AND plan=? ORDER BY started_at, run_id", (self.rec.repo, self.plan)))
+
+    def dispatches(self):
+        return self.once("dispatch", lambda: self.rec.dispatches(self.plan))
+
+    def test_pr(self):
+        prs = [r["pr"] for r in self.lane_rows() if r["pr"] is not None]
+        return prs[-1] if prs else None
+
+
+def s_planning(ctx):
+    if ctx.filing is None:
+        raise Unreadable("filing pull request")
+    row = ctx.rec.pull_request(ctx.filing)
+    if row is None:
+        return step("empty", 0, ctx.filing)
+    return step("completed", 1, ctx.filing, row["opened_at"])
+
+
+JOB_STATE = {"done": "completed", "failed": "failed", "queued": "running", "claimed": "running",
+             "held": "waiting", "skipped": "skipped"}
+
+
+def s_plan_review(ctx):
+    if ctx.filing is None:
+        raise Unreadable("filing pull request")
+    jobs = ctx.rec.q("SELECT state, attempts, created_at, updated_at FROM plan_review_job "
+                     "WHERE lower(repo)=? AND pr=? ORDER BY created_at, updated_at",
+                     (ctx.rec.repo, ctx.filing))
+    live = [j for j in jobs if j["state"] != "superseded"]
+    tries = sum(j["attempts"] or 0 for j in jobs)
+    if live:
+        newest = live[-1]
+        state = JOB_STATE.get(newest["state"])
+        if state is None:
+            raise Unreadable("plan_review_job state")
+        if state in ("completed", "failed"):
+            tries = max(tries, 1)
+        return step(state, tries, ctx.filing, newest["updated_at"])
+    row = ctx.rec.pull_request(ctx.filing)
+    if row is None or row["state"] == "open":
+        return step("empty", 0, ctx.filing)
+    return step("skipped", tries, ctx.filing, row["merged_at"] or row["closed_at"])
+
+
+def s_merge_plan(ctx):
+    if ctx.filing is None:
+        raise Unreadable("filing pull request")
+    row = ctx.rec.pull_request(ctx.filing)
+    if row is None:
+        return step("empty", 0, ctx.filing)
+    if row["state"] == "open":
+        return step("waiting", 0, ctx.filing, row["opened_at"])
+    if row["state"] == "merged":
+        return step("completed", 1, ctx.filing, row["merged_at"])
+    return step("skipped", 1, ctx.filing, row["closed_at"])
+
+
+def s_ignition(ctx):
+    if not ctx.on_main:
+        return EMPTY
+    runs = ctx.dispatches()
+    if runs:
+        return step("completed", len(runs), None, runs[0]["started_ts"])
+    since = None
+    if ctx.row is not None:
+        since = ((ctx.row.get("stages") or {}).get("approved") or {}).get("completed_at")
+    return step("waiting", 0, None, since)
+
+
+def s_implementation_lane(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    runs = ctx.dispatches()
+    if not runs:
+        return EMPTY
+    lease = runs[-1]["lease"]
+    log = ctx.rec.log(lease)
+    routed = [ts for ts, phase, _ in log if phase == "routed"]
+    if routed:
+        return step("completed", len(runs), None, routed[-1])
+    if ctx.rec.lease_live(lease):
+        return step("running", len(runs), None, runs[-1]["started_ts"])
+    return step("failed", len(runs), None, log[-1][0] if log else runs[-1]["started_ts"])
+
+
+LEDGER_STATES = {"empty", "running", "completed", "failed"}
+
+
+def _stage(ctx, name):
+    if ctx.plan is None or not ctx.on_main:
+        return None
+    if not ctx.ledger_ok or ctx.row is None:
+        raise Unreadable("ledger")
+    stage = (ctx.row.get("stages") or {}).get(name)
+    if not isinstance(stage, dict) or stage.get("state") not in LEDGER_STATES | {"unknown"}:
+        raise Unreadable("ledger stage")
+    if stage["state"] == "unknown":
+        raise Unreadable("ledger stage")
+    return stage
+
+
+def _from_stage(stage):
+    since = (stage.get("completed_at") or stage.get("failed_at")
+             or stage.get("attempt_started_at") or stage.get("started_at"))
+    return step(stage["state"], stage.get("attempts") or 0, stage.get("pr"), since)
+
+
+def ledger_step(name):
+    def handler(ctx):
+        stage = _stage(ctx, name)
+        return EMPTY if stage is None else _from_stage(stage)
+    return handler
+
+
+def s_merge_code(ctx):
+    stage = _stage(ctx, "merged")
+    if stage is None:
+        return EMPTY
+    if stage["state"] == "completed":
+        return _from_stage(stage)
+    waits = ctx.row.get("waits_on") or {}
+    if waits.get("kind") == "merge":
+        return step("waiting", 0, waits.get("pr") or stage.get("pr"), waits.get("since"))
+    return EMPTY
+
+
+def s_test_lane(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    if ctx.rec.live_lanes(ctx.plan):
+        return step("running", 1, None, None)
+    logs = []
+    for path in sorted((ctx.rec.work / "logs").glob(f"lane--{ctx.plan}--*.log")):
+        lines = ctx.rec.log(path.stem)
+        if lines:
+            logs.append((lines[-1][0], path.name, lines))
+    if not logs:
+        return EMPTY
+    lines = max(logs, key=lambda x: (x[0], x[1]))[2]
+    phases = [p for _, p, _ in lines]
+    tries = max(1, phases.count("gate-start"))
+    last_bundle = max((i for i, p in enumerate(phases) if p == "bundle"), default=None)
+    refused = [i for i, p in enumerate(phases) if p == "refused" and (last_bundle is None or i > last_bundle)]
+    if refused:
+        return step("failed", tries, None, lines[refused[-1]][0])
+    if last_bundle is not None:
+        return step("completed", tries, None, lines[last_bundle][0])
+    return step("failed", tries, None, lines[-1][0])
+
+
+# The tester's outcomes (docs/plan-steps.md): what bin/fleet-lane writes for a row that
+# spawned the vendor. `completed` is a tester that ran to its end; `failed` one that
+# ran and did not.
+TESTER_OUTCOME = {"pr-opened": "completed", "no-tests": "completed", "landing-failed": "completed",
+                  "vendor-error": "failed", "bad-result": "failed", "timeout": "failed",
+                  "quota": "failed"}
+
+
+def s_tester(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    rows = [r for r in ctx.lane_rows() if r["spawned"]]
+    if not rows:
+        return EMPTY
+    live = ctx.rec.live_lanes(ctx.plan)
+    newest = {}
+    for r in rows:
+        newest[r["runner"]] = r
+    states, since = [], []
+    for runner, r in newest.items():
+        if r["ended_at"] is None:
+            states.append("running" if runner in live else "failed")
+            since.append(r["started_at"])
+        else:
+            states.append(TESTER_OUTCOME.get(r["outcome"], "unknown"))
+            since.append(r["ended_at"])
+    for want in ("running", "failed", "unknown"):
+        if want in states:
+            state = want
+            break
+    else:
+        state = "completed"
+    return step(state, len(rows), ctx.test_pr(), max(s for s in since if s) if any(since) else None)
+
+
+def s_test_pull_request(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    rows = ctx.lane_rows()
+    withpr = [r for r in rows if r["pr"] is not None]
+    if withpr:
+        return step("completed", len(withpr), withpr[-1]["pr"], withpr[-1]["ended_at"])
+    notests = [r for r in rows if r["spawned"] and r["outcome"] == "no-tests"]
+    if notests:
+        return step("skipped", 0, None, notests[-1]["ended_at"])
+    return EMPTY
+
+
+def s_second_approval(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    pr = ctx.test_pr()
+    if pr is None:
+        return EMPTY
+    row = ctx.rec.pull_request(pr)
+    if row is None:
+        return step("empty", 0, pr)
+    if row["state"] == "merged":
+        return step("completed", 1, pr, row["merged_at"])
+    if row["state"] == "open":
+        return step("waiting", 0, pr, row["opened_at"])
+    return step("skipped", 1, pr, row["closed_at"])
+
+
+def s_meeting(ctx):
+    if ctx.plan is None:
+        return EMPTY
+    hits = []
+    for run in ctx.dispatches():
+        hits += [(ts, phase) for ts, phase, _ in ctx.rec.log(run["lease"])
+                 if phase in ("meeting-done", "meeting-refused")]
+    if not hits:
+        return EMPTY
+    ts, phase = max(hits)
+    return step("completed" if phase == "meeting-done" else "failed", len(hits), None, ts)
+
+
+def _triage(ctx):
+    return ctx.once("triage", lambda: ctx.rec.log(f"triage--{ctx.plan}"))
+
+
+def s_mediator(ctx):
+    if ctx.plan is None:
+        return None
+    try:
+        lines = _triage(ctx)
+    except Unreadable:
+        if not (ctx.rec.work / "logs" / f"triage--{ctx.plan}.log").exists():
+            return None             # no run log: the step did not run
+        raise
+    spawns = [i for i, (_, p, _) in enumerate(lines) if p == "spawn"]
+    if not spawns:
+        return None
+    tries = len(spawns)
+    after = lines[spawns[-1]:]
+    exits = [(i, f) for i, (_, p, f) in enumerate(after) if p == "spawn-exit"]
+    if not exits:
+        runs = ctx.dispatches()
+        live = bool(runs) and ctx.rec.lease_live(runs[-1]["lease"])
+        return step("running" if live else "failed", tries, None, after[0][0])
+    i, facts = exits[-1]
+    verified = [ts for ts, p, _ in after[i:] if p == "verified"]
+    if facts.get("rc") == "0" and verified:
+        return step("completed", tries, None, verified[-1])
+    return step("failed", tries, None, after[i][0])
+
+
+def s_follow_up(ctx):
+    if ctx.plan is None:
+        return None
+    try:
+        lines = _triage(ctx)
+    except Unreadable:
+        if not (ctx.rec.work / "logs" / f"triage--{ctx.plan}.log").exists():
+            return None
+        raise
+    creates = [(ts, f) for ts, p, f in lines if p in ("defect-issue-create", "undetermined-issue-create")]
+    if not creates:
+        return None
+    ts, facts = creates[-1]
+    ok = re.fullmatch(r"2\d\d", facts.get("status", "")) is not None
+    return step("completed" if ok else "failed", len(creates), None, ts)
+
+
+HANDLERS = {
+    "planning": s_planning, "plan-review": s_plan_review, "merge-plan": s_merge_plan,
+    "ignition": s_ignition, "implementation-lane": s_implementation_lane,
+    "implementation-session": ledger_step("implementation"), "ci": ledger_step("ci"),
+    "review": ledger_step("review"), "merge-code": s_merge_code, "test-lane": s_test_lane,
+    "tester": s_tester, "test-pull-request": s_test_pull_request,
+    "second-approval": s_second_approval, "meeting": s_meeting,
+    "mediator": s_mediator, "follow-up": s_follow_up,
+}
+
+
+def plan_steps(steps, ctx):
+    out = []
+    for st in steps:
+        if st["strip"] == "never":
+            continue
+        handler = HANDLERS.get(st["id"])
+        try:
+            res = handler(ctx) if handler else dict(UNKNOWN)
+        except (Unreadable, OSError):
+            res = dict(UNKNOWN)
+        if res is None:                 # a when-run step that did not run
+            continue
+        out.append({"id": st["id"], **res})
+    return out
+
+
+def show(steps, version, repo, paths, pulls):
+    rec = Records(repo)
+    plans = []
+    ledger_rows, ledger_ok = {}, False
+    if paths:
+        try:
+            doc = run_ledger(repo, paths)
+            ledger_rows = {r["id"]: r for r in doc.get("rows", []) if isinstance(r, dict) and "id" in r}
+            ledger_ok = True
+        except (Unreadable, OSError, subprocess.SubprocessError, ValueError):
+            ledger_ok = False
+    for path in paths:
+        plan = Path(path).stem
+        row = ledger_rows.get(plan)
+        filing = ((row or {}).get("stages") or {}).get("submitted", {}).get("pr") if row else None
+        ctx = Ctx(rec, plan, filing, row, True, ledger_ok)
+        plans.append({"repo": repo, "id": plan, "filing_pull_request": filing,
+                      "steps": plan_steps(steps, ctx)})
+    for n in pulls:
+        ctx = Ctx(rec, None, n, None, False, False)
+        plans.append({"repo": repo, "id": None, "filing_pull_request": n,
+                      "steps": plan_steps(steps, ctx)})
+    return {"read_at": rfc(datetime.now(timezone.utc).timestamp()), "list_version": version,
+            "plans": plans}
+
+
+def render_show(doc, fmt):
+    if fmt == "json":
+        return json.dumps(doc, ensure_ascii=False) + "\n"
+    lines = []
+    for p in doc["plans"]:
+        who = p["id"] if p["id"] is not None else f"#{p['filing_pull_request']}"
+        lines += ["\t".join((who, s["id"], s["state"], str(s["tries"]))) + "\n" for s in p["steps"]]
+    return "".join(lines)
+
+
+def parse_show(rest):
+    """(repo, fmt, paths, pulls) or None for a usage error."""
+    repo, fmt, paths, pulls = None, "text", [], []
+    it = iter(rest)
+    for a in it:
+        if a in ("--repo", "--format", "--pull-request"):
+            v = next(it, None)
+            if v is None:
+                return None
+            if a == "--repo":
+                repo = v
+            elif a == "--format":
+                if v not in ("text", "json"):
+                    return None
+                fmt = v
+            else:
+                if not v.isdigit() or int(v) < 1:
+                    return None
+                pulls.append(int(v))
+        elif a.startswith("-"):
+            return None
+        else:
+            paths.append(a)
+    if not repo or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+        return None
+    if bool(paths) == bool(pulls):      # exactly one of the two forms
+        return None
+    if not all(_PLAN_ID.match(Path(p).stem) for p in paths):
+        return None
+    return repo.lower(), fmt, paths, pulls
+
+
+# ----------------------------------------------------------------- follow
+# Plan 0291. One line per step change, from the appended bytes of the run logs, the event
+# log and the rows of `fleet.db` that moved. The rows of D2's table are the tables below;
+# a line the table does not name gives no change. Nothing here writes.
+
+_FOLLOW_TICK_SECONDS = 0.25     # run logs and events.jsonl are looked at every tick
+_FOLLOW_DB_EVERY = 2            # fleet.db every this many ticks
+_SINCE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
+_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_ARCHIVE = re.compile(r"^events-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.jsonl$")
+_LOG_KINDS = {"branch--": "start", "lane--": "gate-start", "triage--": "gate-start"}
+
+
+def _num(value):
+    return int(value) if value and value.isdigit() else None
+
+
+def _branch_rule(phase, f):
+    if phase == "start":
+        return [("ignition", "completed", None), ("implementation-lane", "running", None)]
+    if phase == "routed":
+        return [("implementation-lane", "completed", None)]
+    if phase == "implementer-start":
+        return [("implementation-session", "running", None)]
+    if phase == "verified" and _num(f.get("pr")) is not None:
+        return [("implementation-session", "completed", _num(f["pr"]))]
+    if phase == "unverified":
+        return [("implementation-session", "failed", None)]
+    if phase == "ci-waiting":
+        return [("ci", "running", None)]
+    if phase == "ci-resolved":
+        return [("ci", "completed" if f.get("state") == "success" else "failed", None)]
+    if phase == "review-dispatch":
+        return [("review", "running", None)]
+    if phase == "review-approved":
+        return [("review", "completed", None), ("merge-code", "waiting", None)]
+    if phase == "review-stopped":
+        return [("review", "failed", None)]
+    if phase == "steward-end" and f.get("state") == "merged":
+        return [("merge-code", "completed", None)]
+    if phase == "meeting-done":
+        return [("meeting", "completed", None)]
+    if phase == "meeting-refused":
+        return [("meeting", "failed", None)]
+    return []
+
+
+def _lane_rule(phase, f):
+    if phase == "gate-start":
+        return [("test-lane", "running", None)]
+    if phase == "bundle":
+        return [("test-lane", "completed", None)]
+    if phase == "refused":
+        return [("test-lane", "failed", None)]
+    if phase == "spawn":
+        return [("tester", "running", None)]
+    if phase == "result":
+        return [("tester", "completed", None)]
+    if phase == "spawn-exit" and "rc" in f and f["rc"] != "0":
+        return [("tester", "failed", None)]
+    if phase == "pr" and _num(f.get("number")) is not None:
+        return [("test-pull-request", "completed", _num(f["number"]))]
+    return []
+
+
+def _triage_rule(phase, f):
+    if phase == "spawn":
+        return [("mediator", "running", None)]
+    if phase == "verified":
+        return [("mediator", "completed", None)]
+    if phase in ("defect-issue-create", "undetermined-issue-create") \
+            and re.fullmatch(r"2\d\d", f.get("status", "")):
+        return [("follow-up", "completed", None)]
+    return []
+
+
+_LOG_RULES = {"branch--": _branch_rule, "lane--": _lane_rule, "triage--": _triage_rule}
+
+
+def _change(ts, repo, plan, step_id, state, pr=None, filing=None):
+    out = {"ts": ts, "repo": repo, "plan": plan, "step": step_id, "state": state,
+           "pull_request": pr}
+    if plan is None:
+        out["filing_pull_request"] = filing
+    return out
+
+
+def _whole_lines_end(fh, size):
+    """The offset just after the last newline in the first `size` bytes of `fh`, so a
+    follower that starts there never reads the tail of a line a writer is still writing."""
+    end, width = size, 8192
+    while end > 0:
+        start = max(0, end - width)
+        fh.seek(start)
+        i = fh.read(end - start).rfind(b"\n")
+        if i >= 0:
+            return start + i + 1
+        end, width = start, width * 2
+    return 0
+
+
+def _whole_lines(fh, pos):
+    """(lines, new pos): the whole lines of `fh` after `pos`. A line with no newline yet is
+    left for the next call."""
+    fh.seek(pos)
+    data = fh.read()
+    cut = data.rfind(b"\n") + 1
+    if not cut:
+        return [], pos
+    return data[:cut - 1].split(b"\n"), pos + cut
+
+
+class _LogFile:
+    def __init__(self, prefix, pos):
+        self.prefix, self.pos = prefix, pos
+        self.ident = None           # (repo, plan), from the first line
+        self.dead = False           # the first line named no plan: nothing to report
+
+
+class _Logs:
+    """The run logs under work/logs: each file's read position is kept, only appended bytes
+    are read, and a new file is found by listing the directory."""
+
+    def __init__(self, directory, since_epoch):
+        self.dir = directory
+        self.files = {}
+        self.since_epoch = since_epoch      # not None: read the files that may hold changes
+
+    def _register(self, entry, initial):
+        name = entry.name
+        prefix = next((p for p in _LOG_KINDS if name.startswith(p)), None)
+        if prefix is None or not name.endswith(".log"):
+            return
+        pos = 0
+        if initial:
+            try:
+                st = entry.stat()
+                if self.since_epoch is None or st.st_mtime < self.since_epoch - 2:
+                    with open(entry.path, "rb") as fh:
+                        pos = _whole_lines_end(fh, st.st_size)
+            except OSError:
+                return
+        self.files[name] = _LogFile(prefix, pos)
+
+    def _identity(self, name, lf):
+        try:
+            with open(self.dir / name, "rb") as fh:
+                head = fh.read(4096)
+        except OSError:
+            return False
+        if b"\n" not in head:
+            return False
+        m = _LOG_LINE.match(head.split(b"\n", 1)[0].decode("utf-8", "replace"))
+        facts = dict(_FACT.findall(m.group(3) or "")) if m else {}
+        repo, plan = facts.get("repo", ""), facts.get("plan", "")
+        if m and m.group(2) == _LOG_KINDS[lf.prefix] and _REPO.match(repo) and _PLAN_ID.match(plan):
+            lf.ident = (repo, plan)
+        else:
+            lf.dead = True
+        return True
+
+    def scan(self, initial=False):
+        out = []
+        try:
+            entries = list(os.scandir(self.dir))
+        except OSError:
+            return out
+        for entry in entries:
+            if entry.name not in self.files:
+                self._register(entry, initial)
+        for name, lf in list(self.files.items()):
+            if lf.dead:
+                continue
+            try:
+                size = os.stat(self.dir / name).st_size
+                if size < lf.pos:
+                    lf.pos = size
+                if size == lf.pos:
+                    continue
+                if lf.ident is None and not self._identity(name, lf):
+                    continue
+                if lf.dead or lf.ident is None:
+                    continue
+                with open(self.dir / name, "rb") as fh:
+                    lines, lf.pos = _whole_lines(fh, lf.pos)
+            except OSError:
+                continue
+            out += self._changes(lf, lines)
+        return out
+
+    @staticmethod
+    def _changes(lf, lines):
+        out = []
+        repo, plan = lf.ident
+        for raw in lines:
+            m = _LOG_LINE.match(raw.decode("utf-8", "replace"))
+            ts = rfc(m.group(1)) if m and _SINCE.match(m.group(1)) else None
+            if ts is None:
+                continue
+            facts = dict(_FACT.findall(m.group(3) or ""))
+            for step_id, state, pr in _LOG_RULES[lf.prefix](m.group(2), facts):
+                out.append(_change(ts, repo, plan, step_id, state, pr))
+        return out
+
+
+def _event_changes(lines):
+    out = []
+    for raw in lines:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") != "plan-blocked":
+            continue
+        detail = ev.get("detail")
+        plan = detail.get("plan") if isinstance(detail, dict) else None
+        repo, ts = ev.get("repo"), rfc(ev.get("ts"))
+        if isinstance(plan, str) and _PLAN_ID.match(plan) and isinstance(repo, str) \
+                and _REPO.match(repo) and ts:
+            out.append(_change(ts, repo, plan, "ignition", "waiting"))
+    return out
+
+
+class _Events:
+    """events.jsonl, followed as `fleet-events` follows it: through one open fd, so a
+    rotation that renames the path leaves the fd valid, and the file is reopened from its
+    start only after the old one is drained and every archive newer than it is read."""
+
+    def __init__(self, directory, since):
+        self.dir, self.path = directory, directory / "events.jsonl"
+        self.fh, self.ino, self.pos = None, None, 0
+        self.since = since              # RFC time or None
+
+    def _open(self, at_end):
+        try:
+            self.fh = self.path.open("rb")
+        except OSError:
+            self.fh = None
+            return
+        st = os.fstat(self.fh.fileno())
+        self.ino = st.st_ino
+        self.pos = _whole_lines_end(self.fh, st.st_size) if at_end else 0
+
+    def _archives(self):
+        found = []
+        try:
+            names = sorted(os.listdir(self.dir))
+        except OSError:
+            return found
+        for name in names:
+            m = _ARCHIVE.match(name)
+            if m:
+                y, mo, d, h, mi, s = m.groups()
+                found.append((f"{y}-{mo}-{d}T{h}:{mi}:{s}Z", self.dir / name))
+        return found
+
+    @staticmethod
+    def _read_archive(path):
+        try:
+            with path.open("rb") as fh:
+                return _event_changes(_whole_lines(fh, 0)[0])
+        except OSError:
+            return []
+
+    def start(self):
+        out = []
+        if self.since:
+            for stamp, path in self._archives():
+                if stamp >= self.since:
+                    out += self._read_archive(path)
+        self._open(at_end=not self.since)
+        if self.since and self.fh is not None:
+            lines, self.pos = _whole_lines(self.fh, 0)
+            out += _event_changes(lines)
+        return out
+
+    def poll(self):
+        out = []
+        if self.fh is None:
+            self._open(at_end=False)
+            if self.fh is None:
+                return out
+        lines, self.pos = _whole_lines(self.fh, self.pos)
+        out += _event_changes(lines)
+        try:
+            cur = os.stat(self.path).st_ino
+        except OSError:
+            cur = None
+        if cur != self.ino:
+            lines, self.pos = _whole_lines(self.fh, self.pos)   # written before the rename
+            out += _event_changes(lines)
+            mine = next((stamp for stamp, p in self._archives()
+                         if self._same_inode(p)), None)
+            if mine is not None:
+                for stamp, path in self._archives():
+                    if stamp > mine:
+                        out += self._read_archive(path)
+            self.fh.close()
+            self.fh = None
+        return out
+
+    def _same_inode(self, path):
+        try:
+            return os.stat(path).st_ino == self.ino
+        except OSError:
+            return False
+
+
+class _Db:
+    """fleet.db, read-only: the `pull_request` and `plan_review_job` rows whose
+    `updated_at` has not been looked at, each compared with the state last seen."""
+
+    def __init__(self, path):
+        self.path, self.con = path, None
+        self.pulls, self.jobs = {}, {}
+        self.pull_cursor = self.job_cursor = None
+        self.ready = False
+
+    def _connect(self):
+        if self.con is None and self.path.is_file():
+            try:
+                self.con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=5)
+                self.con.row_factory = sqlite3.Row
+                self.con.execute("PRAGMA query_only = ON")
+            except sqlite3.Error:
+                self.con = None
+        return self.con is not None
+
+    def _q(self, sql, params=()):
+        return [dict(r) for r in self.con.execute(sql, params)]
+
+    def _lane_plan(self, repo, number):
+        rows = self._q("SELECT plan FROM lane_run WHERE lower(repo)=lower(?) AND pr=? LIMIT 1",
+                       (repo, number))
+        plan = rows[0]["plan"] if rows else None
+        return plan if isinstance(plan, str) and _PLAN_ID.match(plan) else None
+
+    def _filing_plan(self, repo, number):
+        """(plan, pull request number) for a change on a filing pull request: the plan is
+        known once that pull request has merged, which is when the plan is on `main`."""
+        rows = self._q("SELECT state, plan_marker FROM pull_request "
+                       "WHERE lower(repo)=lower(?) AND number=?", (repo, number))
+        if rows and rows[0]["state"] == "merged" and isinstance(rows[0]["plan_marker"], str) \
+                and _PLAN_ID.match(rows[0]["plan_marker"]):
+            return rows[0]["plan_marker"]
+        return None
+
+    def _pull_changes(self, row, prev):
+        repo, number, state = row["repo"], row["number"], row["state"]
+        if not (isinstance(repo, str) and _REPO.match(repo) and isinstance(number, int)):
+            return []
+        opened, closed, merged = rfc(row["opened_at"]), rfc(row["closed_at"]), rfc(row["merged_at"])
+        if row["intakebot_marker"] == 1:
+            plan = self._filing_plan(repo, number)
+            pairs = []
+            if prev is None:
+                pairs += [("planning", "completed", opened), ("merge-plan", "waiting", opened)]
+            if state == "merged" and prev != "merged":
+                pairs.append(("merge-plan", "completed", merged or closed))
+            elif state == "closed" and prev != "closed":
+                pairs.append(("merge-plan", "skipped", closed))
+        else:
+            plan = self._lane_plan(repo, number)
+            if plan is None:
+                return []
+            pairs = []
+            if state == "merged" and prev != "merged":
+                pairs.append(("second-approval", "completed", merged or closed))
+            elif state == "closed" and prev != "closed":
+                pairs.append(("second-approval", "skipped", closed))
+        return [_change(ts, repo, plan, sid, st, number, number)
+                for sid, st, ts in pairs if ts]
+
+    def _job_changes(self, row, prev):
+        repo, number = row["repo"], row["pr"]
+        state = JOB_STATE.get(row["state"])
+        ts = rfc(row["updated_at"])
+        if state is None or not ts or row["state"] == prev \
+                or not (isinstance(repo, str) and _REPO.match(repo) and isinstance(number, int)):
+            return []
+        return [_change(ts, repo, self._filing_plan(repo, number), "plan-review", state,
+                        number, number)]
+
+    _PULL_SQL = ("SELECT repo, number, state, opened_at, closed_at, merged_at, plan_marker, "
+                 "intakebot_marker, updated_at FROM pull_request")
+    _JOB_SQL = "SELECT id, repo, pr, state, updated_at FROM plan_review_job"
+
+    def start(self, backfill):
+        """Read what is there. With `backfill` return every change the rows hold (the
+        caller keeps those at or after `--since`); otherwise return none."""
+        out = []
+        if not self._connect():
+            return out
+        try:
+            for row in self._q(self._PULL_SQL):
+                out += self._pull_changes(row, None) if backfill else []
+                self.pulls[(row["repo"], row["number"])] = row["state"]
+                self.pull_cursor = _later(self.pull_cursor, row["updated_at"])
+            for row in self._q(self._JOB_SQL):
+                out += self._job_changes(row, None) if backfill else []
+                self.jobs[row["id"]] = row["state"]
+                self.job_cursor = _later(self.job_cursor, row["updated_at"])
+        except (sqlite3.Error, TypeError):
+            self.con = None
+            return []
+        self.ready = True
+        return out
+
+    def poll(self):
+        out = []
+        if not self.ready:
+            return self.start(False)
+        if not self._connect():
+            return out
+        try:
+            where = "" if self.pull_cursor is None else " WHERE updated_at >= ?"
+            for row in self._q(self._PULL_SQL + where, () if not where else (self.pull_cursor,)):
+                key = (row["repo"], row["number"])
+                if self.pulls.get(key) != row["state"]:
+                    out += self._pull_changes(row, self.pulls.get(key))
+                    self.pulls[key] = row["state"]
+                self.pull_cursor = _later(self.pull_cursor, row["updated_at"])
+            where = "" if self.job_cursor is None else " WHERE updated_at >= ?"
+            for row in self._q(self._JOB_SQL + where, () if not where else (self.job_cursor,)):
+                if self.jobs.get(row["id"]) != row["state"]:
+                    out += self._job_changes(row, self.jobs.get(row["id"]))
+                    self.jobs[row["id"]] = row["state"]
+                self.job_cursor = _later(self.job_cursor, row["updated_at"])
+        except (sqlite3.Error, TypeError):
+            self.con = None             # a table not there yet, or a lock: look again later
+        return out
+
+
+def _later(a, b):
+    if b is None:
+        return a
+    return b if a is None or b > a else a
+
+
+class _Stop(Exception):
+    pass
+
+
+def follow(since):
+    """Print each step change as one JSON line until SIGTERM or SIGINT. Returns the exit code."""
+    lib = _fleetlib()
+    fleet = lib.fleet_dir()
+    try:
+        lock = os.open(fleet, os.O_RDONLY)
+    except OSError:
+        print("fleet-steps: follow: the fleet directory cannot be read", file=sys.stderr)
+        return 1
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)    # the caller owns one copy
+    except OSError:
+        print("fleet-steps: follow is already running", file=sys.stderr)
+        return 3
+    stop = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.append(1))
+    since_epoch = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp() if since else None
+    logs = _Logs(lib.work_root() / "logs", since_epoch)
+    events = _Events(fleet, since)
+    db = _Db(Path(os.environ.get("FLEET_DB") or fleet / "fleet.db").expanduser())
+    first = events.start() + logs.scan(initial=True) + db.start(bool(since))
+    try:
+        if since:
+            _emit(sorted((c for c in first if c["ts"] >= since), key=lambda c: c["ts"]))
+        tick = 0
+        while not stop:
+            deadline = time.monotonic() + _FOLLOW_TICK_SECONDS
+            while not stop and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if stop:
+                break
+            tick += 1
+            found = events.poll() + logs.scan()
+            if tick % _FOLLOW_DB_EVERY == 0:
+                found += db.poll()
+            _emit(sorted(found, key=lambda c: c["ts"]))
+    except BrokenPipeError:
+        pass
+    return 0
+
+
+def _emit(changes):
+    for c in changes:
+        sys.stdout.write(json.dumps(c) + "\n")
+    if changes:
+        sys.stdout.flush()
+
+
+def main(argv, path=LIST):
+    args = argv[1:]
+    if args[:1] == ["show"]:
+        parsed = parse_show(args[1:])
+        if parsed is None:
+            print(USAGE, file=sys.stderr)
+            return 2
+        repo, fmt, paths, pulls = parsed
+        try:
+            steps, version = load(path)
+        except BadList as err:
+            print(f"fleet-steps: {err}", file=sys.stderr)
+            return 2
+        sys.stdout.write(render_show(show(steps, version, repo, paths, pulls), fmt))
+        return 0
+    if args[:1] == ["follow"]:
+        rest = args[1:]
+        since = None
+        if len(rest) == 2 and rest[0] == "--since" and _SINCE.match(rest[1]) and rfc(rest[1]):
+            since = rfc(rest[1])
+        elif rest:
+            print(USAGE, file=sys.stderr)
+            return 2
+        return follow(since)
+    fmt = "text"
+    if args[:1] != ["list"]:
+        print(USAGE, file=sys.stderr)
+        return 2
+    rest = args[1:]
+    if rest == ["--format", "json"]:
+        fmt = "json"
+    elif rest == ["--format", "text"] or not rest:
+        pass
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        steps, version = load(path)
+    except BadList as err:
+        print(f"fleet-steps: {err}", file=sys.stderr)
+        return 2
+    sys.stdout.write(render(steps, version, fmt))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

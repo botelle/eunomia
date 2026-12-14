@@ -5,14 +5,14 @@
   fleet-credits off                          close the window now; always succeeds
   fleet-credits status [--json]
   fleet-credits decide [--peek] --repo R --pr N --model M --json
-  fleet-credits record [--dry-run] --repo R --pr N --model M --usd X --session S
+  fleet-credits record [--dry-run] [--estimated] --repo R --pr N --model M --usd X --session S
   fleet-credits release ID                   owner only: free an expired reservation
   fleet-credits refused --repo R --pr N --reason dispatcher   (mopsus: once per window)
   fleet-credits grant PRINCIPAL --monthly-usd N [--note TEXT]   owner only (plan 0166)
   fleet-credits revoke PRINCIPAL             owner only; stops new spend for one principal
   fleet-credits decide-job [--peek] --job J --principal P --meter credits|subscription
                            --model M --json
-  fleet-credits record-job [--dry-run] --job J --principal P --model M --usd X --session S
+  fleet-credits record-job [--dry-run] [--estimated] --job J --principal P --model M --usd X --session S
 
 A Fable review may bill API credits only while the `model:fable` gate is closed AND
 the owner has opened a window AND the per-PR and monthly caps (fleet-config
@@ -26,6 +26,12 @@ dispatcher's own `decide` reserves; `decide --peek` (mopsus) reserves and emits
 nothing. `record` stores what the reviewer reported and settles the newest open
 reservation. A reservation nothing settled within 4 hours is booked at its full
 amount, not freed: nothing automatic gives the money back (`release` does, by hand).
+
+`--estimated` on `record`/`record-job` (plan 0263 D2) marks the stored dollar figure
+as priced at an unpriced Claude version's predecessor rate (`bin/fleet-reviews`
+`cost_for`, D1) rather than the model's own rate — never dropped or softened by a
+cap, which counts an estimated dollar exactly as any other. `status [--json]` shows
+how much of the month's and each pull request's spend is estimated.
 
 A intakebot job (plan 0166, ADR-0023 §6) has its own subject, tables and commands: a principal
 holding a grant bills credits with no window and no gate (`--meter credits`, never
@@ -85,10 +91,15 @@ CREATE TABLE IF NOT EXISTS credit_reservation (
   created_at REAL NOT NULL, updated_at REAL NOT NULL);
 -- window_id NULL has one meaning: no window was open (or no reservation matched)
 -- when the spend was recorded. Spend that happened is never dropped.
+-- `estimated` (plan 0263 D2): 1 when `--usd` priced an unpriced Claude version
+-- at its predecessor's rate (`bin/fleet-reviews` cost_for, D1); a cap counts
+-- it exactly as any other dollar (Boundaries: "do not let an estimate loosen
+-- a cap"), so it carries no CHECK of its own beyond 0/1.
 CREATE TABLE IF NOT EXISTS credit_spend (
   id INTEGER PRIMARY KEY, window_id INTEGER REFERENCES credit_window(id),
   repo TEXT NOT NULL, pr INTEGER NOT NULL, model TEXT NOT NULL,
   usd REAL NOT NULL CHECK (usd >= 0), session_id TEXT NOT NULL,
+  estimated INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS credit_notice (
   id INTEGER PRIMARY KEY, window_id INTEGER NOT NULL REFERENCES credit_window(id),
@@ -119,6 +130,7 @@ CREATE TABLE IF NOT EXISTS credit_job_spend (
   window_id INTEGER REFERENCES credit_window(id),
   job TEXT NOT NULL, principal TEXT NOT NULL, model TEXT NOT NULL,
   usd REAL NOT NULL CHECK (usd >= 0), session_id TEXT NOT NULL,
+  estimated INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL, updated_at REAL NOT NULL);
 """
 
@@ -139,6 +151,29 @@ def db_path():
     return Path(env).expanduser() if env else lib.fleet_dir() / "fleet.db"
 
 
+def _migrate(con):
+    """`CREATE TABLE IF NOT EXISTS` adds no column to a table that already
+    exists, so a database written before plan 0263 would have no `estimated`
+    column at all. Added `NOT NULL DEFAULT 0` in one step — SQLite's
+    `ALTER TABLE ... ADD COLUMN` applies the DEFAULT to every existing row,
+    so the NOT NULL is satisfiable with no second pass (same shape as
+    `bin/fleet-reviews`' own `_migrate`)."""
+    for table in ("credit_spend", "credit_job_spend"):
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if "estimated" not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0")
+    # plan 0270 D1: a session is booked once. Never delete or merge rows to fit the index.
+    dupes = [r[0] for r in con.execute(
+        "SELECT session_id FROM credit_spend GROUP BY session_id HAVING COUNT(*) > 1")]
+    if dupes:
+        sys.stderr.write("fleet-credits: credit_spend has more than one row for session_id "
+                         f"{', '.join(map(repr, dupes))}; resolve them by hand (nothing was "
+                         "changed), then rerun\n")
+        sys.exit(1)
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS credit_spend_session "
+                "ON credit_spend(session_id)")
+
+
 def _connect():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +181,7 @@ def _connect():
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
     con.executescript(fquota.SCHEMA)      # the gate is read here, written only by fleet-quota
+    _migrate(con)
     return con
 
 
@@ -306,6 +342,24 @@ def totals(con, t, repo=None, pr=None):
         j_spent, j_res = job_totals(con, t)
         spent, reserved = spent + j_spent, reserved + j_res
     return spent, reserved
+
+
+def estimated_spent(con, t, repo=None, pr=None):
+    """The slice of `totals()`'s `spent` that is marked `estimated` (plan
+    0263 D2), in the UTC month of `t`: for the repo#pr when given, else for
+    the whole fleet (review spend plus job spend, the same "one month, one
+    total" rollup `totals()` itself does for `repo=None`). Never consulted by
+    a cap: a cap counts an estimated dollar exactly as any other."""
+    lo, hi, _ = _month_bounds(t)
+    where, args = "created_at >= ? AND created_at < ? AND estimated=1", [lo, hi]
+    if repo is not None:
+        where += " AND repo=? AND pr=?"
+        args += [repo, pr]
+    amt = _sum(con, f"SELECT SUM(usd) FROM credit_spend WHERE {where}", args)
+    if repo is None:
+        amt += _sum(con, "SELECT SUM(usd) FROM credit_job_spend WHERE created_at >= ? "
+                         "AND created_at < ? AND estimated=1", [lo, hi])
+    return amt
 
 
 def job_totals(con, t, grant_id=None):
@@ -469,8 +523,21 @@ def _valid_usd(raw):
     return usd
 
 
-def record(repo, pr, model, usd, session):
+def record(repo, pr, model, usd, session, estimated=False):
+    """Book one session's spend once. Returns the stored row's id when `session` was
+    already booked (nothing is written, settled or emitted), else None. Called by
+    operator/talos `dispatch-review.py` `book_credits_spend` (commit 7a37598), which
+    replays a spooled line, so a repeat must answer exit 0."""
     def work(con, fx, t):
+        old = con.execute("SELECT * FROM credit_spend WHERE session_id=?", (session,)).fetchone()
+        if old is not None:
+            want = {"repo": repo, "pr": pr, "model": model, "usd": usd,
+                    "estimated": 1 if estimated else 0}
+            differ = [k for k, v in want.items() if old[k] != v]
+            note = f"; differs in {', '.join(differ)}" if differ else ""
+            sys.stderr.write(f"fleet-credits: session {session!r} is already booked "
+                             f"(credit_spend id {old['id']}){note}\n")
+            return old["id"]
         res = con.execute(
             "SELECT * FROM credit_reservation WHERE settled_at IS NULL AND repo=? AND pr=? "
             "AND model=? ORDER BY id DESC LIMIT 1", (repo, pr, model)).fetchone()
@@ -479,7 +546,7 @@ def record(repo, pr, model, usd, session):
             window_id = res["window_id"]
             _update(con, "credit_reservation", res["id"], settled_at=t, settled_by="record")
         _insert(con, "credit_spend", window_id=window_id, repo=repo, pr=pr, model=model,
-                usd=usd, session_id=session)
+                usd=usd, session_id=session, estimated=1 if estimated else 0)
         lo, hi, _ = _month_bounds(t)
         pr_total = _sum(con, "SELECT SUM(usd) FROM credit_spend WHERE repo=? AND pr=? "
                              "AND created_at >= ? AND created_at < ?", (repo, pr, lo, hi))
@@ -499,7 +566,8 @@ def record(repo, pr, model, usd, session):
                     what = f"{repo}#{pr}" if cap == "pr" else "the month"
                     fx.page("fleet credits", f"credits cap reached for {what}: "
                             f"${total:.2f} of ${limit:.2f}")
-    _tx(work)
+        return None
+    return _tx(work)
 
 
 # --- intakebot jobs (plan 0166) ------------------------------------------------------
@@ -610,7 +678,7 @@ def _job_cap_notices(con, fx, t, g, window_id, principal, job):
                     f"${total:.2f} of ${limit:.2f}")
 
 
-def record_job(job, principal, model, usd, session):
+def record_job(job, principal, model, usd, session, estimated=False):
     def work(con, fx, t):
         res = con.execute(
             "SELECT * FROM credit_job_reservation WHERE settled_at IS NULL AND job=? "
@@ -625,7 +693,8 @@ def record_job(job, principal, model, usd, session):
                             (principal,)).fetchone()
             grant_id, window_id = (g["id"] if g is not None else None), None
         _insert(con, "credit_job_spend", grant_id=grant_id, window_id=window_id, job=job,
-                principal=principal, model=model, usd=usd, session_id=session)
+                principal=principal, model=model, usd=usd, session_id=session,
+                estimated=1 if estimated else 0)
         fx.event("credits-job-spent", {"job": job, "principal": principal, "model": model,
                                        "usd": usd,
                                        "billing": "grant" if grant_id is not None else "window"})
@@ -705,10 +774,14 @@ def cmd_release_job(sid):
 def _require_owner(what):
     """Cooperative guard, not a security boundary: launchd, mopsus, the watcher,
     the orchestrator and an agent harness run commands on a pipe, not a terminal.
-    There is no override flag or variable, on purpose."""
+    There is no override flag or variable, on purpose.
+
+    Once the terminal check passes, borrow the installed watcher's page
+    channel (plan 0265) so an owner command run by hand can still page."""
     if not sys.stdin.isatty():
         sys.stderr.write(f"fleet-credits: {what} is the owner's command and needs a terminal\n")
         return False
+    _load("ownerchannel", BIN / "ownerchannel.py").adopt()
     return True
 
 
@@ -776,12 +849,14 @@ def cmd_status(as_json):
         w = open_window(con)
         per_pr, monthly = caps()
         m_spent, m_res = totals(con, t)
+        m_spent_estimated = estimated_spent(con, t)
         lo, hi, label = _month_bounds(t)
         prs = [dict(r) for r in con.execute(
             "SELECT repo, pr, SUM(usd) AS spent_usd FROM credit_spend WHERE created_at >= ? "
             "AND created_at < ? GROUP BY repo, pr ORDER BY repo, pr", (lo, hi))]
         for p in prs:
             p["reserved_usd"] = totals(con, t, p["repo"], p["pr"])[1]
+            p["estimated_usd"] = estimated_spent(con, t, p["repo"], p["pr"])
         n = con.execute("SELECT COUNT(*) FROM credit_reservation "
                         "WHERE settled_at IS NULL").fetchone()[0]
         per_job, intakebot_monthly = intakebot_caps()
@@ -802,6 +877,7 @@ def cmd_status(as_json):
                 "id": w["id"], "opened_at": _iso(w["opened_at"]), "ends_at": _iso(w["ends_at"]),
                 "note": w["note"]},
             "month": label, "month_spent_usd": m_spent, "month_reserved_usd": m_res,
+            "month_spent_estimated_usd": m_spent_estimated,
             "credits_monthly_usd": monthly, "credits_per_pr_usd": per_pr,
             "credits_intakebot_monthly_usd": intakebot_monthly, "credits_intakebot_job_usd": per_job,
             "prs": prs, "open_reservations": n, "intakebot": intakebot,
@@ -812,10 +888,12 @@ def cmd_status(as_json):
         return 0
     w = out["window"]
     print(f"window: {'none' if w is None else 'open until ' + w['ends_at']}")
-    print(f"{out['month']}: ${out['month_spent_usd']:.2f} spent + "
+    print(f"{out['month']}: ${out['month_spent_usd']:.2f} spent "
+          f"(${out['month_spent_estimated_usd']:.2f} estimated) + "
           f"${out['month_reserved_usd']:.2f} reserved of ${out['credits_monthly_usd']:.2f}")
     for p in out["prs"]:
-        print(f"  {p['repo']}#{p['pr']}: ${p['spent_usd']:.2f} spent, "
+        print(f"  {p['repo']}#{p['pr']}: ${p['spent_usd']:.2f} spent "
+              f"(${p['estimated_usd']:.2f} estimated), "
               f"${p['reserved_usd']:.2f} reserved (cap ${out['credits_per_pr_usd']:.2f})")
     j = out["intakebot"]
     print(f"intakebot: ${j['month_spent_usd']:.2f} spent + ${j['month_reserved_usd']:.2f} reserved "
@@ -901,6 +979,9 @@ def main(argv=None):
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--usd", required=True)
             p.add_argument("--session", required=True)
+            p.add_argument("--estimated", action="store_true",
+                           help="--usd priced an unpriced Claude version at its "
+                                "predecessor's rate (plan 0263)")
         else:
             p.add_argument("--reason", required=True)
     r = sub.add_parser("release")
@@ -926,6 +1007,9 @@ def main(argv=None):
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--usd", required=True)
             p.add_argument("--session", required=True)
+            p.add_argument("--estimated", action="store_true",
+                           help="--usd priced an unpriced Claude version at its "
+                                "predecessor's rate (plan 0263)")
     args = ap.parse_args(argv)
 
     if args.cmd == "on":
@@ -960,9 +1044,10 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
         row = {"job": args.job, "principal": args.principal, "model": args.model,
-               "usd": usd, "session_id": args.session}
+               "usd": usd, "session_id": args.session, "estimated": args.estimated}
         if not args.dry_run:
-            record_job(args.job, args.principal, args.model, usd, args.session)
+            record_job(args.job, args.principal, args.model, usd, args.session,
+                      estimated=args.estimated)
         print(json.dumps(row, sort_keys=True))
         return 0
     if args.cmd == "refused":
@@ -972,13 +1057,15 @@ def main(argv=None):
             usd = _valid_usd(args.usd)
         except ValueError as e:
             ap.error(str(e))
+        row = {"repo": args.repo, "pr": args.pr, "model": args.model, "usd": usd,
+               "session_id": args.session, "estimated": args.estimated}
         if args.dry_run:
-            print(json.dumps({"repo": args.repo, "pr": args.pr, "model": args.model,
-                              "usd": usd, "session_id": args.session}, sort_keys=True))
+            print(json.dumps(row, sort_keys=True))
             return 0
-        record(args.repo, args.pr, args.model, usd, args.session)
-        print(json.dumps({"repo": args.repo, "pr": args.pr, "model": args.model,
-                          "usd": usd, "session_id": args.session}, sort_keys=True))
+        if record(args.repo, args.pr, args.model, usd, args.session,
+                  estimated=args.estimated) is not None:
+            row["duplicate"] = True
+        print(json.dumps(row, sort_keys=True))
         return 0
     try:
         ans = decide(args.repo, args.pr, args.model, peek=args.peek)

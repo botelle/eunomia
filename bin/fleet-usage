@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""fleet-usage — every fleet job's peak memory and CPU time, measured on the host
+that ran it and pulled to opshost (plan 0269).
+
+  fleet-usage agent [--host NAME]                 measure this host's jobs, once a second
+  fleet-usage pull                                opshost: take every host's files (once a minute)
+  fleet-usage install HOST                        put the agent and its unit on HOST
+  fleet-usage report [--since 7d] [--host H] [--kind K] [--json]
+
+THE AGENT only reads. Every second it runs `ps` once, finds the roots of four
+kinds of job (a Forgejo runner job, an orchestrator run, a review dispatch, a
+test-lane run) and keeps, per job, the largest total RSS its process tree held at
+any one tick and the CPU time that tree used. It never signals, renices or kills
+anything: a tool that touches what it measures changes the number, and the fleet
+refuses rather than reaps. Once a minute it also records the host: memory, load,
+booted simulators, Colima's VM, the models ollama has loaded, and the GPU.
+
+THE NUMBERS ARE LOWER BOUNDS (docs/fleet-usage.md): a process shorter than one
+tick can be missed, summed RSS counts shared pages more than once, a loaded
+model's memory belongs to the ollama server and is never charged to a job,
+simulators run outside every job's tree, and container CI jobs are inside
+Colima's VM where `ps` cannot see them.
+
+WHAT IS STORED. Identity fields and numbers only — never a command line and never
+an environment, because argv and environments can hold tokens. A field read out
+of argv is kept only when it has the shape of the thing it is meant to be (a repo,
+a PR number, a lease id, a sha) and does not look like a credential.
+
+PULL is the only thing that crosses a network: one ssh per remote host per cycle,
+BatchMode, no master (see bin/fleet-ci's THE ONE-SSH RULE), carrying the new
+bytes of every day file the host has that opshost lacks, and, when the installed
+agent differs from this file, the new agent on stdin. opshost's mirror,
+~/dev/.fleet/usage/<host>/, is an exact copy that is only ever appended to, so it
+needs no cursor. bin/fleet-collect takes the mirror into fleet.db.
+
+"COULD NOT TELL" IS NEVER "NOTHING RAN". An unreachable host, a stopped agent, a
+failed `ps` or a timed-out probe is recorded as that. It never closes a job.
+
+Python 3.9, stdlib only: it runs under /usr/bin/python3 on cihost and buildhost.
+Test seams (paths and the ssh command only; never an interval, a threshold or a
+host list): FLEET_USAGE_STATE, FLEET_USAGE_INSTALLED, FLEET_USAGE_SSH,
+EUNOMIA_FLEET_DIR (the mirror lives under it), FLEET_DB, FLEET_HOSTS_CONF.
+"""
+import argparse
+import base64
+import collections
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# --- constants (ADR-0035 §3: none of these comes from an environment variable) ---
+TICK_SECS = 1.0
+JOB_END_SECS = 120          # nothing has belonged to a job for this long: it is finished
+GAP_SECS = 3.0              # a job seen again after longer than this has a gap
+STATE_SAVE_SECS = 10
+PROBE_TIMEOUT_SECS = 5.0
+RETENTION_DAYS = 14
+CLEANUP_SECS = 3600
+HEARTBEAT_STALE_SECS = 120
+PULL_TIMEOUT_SECS = 30
+PULL_FILE_CAP = 8 * 1024 * 1024     # per file per cycle; a larger backlog continues next cycle
+EVENT_JSON_CAP = 8 * 1024 * 1024
+OLLAMA_URL = "http://127.0.0.1:11434/api/ps"
+LOCAL_HOST = "opshost"         # the pull host: read without ssh
+EXTRA_HOSTS = ("cihost",)   # no hosts.conf row (its runner predates kinds)
+AGENT_LABEL = "org.eunomia.fleet-usage-agent"
+SERVICE_NAME = "fleet-usage-agent.service"
+
+STATE_DIR = Path(os.environ.get("FLEET_USAGE_STATE")
+                 or Path.home() / ".local" / "state" / "fleet-usage")
+INSTALLED = Path(os.environ.get("FLEET_USAGE_INSTALLED")
+                 or Path.home() / ".local" / "share" / "fleet-usage" / "fleet-usage")
+SSH = os.environ.get("FLEET_USAGE_SSH") or "ssh"
+DEFAULT_REMOTE_STATE = "~/.local/state/fleet-usage"
+DEFAULT_REMOTE_INSTALLED = "~/.local/share/fleet-usage/fleet-usage"
+DEFAULT_REMOTE_LIMITS = "~/.local/state/fleet-limits/limits.json"   # docs/host-limits-file.md
+LOCAL_LIMITS = Path.home() / ".local" / "state" / "fleet-limits" / "limits.json"
+LIMITS_FORMAT = 1
+LIMIT_KEYS = ("ci", "ci-linux", "sims", "xcode")
+
+
+def _fleet_dir():
+    return Path(os.environ.get("EUNOMIA_FLEET_DIR") or Path.home() / "dev" / ".fleet")
+
+
+def _mirror_dir():
+    return _fleet_dir() / "usage"
+
+
+def _db_path():
+    return Path(os.path.expanduser(os.environ.get("FLEET_DB") or "~/dev/.fleet/fleet.db"))
+
+
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_minute(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def day_of(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y%m%d")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def append_line(path, record):
+    """One write per line, so a reader that stops at a newline never sees half of one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(record, sort_keys=True) + "\n").encode()
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+# =========================================================================== ps
+
+Proc = collections.namedtuple("Proc", "pid ppid rss cpu user command")
+
+
+def ps_argv(platform=None):
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return ["ps", "-axwwo", "pid=,ppid=,rss=,time=,user=,command="]
+    return ["ps", "-eww", "-o", "pid=,ppid=,rss=,times=,user=,args="]
+
+
+def _parse_cpu(s):
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        days = int(d)
+    secs = 0.0
+    for part in s.split(":"):
+        secs = secs * 60 + float(part)
+    return days * 86400 + secs
+
+
+def parse_ps(text):
+    """`ps` output to Procs; a line that does not parse is skipped, not guessed."""
+    out = []
+    for line in text.splitlines():
+        f = line.split(None, 5)
+        if len(f) < 5:
+            continue
+        try:
+            pid, ppid, rss = int(f[0]), int(f[1]), int(f[2])
+            cpu = _parse_cpu(f[3])
+        except ValueError:
+            continue
+        out.append(Proc(pid, ppid, rss * 1024, cpu, f[4], f[5] if len(f) > 5 else ""))
+    return out
+
+
+def run_ps(platform=None):
+    """The host's processes, or None when `ps` could not be read."""
+    try:
+        r = subprocess.run(ps_argv(platform), capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return parse_ps(r.stdout.decode("utf-8", "replace"))
+
+
+# ================================================================ classification
+
+_JOBDIR_RE = re.compile(r"(/\S*?/(?:\.cache/act|runner-[\w.-]+/work)/[0-9a-f]{8,})(?=/|\s|$)")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+_LEASE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}\Z")
+_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\Z")
+_SHA_RE = re.compile(r"^[0-9a-f]{7,64}\Z")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}\Z")
+_RUNNER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}\Z")
+_PR_RE = re.compile(r"^\d{1,9}\Z")
+_KIND_RE = re.compile(r"config-([A-Za-z0-9][\w-]*)\.ya?ml\Z")
+# A value read from argv that looks like a credential is dropped, whatever shape
+# else it has. Shapes only; this is a backstop, the shape checks above are the gate.
+_SECRETISH_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA|eyJ)[A-Za-z0-9_-]{6,}")
+
+
+def _clean(value, shape):
+    if value is None or not shape.match(value) or _SECRETISH_RE.search(value):
+        return None
+    return value
+
+
+def _prog_index(tokens, name):
+    """Where `name` is the program being run: argv[0], or the script an
+    interpreter was given (`python3 <name>`, `/usr/bin/env python3 <name>`). A word
+    in a prompt or a later argument is not the program."""
+    def base(i):
+        return tokens[i].rsplit("/", 1)[-1] if i < len(tokens) else ""
+
+    def is_python(i):
+        # macOS framework Python's argv[0] is .../Python.app/Contents/MacOS/Python.
+        return base(i).lower().startswith("python")
+    if base(0) == name:
+        return 0
+    if is_python(0) and base(1) == name:
+        return 1
+    if base(0) == "env" and is_python(1) and base(2) == name:
+        return 2
+    return None
+
+
+def _value_after(tokens, flag):
+    for i, t in enumerate(tokens):
+        if t == flag and i + 1 < len(tokens):
+            return tokens[i + 1]
+        if t.startswith(flag + "="):
+            return t[len(flag) + 1:]
+    return None
+
+
+def classify_root(p):
+    """(kind, base_key, identity) when this process is the root of an orchestrator,
+    review or lane job, else None. Reads argv and keeps nothing but the fields in
+    plan 0269's table, each checked against the shape it must have."""
+    tokens = p.command.split()
+    if not tokens:
+        return None
+    i = _prog_index(tokens, "orchestrator")
+    if i is not None:
+        rest = tokens[i + 1:]
+        if "--ready" in rest:
+            return None
+        for j, t in enumerate(rest):
+            if t.endswith(".md") and 1 <= j and j + 1 < len(rest):
+                repo = _clean(rest[j - 1], _REPO_RE)
+                lease = _clean(rest[j + 1], _LEASE_RE)
+                plan_id = _clean(rest[j].rsplit("/", 1)[-1][:-3], _PLAN_ID_RE)
+                if repo and lease and plan_id:
+                    return ("orchestrator", lease, {"repo": repo, "plan_id": plan_id})
+        return None
+    i = _prog_index(tokens, "dispatch-review.py")
+    if i is not None:
+        rest = tokens[i + 1:]
+        repo = _clean(rest[0], _REPO_RE) if rest else None
+        pr = _clean(rest[1], _PR_RE) if len(rest) > 1 else None
+        if not (repo and pr):
+            return None
+        model = _clean(_value_after(rest, "--model"), _MODEL_RE)
+        return ("review", "%s#%s:%d" % (repo, pr, p.pid),
+                {"repo": repo, "pr": int(pr), "model": model or ""})
+    i = _prog_index(tokens, "fleet-lane")
+    if i is not None:
+        rest = tokens[i + 1:]
+        repo = _clean(rest[0], _REPO_RE) if rest else None
+        plan_id = _clean(rest[1], _PLAN_ID_RE) if len(rest) > 1 else None
+        sha = _clean(_value_after(rest, "--sha"), _SHA_RE)
+        runner = _clean(_value_after(rest, "--runner"), _RUNNER_RE) or ""
+        if not (repo and plan_id and sha):
+            return None
+        return ("lane", "%s %s %s %s" % (repo, plan_id, sha, runner),
+                {"repo": repo, "plan_id": plan_id, "runner": runner})
+    return None
+
+
+def _daemon_kind(p):
+    """None when p is not a `forgejo-runner daemon`; else the runner kind ('' when
+    its config path does not name one)."""
+    tokens = p.command.split()
+    if _prog_index(tokens, "forgejo-runner") is None or "daemon" not in tokens:
+        return None
+    cfg = _value_after(tokens, "-c") or _value_after(tokens, "--config") or ""
+    m = _KIND_RE.search(cfg.rsplit("/", 1)[-1])
+    return m.group(1) if m else ""
+
+
+class Snapshot:
+    """One tick's processes, assigned to jobs. A process belongs to the nearest
+    root at or above it, so a review below an orchestrator is the review's and no
+    pid is counted twice."""
+
+    def __init__(self, procs):
+        self.by_pid = {p.pid: p for p in procs}
+        self.roots = {}
+        self.daemons = {}
+        for p in procs:
+            r = classify_root(p)
+            if r:
+                self.roots[p.pid] = r
+            d = _daemon_kind(p)
+            if d is not None:
+                self.daemons[p.pid] = d
+        self._jd = {}
+        self._dm = {}
+
+    def _parent(self, pid):
+        p = self.by_pid.get(pid)
+        return p.ppid if p and p.ppid != pid else None
+
+    def _daemon_above(self, pid):
+        """The daemon pid above `pid`, or None."""
+        chain, cur, found = [], pid, None
+        while cur is not None and cur not in chain:
+            if cur in self._dm:
+                found = self._dm[cur]
+                break
+            chain.append(cur)
+            cur = self._parent(cur)
+            if cur in self.daemons:
+                found = cur
+                break
+        for c in chain:
+            self._dm[c] = found
+        return found
+
+    def jobdir(self, pid, _guard=()):
+        if pid in self._jd:
+            return self._jd[pid]
+        p = self.by_pid.get(pid)
+        res = None
+        if p is not None and pid not in _guard and pid not in self.daemons \
+                and self._daemon_above(pid) is not None:
+            m = _JOBDIR_RE.search(p.command)
+            if m:
+                res = m.group(1)
+            elif pid not in self.roots:
+                parent = self._parent(pid)
+                if parent is not None:
+                    res = self.jobdir(parent, _guard + (pid,))
+        self._jd[pid] = res
+        return res
+
+    def runner_kind(self, jobdir, pid):
+        d = self._daemon_above(pid)
+        kind = self.daemons.get(d, "") if d is not None else ""
+        if not kind:
+            m = re.search(r"/runner-([\w.-]+)/work/", jobdir)
+            kind = m.group(1) if m else ""
+        return kind
+
+    def owner(self, pid):
+        """('root', pid) | ('ci', jobdir) | None for one process."""
+        cur, seen = pid, set()
+        while cur is not None and cur in self.by_pid and cur not in seen:
+            seen.add(cur)
+            if cur in self.roots:
+                return ("root", cur)
+            if cur in self.daemons:
+                return None
+            jd = self.jobdir(cur)
+            if jd:
+                return ("ci", jd)
+            cur = self._parent(cur)
+        return None
+
+    def groups(self):
+        """{(kind, base_key): {"procs": [...], "identity": {...}, "pid": root_pid}}"""
+        out = {}
+        for pid, p in self.by_pid.items():
+            o = self.owner(pid)
+            if o is None:
+                continue
+            if o[0] == "root":
+                kind, base, ident = self.roots[o[1]]
+                g = out.setdefault((kind, base), {"procs": [], "identity": ident, "pid": o[1]})
+            else:
+                g = out.setdefault(("ci", o[1]), {"procs": [], "identity": None, "pid": pid})
+                g.setdefault("runner_kind", self.runner_kind(o[1], pid))
+            g["procs"].append(p)
+        return out
+
+
+def read_event_json(jobdir):
+    """(identity dict, note). `repository` and the head sha only; an unreadable or
+    unparseable file leaves both empty and says so."""
+    path = os.path.join(jobdir, "act", "workflow", "event.json")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(EVENT_JSON_CAP)
+        ev = json.loads(raw.decode("utf-8"))
+        if not isinstance(ev, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        return {"repository": "", "head_sha": ""}, "event.json unreadable"
+    repo = ""
+    r = ev.get("repository")
+    if isinstance(r, dict):
+        repo = _clean(str(r.get("full_name") or ""), _REPO_RE) or ""
+    sha = ""
+    for getter in (lambda e: e["pull_request"]["head"]["sha"],
+                   lambda e: e["head_commit"]["id"],
+                   lambda e: e["after"], lambda e: e["sha"]):
+        try:
+            v = getter(ev)
+        except (KeyError, TypeError):
+            continue
+        if isinstance(v, str) and _SHA_RE.match(v):
+            sha = v
+            break
+    return {"repository": repo, "head_sha": sha}, ""
+
+
+# ================================================================== host sampling
+
+def _run_text(argv, timeout=2.0):
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def read_memory(platform=None):
+    """(used_bytes, free_bytes), or (None, None). Used is total minus what is free
+    or reclaimable: macOS free + inactive + speculative; Linux MemAvailable."""
+    platform = platform or sys.platform
+    if platform == "darwin":
+        total = _run_text(["sysctl", "-n", "hw.memsize"])
+        vm = _run_text(["vm_stat"])
+        if total is None or vm is None:
+            return None, None
+        m = re.search(r"page size of (\d+) bytes", vm)
+        page = int(m.group(1)) if m else 16384
+
+        def pages(label):
+            mm = re.search(r"^%s:\s+(\d+)" % re.escape(label), vm, re.M)
+            return int(mm.group(1)) if mm else 0
+        free = (pages("Pages free") + pages("Pages speculative")) * page
+        reclaim = free + pages("Pages inactive") * page
+        try:
+            return max(int(total) - reclaim, 0), free
+        except ValueError:
+            return None, None
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                info[k] = int(v.split()[0]) * 1024
+        return info["MemTotal"] - info["MemAvailable"], info["MemAvailable"]
+    except (OSError, KeyError, ValueError, IndexError):
+        return None, None
+
+
+def colima_vm_rss(procs):
+    """The summed RSS of Colima's VM process(es), or None when none runs. The VM's
+    process is not in a job's tree, so this is a per-host figure."""
+    if not any("colima" in p.command.lower() for p in procs):
+        return None
+    total, found = 0, False
+    for p in procs:
+        c = p.command
+        if "qemu-system" in c or "Virtualization.VirtualMachine" in c or \
+                ("limactl" in c and "hostagent" in c):
+            total += p.rss
+            found = True
+    return total if found else None
+
+
+def probe_simctl():
+    r = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"],
+                       capture_output=True, timeout=PROBE_TIMEOUT_SECS)
+    if r.returncode != 0:
+        raise RuntimeError("simctl exit %d" % r.returncode)
+    devices = json.loads(r.stdout.decode("utf-8", "replace")).get("devices", {})
+    return sum(len(v) for v in devices.values())
+
+
+def probe_ollama():
+    """GET ollama's /api/ps on this host. A plain socket, not a forge client: it is
+    one loopback request with no credential, and a forge client library would be
+    the wrong tool (and would put this file in test_fleetforge's call-site list)."""
+    u = urllib.parse.urlsplit(OLLAMA_URL)
+    deadline = time.monotonic() + PROBE_TIMEOUT_SECS
+    with socket.create_connection((u.hostname, u.port), timeout=PROBE_TIMEOUT_SECS) as sock:
+        sock.sendall(("GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n"
+                      % (u.path, u.netloc)).encode("ascii"))
+        buf = b""
+        while len(buf) < (1 << 20):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired("ollama", PROBE_TIMEOUT_SECS)
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    head, _, body = buf.partition(b"\r\n\r\n")
+    if not head.startswith((b"HTTP/1.0 200", b"HTTP/1.1 200")):
+        raise RuntimeError("ollama answered %r" % head[:20])
+    doc = json.loads(body.decode("utf-8", "replace"))
+    return [{"name": str(m.get("name", ""))[:120], "size": int(m.get("size") or 0)}
+            for m in doc.get("models", []) if isinstance(m, dict)]
+
+
+def probe_gpu():
+    r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+                        "--format=csv,noheader,nounits"],
+                       capture_output=True, timeout=PROBE_TIMEOUT_SECS)
+    if r.returncode != 0:
+        raise RuntimeError("nvidia-smi exit %d" % r.returncode)
+    return sum(int(x) for x in r.stdout.decode().split() if x.strip().isdigit())
+
+
+def default_probes(platform=None):
+    platform = platform or sys.platform
+    probes = {"ollama": probe_ollama}
+    if platform == "darwin":
+        probes["simctl"] = probe_simctl
+    if shutil.which("nvidia-smi"):
+        probes["nvidia_smi"] = probe_gpu
+    return probes
+
+
+class _PendingMinute:
+    """One minute's host line, waiting on its probes. Each runs in its own daemon
+    thread, and so do the memory and load readings (`sysctl`, `vm_stat`); the loop
+    only reads `results` and never waits on one."""
+
+    def __init__(self, minute, started, base_fn, probes):
+        self.minute, self.started = minute, started
+        self.base = None            # set by the worker; None while it has not finished
+        self.results = {}
+        self.names = list(probes)
+        threading.Thread(target=self._run_base, args=(base_fn,), daemon=True).start()
+        for name, fn in probes.items():
+            threading.Thread(target=self._run, args=(name, fn), daemon=True).start()
+
+    def _run_base(self, base_fn):
+        try:
+            self.base = base_fn()
+        except Exception:
+            self.base = {}
+
+    def _run(self, name, fn):
+        try:
+            self.results[name] = ("ok", fn())
+        except (subprocess.TimeoutExpired, TimeoutError):
+            self.results[name] = ("timeout", None)
+        except Exception:
+            self.results[name] = ("error", None)
+
+    def ready(self, now, timeout):
+        return ((len(self.results) >= len(self.names) and self.base is not None)
+                or now >= self.started + timeout)
+
+
+# ====================================================================== the agent
+
+class Agent:
+    def __init__(self, host, state_dir=None, ps_fn=None, mem_fn=None, probes=None,
+                 read_event=None, exec_fn=None, platform=None, agent_path=None,
+                 probe_timeout=PROBE_TIMEOUT_SECS, loadavg_fn=None):
+        self.host = host
+        self.dir = Path(state_dir or STATE_DIR)
+        self.platform = platform or sys.platform
+        self.ps_fn = ps_fn or (lambda: run_ps(self.platform))
+        self.mem_fn = mem_fn or (lambda: read_memory(self.platform))
+        self.probes = default_probes(self.platform) if probes is None else probes
+        self.read_event = read_event or read_event_json
+        self.exec_fn = exec_fn or self._exec
+        self.loadavg_fn = loadavg_fn or os.getloadavg
+        self.probe_timeout = probe_timeout
+        self.agent_path = Path(agent_path or __file__).resolve()
+        self.version = file_sha256(self.agent_path)
+        self._file_sig = self._sig()
+        self.jobs = {}
+        self.last_minute = None
+        self.pending = None
+        self.last_save = 0.0
+        self.last_cleanup = 0.0
+        self.last_selfcheck = 0.0
+        self.ps_failures = 0
+
+    # -- files
+    def jobs_file(self, day):
+        return self.dir / ("jobs-%s.jsonl" % day)
+
+    def hosts_file(self, day):
+        return self.dir / ("hosts-%s.jsonl" % day)
+
+    def _sig(self):
+        try:
+            st = self.agent_path.stat()
+            return (st.st_size, st.st_mtime)
+        except OSError:
+            return None
+
+    def load_state(self):
+        try:
+            doc = json.loads((self.dir / "state.json").read_text())
+            self.jobs = {(j["kind"], j["_base"]): j for j in doc.get("jobs", [])}
+            self.last_minute = doc.get("last_minute")
+        except (OSError, ValueError, KeyError, TypeError):
+            self.jobs, self.last_minute = {}, None
+
+    def save_state(self, now):
+        doc = {"version": 1, "saved_at": iso(now), "last_minute": self.last_minute,
+               "jobs": list(self.jobs.values())}
+        write_atomic(self.dir / "state.json", json.dumps(doc, sort_keys=True))
+        self.last_save = now
+
+    # -- jobs
+    def _new_job(self, kind, base, group, now):
+        j = {"host": self.host, "kind": kind, "_base": base, "first_seen": now,
+             "last_seen": now, "peak_rss_bytes": 0, "pid_cpu": {}, "ticks": 0,
+             "gaps": 0, "identity": {}, "identity_note": "", "_first": True}
+        if kind == "ci":
+            ident, note = self.read_event(base)
+            ident = dict(ident)
+            ident["runner_kind"] = group.get("runner_kind", "")
+            ident["job_dir"] = base
+            j["identity"], j["identity_note"] = ident, note
+            j["key"] = base
+        else:
+            j["identity"] = dict(group["identity"])
+            j["key"] = base + ("@" + iso(now) if kind == "review" else "")
+        j["job_id"] = hashlib.sha256("\0".join(
+            [self.host, kind, j["key"], iso(now)]).encode()).hexdigest()
+        return j
+
+    def _record(self, kind, base, group, now):
+        j = self.jobs.get((kind, base))
+        if j is None:
+            j = self.jobs[(kind, base)] = self._new_job(kind, base, group, now)
+        elif now - j["last_seen"] > GAP_SECS:
+            j["gaps"] += 1
+        if kind == "ci" and j["identity_note"] and j["ticks"] % 15 == 14:
+            ident, note = self.read_event(base)
+            if not note:
+                j["identity"].update(ident)
+                j["identity_note"] = ""
+        j.pop("_first", None)
+        total = sum(p.rss for p in group["procs"])
+        j["peak_rss_bytes"] = max(j["peak_rss_bytes"], total)
+        for p in group["procs"]:
+            k = str(p.pid)
+            j["pid_cpu"][k] = max(j["pid_cpu"].get(k, 0.0), p.cpu)
+        j["ticks"] += 1
+        j["last_seen"] = now
+
+    def _finish(self, now):
+        for key in [k for k, j in self.jobs.items() if now - j["last_seen"] >= JOB_END_SECS]:
+            j = self.jobs[key]
+            line = {
+                "job_id": j["job_id"], "host": j["host"], "kind": j["kind"], "key": j["key"],
+                "identity": j["identity"], "identity_note": j["identity_note"],
+                "first_seen": iso(j["first_seen"]), "last_seen": iso(j["last_seen"]),
+                "peak_rss_bytes": j["peak_rss_bytes"],
+                "cpu_seconds": round(sum(j["pid_cpu"].values()), 2),
+                "ticks": j["ticks"], "gaps": j["gaps"], "agent_version": self.version,
+            }
+            # Append BEFORE dropping: a restart in between writes the same job_id
+            # twice, and ingest keeps one (plan 0269 D1).
+            append_line(self.jobs_file(day_of(j["last_seen"])), line)
+            del self.jobs[key]
+
+    # -- the host line
+    def _host_base(self, now, procs):
+        used, free = self.mem_fn()
+        try:
+            l1, l5, l15 = self.loadavg_fn()
+        except OSError:
+            l1 = l5 = l15 = None
+        return {"host": self.host, "minute": iso_minute(now), "mem_used_bytes": used,
+                "mem_free_bytes": free, "load1": l1, "load5": l5, "load15": l15,
+                "colima_vm_rss_bytes": colima_vm_rss(procs or [])}
+
+    def _finish_minute(self, now):
+        pm = self.pending
+        if pm is None or not pm.ready(now, self.probe_timeout):
+            return
+        # A reading that did not finish in time is null, never zero.
+        line = {"host": self.host, "minute": pm.minute, "mem_used_bytes": None,
+                "mem_free_bytes": None, "load1": None, "load5": None, "load15": None,
+                "colima_vm_rss_bytes": None}
+        line.update(pm.base or {})
+        status = {}
+        for name in pm.names:
+            st, val = pm.results.get(name, ("timeout", None))
+            status[name] = st
+            if st != "ok":
+                val = None
+            if name == "simctl":
+                line["sims_booted"] = val
+            elif name == "ollama":
+                line["models"] = val
+            elif name == "nvidia_smi":
+                line["gpu_mem_used_mb"] = val
+        for k in ("sims_booted", "models", "gpu_mem_used_mb"):
+            line.setdefault(k, None)
+        line["probe_status"] = status
+        append_line(self.hosts_file(pm.minute[:10].replace("-", "")), line)
+        self.pending = None
+
+    # -- upkeep
+    def _cleanup(self, now):
+        cutoff = day_of(now - RETENTION_DAYS * 86400)
+        pruned = []
+        for f in self.dir.glob("*-????????.jsonl"):
+            m = re.match(r"^(?:jobs|hosts)-(\d{8})\.jsonl\Z", f.name)
+            if m and m.group(1) < cutoff:
+                try:
+                    size = f.stat().st_size
+                    f.unlink()
+                    pruned.append({"name": f.name, "size": size})
+                except OSError:
+                    pass
+        if pruned:
+            try:
+                old = json.loads((self.dir / "pruned.json").read_text())
+            except (OSError, ValueError):
+                old = []
+            write_atomic(self.dir / "pruned.json", json.dumps((old + pruned)[-200:]))
+        self.last_cleanup = now
+
+    def _exec(self):
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    def _maybe_reexec(self, now):
+        self.last_selfcheck = now
+        sig = self._sig()
+        if sig == self._file_sig:
+            return
+        try:
+            if file_sha256(self.agent_path) == self.version:
+                self._file_sig = sig
+                return
+        except OSError:
+            return
+        self.save_state(now)
+        self.exec_fn()
+
+    # -- one tick
+    def step(self, now):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.dir / "heartbeat", iso(now) + "\n")
+        procs = self.ps_fn()
+        if procs is None:
+            # Could not tell. Nothing is closed and nothing is recorded as idle.
+            self.ps_failures += 1
+        else:
+            for (kind, base), group in Snapshot(procs).groups().items():
+                self._record(kind, base, group, now)
+            self._finish(now)
+        minute = int(now // 60)
+        if minute != self.last_minute and self.pending is None:
+            self.last_minute = minute
+            snapshot = list(procs or [])
+            self.pending = _PendingMinute(
+                iso_minute(now), now, lambda: self._host_base(now, snapshot), self.probes)
+        self._finish_minute(now)
+        if now - self.last_save >= STATE_SAVE_SECS:
+            self.save_state(now)
+        if now - self.last_cleanup >= CLEANUP_SECS:
+            self._cleanup(now)
+        if now - self.last_selfcheck >= STATE_SAVE_SECS:
+            self._maybe_reexec(now)
+
+    def run(self):
+        self.load_state()
+        while True:
+            t0 = time.time()
+            try:
+                self.step(t0)
+            except Exception as e:      # a tick that fails is logged and the next one runs
+                print("fleet-usage agent: tick failed: %s" % e.__class__.__name__,
+                      file=sys.stderr)
+            time.sleep(max(0.05, TICK_SECS - (time.time() - t0)))
+
+
+# ======================================================================= the pull
+
+# Sent as the ssh command and run with the host's python3 (3.6+, stdlib). argv:
+# state dir, installed agent path, JSON {file name: size opshost already holds}, the
+# per-file cap, the limits file path.
+# stdin: `0\n`, or `<byte count> <sha256>\n` followed by the new agent's bytes; then
+# `limits 0\n`, or `limits <byte count> <sha256>\n` followed by the limits document.
+# stdout: one JSON header line, then the bodies it lists, in order.
+REMOTE_PULL_SCRIPT = r'''
+import hashlib, json, os, re, sys, tempfile, time
+state = os.path.expanduser(sys.argv[1])
+installed = os.path.expanduser(sys.argv[2])
+have = json.loads(sys.argv[3])
+cap = int(sys.argv[4])
+limits_path = os.path.expanduser(sys.argv[5])
+update = "none"
+hdr = sys.stdin.buffer.readline().split()
+if hdr and hdr[0] != b"0":
+    try:
+        n, want = int(hdr[0]), hdr[1].decode()
+        body = b""
+        while len(body) < n:
+            chunk = sys.stdin.buffer.read(n - len(body))
+            if not chunk:
+                break
+            body += chunk
+        if len(body) != n:
+            update = "short-read"
+        elif hashlib.sha256(body).hexdigest() != want:
+            update = "bad-sha"
+        else:
+            d = os.path.dirname(installed)
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".fleet-usage.")
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, installed)
+            update = "installed"
+    except Exception:
+        update = "bad-header"
+limits_state = "none"
+lh = sys.stdin.buffer.readline().split()
+if len(lh) >= 2 and lh[0] == b"limits" and lh[1] != b"0":
+    try:
+        n, want = int(lh[1]), lh[2].decode()
+        body = b""
+        while len(body) < n:
+            chunk = sys.stdin.buffer.read(n - len(body))
+            if not chunk:
+                break
+            body += chunk
+        if len(body) != n:
+            limits_state = "short-read"
+        elif hashlib.sha256(body).hexdigest() != want:
+            limits_state = "bad-sha"
+        else:
+            doc = json.loads(body.decode("utf-8"))
+            lim = doc["limits"]
+            rev = hashlib.sha256(json.dumps(lim, sort_keys=True,
+                                            separators=(",", ":")).encode()).hexdigest()
+            if not isinstance(doc, dict) or doc.get("revision") != rev:
+                limits_state = "bad-document"
+            else:
+                d = os.path.dirname(limits_path)
+                os.makedirs(d, exist_ok=True)
+                os.chmod(d, 0o755)
+                fd, tmp = tempfile.mkstemp(dir=d, prefix=".limits.")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(body)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.chmod(tmp, 0o644)
+                    os.replace(tmp, limits_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                limits_state = "written"
+    except Exception:
+        limits_state = "bad-header"
+limits_rev = None
+try:
+    with open(limits_path, "rb") as f:
+        held = json.loads(f.read().decode("utf-8"))
+    lim = held["limits"]
+    rev = hashlib.sha256(json.dumps(lim, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+    if held.get("revision") == rev:
+        limits_rev = rev
+except Exception:
+    pass
+agent_sha = None
+try:
+    with open(installed, "rb") as f:
+        agent_sha = hashlib.sha256(f.read()).hexdigest()
+except OSError:
+    pass
+hb_age = None
+try:
+    hb_age = max(0.0, time.time() - os.stat(os.path.join(state, "heartbeat")).st_mtime)
+except OSError:
+    pass
+pruned = []
+try:
+    with open(os.path.join(state, "pruned.json")) as f:
+        pruned = [x for x in json.load(f)
+                  if isinstance(x, str) or (isinstance(x, dict) and isinstance(x.get("name"), str))]
+except (OSError, ValueError):
+    pass
+names = []
+try:
+    names = sorted(x for x in os.listdir(state) if re.match(r"^(jobs|hosts)-\d{8}\.jsonl\Z", x))
+except OSError:
+    pass
+files, bodies, shrunk = [], [], []
+for name in names:
+    try:
+        size = os.stat(os.path.join(state, name)).st_size
+    except OSError:
+        continue
+    held = int(have.get(name, 0))
+    if size < held:
+        shrunk.append(name)
+        continue
+    if size == held:
+        continue
+    with open(os.path.join(state, name), "rb") as f:
+        f.seek(held)
+        data = f.read(min(size - held, cap))
+    data = data[:data.rfind(b"\n") + 1]
+    if data:
+        files.append({"name": name, "offset": held, "n": len(data)})
+        bodies.append(data)
+out = sys.stdout.buffer
+out.write((json.dumps({"v": 1, "hb_age": hb_age, "agent_sha": agent_sha, "update": update,
+                       "limits": limits_state, "limits_rev": limits_rev,
+                       "files": files, "have": names, "pruned": pruned,
+                       "shrunk": shrunk}) + "\n").encode())
+for b in bodies:
+    out.write(b)
+out.flush()
+'''
+
+_DAYFILE_RE = re.compile(r"^(jobs|hosts)-(\d{8})\.jsonl\Z")
+
+
+def limits_revision(limits):
+    return hashlib.sha256(json.dumps(limits, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def check_limits_document(raw, hostname):
+    """The reference reader for docs/host-limits-file.md, for infra's root applier to
+    mirror. `raw` is the file's bytes (or text); `hostname` is this machine's short
+    name. -> (limits, None) when every check passes, else (None, the failed check).
+    A reader keeps its last applied values on any refusal."""
+    try:
+        doc = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, UnicodeDecodeError):
+        return None, "not JSON"
+    if not isinstance(doc, dict):
+        return None, "not one JSON object"
+    fmt = doc.get("format")
+    if type(fmt) is not int or fmt != LIMITS_FORMAT:
+        return None, "format is not 1"
+    if doc.get("host") != str(hostname).lower():
+        return None, "another host's document"
+    limits = doc.get("limits")
+    if not isinstance(limits, dict) or set(limits) != set(LIMIT_KEYS):
+        return None, "limits does not have exactly the four keys"
+    for v in limits.values():
+        if type(v) is not int or not 0 <= v <= 64:
+            return None, "a limit is not an integer from 0 to 64"
+    if doc.get("revision") != limits_revision(limits):
+        return None, "revision does not match limits"
+    return limits, None
+
+
+def build_limits_documents(now):
+    """{host: bytes} for every host with a hosts.conf row, read once through
+    bin/fleet-hosts (plan 0286's resolution order and last-known fallback), or None
+    when the values cannot be read."""
+    try:
+        mod = _load_module("fleet_hosts_for_limits", HERE / "fleet-hosts")
+        rows = mod._load_rows()
+        resolved, _degraded = mod._resolve(rows)
+    except (SystemExit, Exception):
+        return None
+    docs = {}
+    for host in rows:
+        limits = {k: int(resolved[host][k][0]) for k in LIMIT_KEYS}
+        doc = {"format": LIMITS_FORMAT, "host": host, "written_at": iso(now),
+               "revision": limits_revision(limits), "limits": limits,
+               "sources": {k: resolved[host][k][1] for k in LIMIT_KEYS}}
+        docs[host] = json.dumps(doc, sort_keys=True).encode()
+    return docs
+
+
+def _mirror_sizes(mirror, host):
+    d = mirror / host
+    sizes = {}
+    if d.is_dir():
+        for f in d.iterdir():
+            if _DAYFILE_RE.match(f.name):
+                sizes[f.name] = f.stat().st_size
+    return sizes
+
+
+def _ssh_argv(host, remote_argv):
+    if host.startswith("-"):
+        raise ValueError("host begins with '-'; ssh would parse it as an option")
+    return [SSH, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3", host,
+            " ".join(shlex.quote(a) for a in remote_argv)]
+
+
+def pull_host(host, mirror, remembered_sha, pin_sha, pin_bytes, local, timeout=None,
+              cycle_at=None, limits_doc=None, limits_held=None):
+    """One host, one ssh. -> {"status", "detail", "agent_sha", "appended", "limits",
+    "limits_rev"}. `limits_doc` is the limits document's bytes, or "no-row" / "error"
+    when there is none to send; `limits_held` is the revision the host last reported."""
+    timeout = timeout or PULL_TIMEOUT_SECS
+    held = _mirror_sizes(mirror, host)
+    if remembered_sha and remembered_sha != pin_sha:
+        stdin = ("%d %s\n" % (len(pin_bytes), pin_sha)).encode() + pin_bytes
+    else:
+        stdin = b"0\n"
+    send = isinstance(limits_doc, bytes) and \
+        json.loads(limits_doc)["revision"] != limits_held
+    if send:
+        stdin += ("limits %d %s\n" % (len(limits_doc),
+                                      hashlib.sha256(limits_doc).hexdigest())).encode() + limits_doc
+    else:
+        stdin += b"limits 0\n"
+    if local:
+        argv = [sys.executable, "-c", REMOTE_PULL_SCRIPT, str(STATE_DIR), str(INSTALLED),
+                json.dumps(held), str(PULL_FILE_CAP), str(LOCAL_LIMITS)]
+    else:
+        argv = _ssh_argv(host, ["python3", "-c", REMOTE_PULL_SCRIPT, DEFAULT_REMOTE_STATE,
+                                DEFAULT_REMOTE_INSTALLED, json.dumps(held),
+                                str(PULL_FILE_CAP), DEFAULT_REMOTE_LIMITS])
+    res = {"status": "unreachable", "detail": "", "agent_sha": remembered_sha, "appended": 0,
+           "limits": limits_doc if isinstance(limits_doc, str) else "error",
+           "limits_rev": limits_held}
+    try:
+        r = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        res["detail"] = "timed out after %ds" % timeout
+        return res
+    except (OSError, ValueError) as e:
+        res["detail"] = "could not start: %s" % e.__class__.__name__
+        return res
+    if r.returncode != 0:
+        tail = r.stderr.decode("utf-8", "replace").strip()[-200:]
+        res["detail"] = "exit %d%s" % (r.returncode, ": " + tail if tail else "")
+        return res
+    out = r.stdout
+    nl = out.find(b"\n")
+    try:
+        hdr = json.loads(out[:nl].decode("utf-8"))
+        if nl < 0 or not isinstance(hdr, dict):
+            raise ValueError
+        files = hdr["files"]
+        pos = nl + 1
+        bodies = []
+        for e in files:
+            n = int(e["n"])
+            if not _DAYFILE_RE.match(e["name"]) or n < 0 or pos + n > len(out):
+                raise ValueError
+            bodies.append((e["name"], int(e["offset"]), out[pos:pos + n]))
+            pos += n
+    except (ValueError, KeyError, TypeError):
+        res["detail"] = "garbled reply"
+        return res
+    hostdir = mirror / host
+    hostdir.mkdir(parents=True, exist_ok=True)
+    notes = []
+    for name, offset, data in bodies:
+        dest = hostdir / name
+        cur = dest.stat().st_size if dest.exists() else 0
+        if cur != offset:
+            notes.append("%s moved under us" % name)
+            continue
+        with open(dest, "ab") as f:
+            f.write(data)
+        res["appended"] += len(data)
+    res["agent_sha"] = hdr.get("agent_sha")
+    problems = []
+    if isinstance(limits_doc, str):
+        res["limits"] = limits_doc
+    else:
+        want = json.loads(limits_doc)["revision"]
+        res["limits_rev"] = hdr.get("limits_rev")
+        if hdr.get("limits_rev") != want:
+            res["limits"] = "error"
+            notes.append("limits not held (%s)" % hdr.get("limits", "none"))
+        else:
+            res["limits"] = "sent" if send else "unchanged"
+    # A day file the host deleted is a gap when opshost never had it, or had only part of
+    # it (the host's final size is recorded when it prunes). An older agent's entry is
+    # a bare name, so only "never had it" can be told.
+    mine = _mirror_sizes(mirror, host)
+    gap_set = set()
+    for ent in hdr.get("pruned") or []:
+        name = ent.get("name") if isinstance(ent, dict) else ent
+        size = ent.get("size") if isinstance(ent, dict) else None
+        if not isinstance(name, str) or not _DAYFILE_RE.match(name):
+            continue
+        if name not in mine or (isinstance(size, int) and mine[name] < size):
+            gap_set.add(name)
+    gap_names = sorted(gap_set)
+    res["gap_names"] = gap_names
+    if hdr.get("shrunk"):
+        notes.append("shrank on the host: " + ", ".join(hdr["shrunk"]))
+    update = hdr.get("update")
+    if update not in ("none", "installed"):
+        notes.append("agent update " + str(update))
+    hb = hdr.get("hb_age")
+    if hb is None or hb > HEARTBEAT_STALE_SECS:
+        res["status"] = "agent-not-running"
+        notes.append("no heartbeat" if hb is None else "heartbeat %ds old" % hb)
+    else:
+        res["status"] = "ok"
+    res["update"] = update
+    res["shrunk"] = bool(hdr.get("shrunk"))
+    res["detail"] = "; ".join(notes + problems)
+    return res
+
+
+def pull_hosts():
+    """Every host to pull, never a copied list: hosts.conf's, cihost, and the
+    orchestrator's OLLAMA_HOSTS."""
+    names = []
+
+    def add(n):
+        if n and n not in names:
+            names.append(n)
+    add(LOCAL_HOST)
+    try:
+        add_from = _load_module("fleet_hosts_for_usage", HERE / "fleet-hosts")._load_rows()
+        for n in add_from:
+            add(n)
+    except (SystemExit, Exception) as e:
+        print("fleet-usage: hosts.conf unreadable (%s); pulling the other hosts"
+              % e.__class__.__name__, file=sys.stderr)
+    for n in EXTRA_HOSTS:
+        add(n)
+    try:
+        for n in _load_module("orchestrator_for_usage", HERE / "orchestrator").OLLAMA_HOSTS:
+            add(n)
+    except Exception as e:
+        print("fleet-usage: orchestrator unreadable (%s)" % e.__class__.__name__,
+              file=sys.stderr)
+    return names
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def pull_cycle(hosts, mirror, now=None, pin_path=None, timeout=None):
+    """One cycle over `hosts`. Concurrent, one ssh each. Appends one status line per
+    host to pull-YYYYMMDD.jsonl and returns the lines."""
+    now = now or time.time()
+    mirror.mkdir(parents=True, exist_ok=True)
+    lock = open(mirror / ".pull.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("fleet-usage pull: another cycle is still running; skipped", file=sys.stderr)
+        return []
+    try:
+        pin = Path(pin_path or __file__).resolve()
+        pin_bytes = pin.read_bytes()
+        pin_sha = hashlib.sha256(pin_bytes).hexdigest()
+        sp = mirror / "pull-state.json"
+        try:
+            st = json.loads(sp.read_text())
+        except (OSError, ValueError):
+            st = {}
+        agent_shas = st.get("agent_sha", {})
+        acked = st.get("gap_acked", {})
+        limits_revs = st.get("limits_rev", {})
+        docs = build_limits_documents(now)
+
+        def one(h):
+            if docs is None:
+                doc = "error"           # the values cannot be read: nothing is sent
+            else:
+                doc = docs.get(h, "no-row")
+            return h, pull_host(h, mirror, agent_shas.get(h), pin_sha, pin_bytes,
+                                h == LOCAL_HOST, timeout, limits_doc=doc,
+                                limits_held=limits_revs.get(h))
+        lines = []
+        cycle_at = iso(now)
+        with ThreadPoolExecutor(max_workers=max(1, len(hosts))) as ex:
+            results = list(ex.map(one, hosts))
+        for h, res in results:
+            notes = [res["detail"]] if res["detail"] else []
+            status = res["status"]
+            new_gaps = [n for n in res.get("gap_names", []) if n not in acked.get(h, [])]
+            if status != "unreachable":
+                agent_shas[h] = res["agent_sha"]
+                limits_revs[h] = res["limits_rev"]
+                if new_gaps or res.get("shrunk"):
+                    if new_gaps:
+                        notes.append("deleted on the host before it was pulled: "
+                                     + ", ".join(new_gaps))
+                        acked[h] = sorted(set(acked.get(h, [])) | set(new_gaps))
+                    status = "gap"
+                elif status == "ok" and res.get("update") not in (None, "none", "installed"):
+                    status = "update-failed"
+            lines.append({"host": h, "cycle_at": cycle_at, "status": status,
+                          "limits": res["limits"], "detail": "; ".join(notes)})
+        for line in lines:
+            append_line(mirror / ("pull-%s.jsonl" % day_of(now)), line)
+        write_atomic(sp, json.dumps({"agent_sha": agent_shas, "gap_acked": acked,
+                                     "limits_rev": limits_revs},
+                                    sort_keys=True))
+        return lines
+    finally:
+        lock.close()
+
+
+def cmd_pull(args):
+    lines = pull_cycle(pull_hosts(), _mirror_dir())
+    bad = [l for l in lines if l["status"] != "ok"]
+    for l in bad:
+        print("%s: %s %s" % (l["host"], l["status"], l["detail"]), file=sys.stderr)
+    return 0
+
+
+# ===================================================================== the install
+
+REMOTE_INSTALL_SCRIPT = r'''
+import base64, hashlib, json, os, subprocess, sys, tempfile
+doc = json.load(sys.stdin)
+home = os.path.expanduser("~")
+installed = os.path.join(home, ".local", "share", "fleet-usage", "fleet-usage")
+state = os.path.join(home, ".local", "state", "fleet-usage")
+notes = []
+agent = base64.b64decode(doc["agent"])
+if hashlib.sha256(agent).hexdigest() != doc["sha"]:
+    print(json.dumps({"ok": False, "notes": ["agent bytes do not match their sha256"]}))
+    sys.exit(1)
+def put(path, data, mode):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".fleet-usage.")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+def run(argv):
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=60)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+put(installed, agent, 0o755)
+os.makedirs(state, exist_ok=True)
+host = doc["host"]
+ok = True
+if (os.environ.get("FLEET_USAGE_PLATFORM") or sys.platform) == "darwin":
+    plist = os.path.join(home, "Library", "LaunchAgents", doc["label"] + ".plist")
+    text = doc["plist"].replace("@HOME@", home).replace("@HOST@", host)
+    put(plist, text.encode(), 0o644)
+    target = "gui/%d" % os.getuid()
+    run(["launchctl", "bootout", target + "/" + doc["label"]])
+    rc, out = run(["launchctl", "bootstrap", target, plist])
+    ok = rc == 0
+    notes.append("launchctl bootstrap %s: %s" % (target, "ok" if ok else "exit %d %s" % (rc, out.strip())))
+else:
+    unit = os.path.join(home, ".config", "systemd", "user", doc["service"])
+    text = doc["unit"].replace("@HOME@", home).replace("@HOST@", host)
+    put(unit, text.encode(), 0o644)
+    rc1, _ = run(["systemctl", "--user", "daemon-reload"])
+    rc2, out = run(["systemctl", "--user", "enable", "--now", doc["service"]])
+    ok = rc1 == 0 and rc2 == 0
+    notes.append("systemctl --user enable --now %s: %s" % (doc["service"], "ok" if ok else "failed " + out.strip()))
+    user = os.environ.get("USER") or os.path.basename(home)
+    rc, out = run(["loginctl", "show-user", user, "-p", "Linger"])
+    if "Linger=yes" not in out:
+        notes.append("lingering is off, so the unit stops at logout. Run this once as the owner: "
+                     "sudo loginctl enable-linger " + user)
+print(json.dumps({"ok": ok, "notes": notes}))
+sys.exit(0 if ok else 1)
+'''
+
+SYSTEMD_UNIT = """[Unit]
+Description=fleet-usage agent (plan 0269): measures this host's fleet jobs
+
+[Service]
+ExecStart=/usr/bin/python3 @HOME@/.local/share/fleet-usage/fleet-usage agent --host @HOST@
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+"""
+
+_HOST_ARG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
+
+
+def cmd_install(args):
+    host = args.host
+    if not _HOST_ARG_RE.match(host):
+        print("fleet-usage install: %r is not a host name" % host, file=sys.stderr)
+        return 2
+    me = Path(__file__).resolve()
+    agent = me.read_bytes()
+    plist_path = me.parent.parent / "launchd" / (AGENT_LABEL + ".plist")
+    try:
+        plist = plist_path.read_text()
+    except OSError:
+        print("fleet-usage install: %s is missing" % plist_path, file=sys.stderr)
+        return 1
+    payload = json.dumps({
+        "host": host, "label": AGENT_LABEL, "service": SERVICE_NAME,
+        "agent": base64.b64encode(agent).decode(), "sha": hashlib.sha256(agent).hexdigest(),
+        "plist": plist, "unit": SYSTEMD_UNIT}).encode()
+    if host == LOCAL_HOST:
+        argv = [sys.executable, "-c", REMOTE_INSTALL_SCRIPT]
+    else:
+        argv = _ssh_argv(host, ["python3", "-c", REMOTE_INSTALL_SCRIPT])
+    try:
+        r = subprocess.run(argv, input=payload, capture_output=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("fleet-usage install: %s: %s" % (host, e.__class__.__name__), file=sys.stderr)
+        return 1
+    try:
+        doc = json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        print("fleet-usage install: %s: no usable reply (exit %d): %s"
+              % (host, r.returncode, r.stderr.decode("utf-8", "replace")[-200:]),
+              file=sys.stderr)
+        return 1
+    for n in doc.get("notes", []):
+        print("%s: %s" % (host, n))
+    return 0 if doc.get("ok") else 1
+
+
+# ===================================================================== the report
+
+_SINCE_RE = re.compile(r"^(\d+)([dhm])\Z")
+
+
+def parse_since(s):
+    m = _SINCE_RE.match(s)
+    if not m:
+        raise ValueError("--since takes N followed by d, h or m (e.g. 7d)")
+    return int(m.group(1)) * {"d": 86400, "h": 3600, "m": 60}[m.group(2)]
+
+
+def open_ro(path):
+    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def build_report(con, since_secs, host=None, kind=None, now=None):
+    now = now or time.time()
+    since = iso(now - since_secs)
+    params = [since]
+    where = "WHERE j.last_seen >= ?"
+    if host:
+        where += " AND j.host = ?"
+        params.append(host)
+    if kind:
+        where += " AND j.kind = ?"
+        params.append(kind)
+    try:
+        rows = con.execute(
+            "SELECT j.*, c.ci_name, c.ci_workflow_id FROM job_usage j "
+            "LEFT JOIN job_usage_ci c ON c.job_id = j.job_id " + where, params).fetchall()
+    except sqlite3.OperationalError:
+        # A pin whose collector has not made the view yet: the jobs are still
+        # reported, with their CI names `unmatched`, rather than no report at all.
+        rows = [dict(r, ci_name=None, ci_workflow_id=None) for r in con.execute(
+            "SELECT j.* FROM job_usage j " + where, params).fetchall()]
+    groups = {}
+    for r in rows:
+        ident = json.loads(r["identity"] or "{}")
+        k = r["kind"]
+        if k == "ci":
+            g = {"repo": r["repo"] or "", "workflow": r["ci_workflow_id"] or "unmatched",
+                 "job": r["ci_name"] or "unmatched", "runner_kind": ident.get("runner_kind", "")}
+        elif k == "orchestrator":
+            g = {"repo": r["repo"] or ""}
+        elif k == "review":
+            g = {"repo": r["repo"] or "", "model": ident.get("model", "")}
+        else:
+            g = {"repo": r["repo"] or "", "runner": ident.get("runner", "")}
+        groups.setdefault((k, tuple(sorted(g.items()))), []).append(r)
+    out_groups = []
+    for (k, g), members in groups.items():
+        peaks = [m["peak_rss_bytes"] for m in members]
+        cpus = [m["cpu_seconds"] for m in members]
+        out_groups.append({
+            "kind": k, "group": dict(g), "runs": len(members),
+            "median_peak_rss_bytes": int(statistics.median(peaks)),
+            "max_peak_rss_bytes": max(peaks),
+            "median_cpu_seconds": round(statistics.median(cpus), 2),
+            "max_cpu_seconds": max(cpus)})
+    out_groups.sort(key=lambda g: (-g["max_peak_rss_bytes"], g["kind"], str(g["group"])))
+
+    hosts = {}
+    hq = ["SELECT DISTINCT host FROM host_usage WHERE minute >= ?"]
+    hp = [since[:16] + "Z"]
+    if host:
+        hq.append("AND host = ?")
+        hp.append(host)
+    names = {r[0] for r in con.execute(" ".join(hq), hp)}
+    names |= {r["host"] for r in rows}
+    pq = "SELECT host, cycle_at, status, detail FROM usage_pull WHERE cycle_at >= ? AND status != 'ok'"
+    pp = [since]
+    if host:
+        pq += " AND host = ?"
+        pp.append(host)
+    pulls = con.execute(pq + " ORDER BY cycle_at", pp).fetchall()
+    names |= {r["host"] for r in pulls}
+    for h in sorted(names):
+        busiest = con.execute(
+            "SELECT minute, mem_used_bytes FROM host_usage WHERE host=? AND minute >= ? "
+            "AND mem_used_bytes IS NOT NULL ORDER BY mem_used_bytes DESC, minute LIMIT 1",
+            (h, since[:16] + "Z")).fetchone()
+        entry = {"host": h, "busiest_minute": None}
+        if busiest:
+            m0 = datetime.strptime(busiest["minute"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+            lo, hi = iso(m0.timestamp()), iso(m0.timestamp() + 60)
+            running = con.execute(
+                "SELECT kind, key, peak_rss_bytes FROM job_usage WHERE host=? "
+                "AND first_seen < ? AND last_seen >= ? ORDER BY peak_rss_bytes DESC",
+                (h, hi, lo)).fetchall()
+            entry["busiest_minute"] = {
+                "minute": busiest["minute"], "mem_used_bytes": busiest["mem_used_bytes"],
+                "jobs": [{"kind": j["kind"], "key": j["key"],
+                          "peak_rss_bytes": j["peak_rss_bytes"]} for j in running]}
+        vm = con.execute(
+            "SELECT MAX(colima_vm_rss_bytes) FROM host_usage WHERE host=? AND minute >= ?",
+            (h, since[:16] + "Z")).fetchone()[0]
+        entry["colima"] = {
+            "vm_rss_bytes": vm,
+            "note": ("container CI jobs run inside this VM and are not measured job by job"
+                     if vm is not None else
+                     "no Colima VM was measured (none ran, or its process was not "
+                     "recognised); container CI jobs, if any, are not measured job by job")}
+        entry["non_ok_pulls"] = [{"minute": p["cycle_at"][:16] + "Z", "status": p["status"]}
+                                 for p in pulls if p["host"] == h]
+        hosts[h] = entry
+    return {"since": since, "groups": out_groups, "hosts": list(hosts.values()),
+            "note": "peak memory and CPU time are lower bounds; see docs/fleet-usage.md"}
+
+
+def _mb(n):
+    return "%.0f MB" % (n / 1e6) if n is not None else "-"
+
+
+def format_report(rep):
+    L = ["fleet-usage report since %s" % rep["since"], "",
+         "%-12s %-52s %5s %10s %10s %9s %9s" % (
+             "kind", "job type", "runs", "med RSS", "max RSS", "med CPU", "max CPU")]
+    for g in rep["groups"]:
+        label = " ".join("%s=%s" % (k, v) for k, v in g["group"].items() if v != "")
+        L.append("%-12s %-52s %5d %10s %10s %8.0fs %8.0fs" % (
+            g["kind"], label[:52], g["runs"], _mb(g["median_peak_rss_bytes"]),
+            _mb(g["max_peak_rss_bytes"]), g["median_cpu_seconds"], g["max_cpu_seconds"]))
+    if not rep["groups"]:
+        L.append("(no jobs in the window)")
+    L += ["", "hosts"]
+    for h in rep["hosts"]:
+        L.append("  %s" % h["host"])
+        b = h["busiest_minute"]
+        if b:
+            L.append("    busiest minute %s: %s in use; jobs: %s" % (
+                b["minute"], _mb(b["mem_used_bytes"]),
+                ", ".join("%s %s" % (j["kind"], _mb(j["peak_rss_bytes"])) for j in b["jobs"])
+                or "none measured"))
+        else:
+            L.append("    busiest minute: no host samples in the window")
+        L.append("    Colima VM: %s. %s" % (_mb(h["colima"]["vm_rss_bytes"]), h["colima"]["note"]))
+        bad = h["non_ok_pulls"]
+        L.append("    pulls not ok: %s" % (
+            ", ".join("%s %s" % (p["minute"], p["status"]) for p in bad[:20])
+            + (" (+%d more)" % (len(bad) - 20) if len(bad) > 20 else "") if bad else "none"))
+    L += ["", rep["note"]]
+    return "\n".join(L)
+
+
+def cmd_report(args):
+    try:
+        secs = parse_since(args.since)
+    except ValueError as e:
+        print("fleet-usage report: %s" % e, file=sys.stderr)
+        return 2
+    path = _db_path()
+    try:
+        con = open_ro(path)
+        con.execute("SELECT 1 FROM job_usage LIMIT 1")
+    except sqlite3.Error:
+        print("fleet-usage report: %s has no usage tables yet (run fleet-collect)" % path,
+              file=sys.stderr)
+        return 1
+    rep = build_report(con, secs, args.host, args.kind)
+    print(json.dumps(rep, indent=2, sort_keys=True) if args.json else format_report(rep))
+    return 0
+
+
+# ======================================================================== main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-usage", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("agent")
+    a.add_argument("--host", default=None)
+    sub.add_parser("pull")
+    i = sub.add_parser("install")
+    i.add_argument("host")
+    r = sub.add_parser("report")
+    r.add_argument("--since", default="7d")
+    r.add_argument("--host", default=None)
+    r.add_argument("--kind", default=None, choices=["ci", "orchestrator", "review", "lane"])
+    r.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.cmd == "agent":
+        host = args.host or socket.gethostname().split(".")[0].lower()
+        Agent(host).run()
+        return 0
+    if args.cmd == "pull":
+        return cmd_pull(args)
+    if args.cmd == "install":
+        return cmd_install(args)
+    return cmd_report(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

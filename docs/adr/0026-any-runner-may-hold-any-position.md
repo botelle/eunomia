@@ -23,6 +23,9 @@
   revision, for such a repository only; each carries a dated note.
 - **Withdrawn 2026-11-05 by the owner** — §7 and its notes in ADR-0004, ADR-0013
   and ADR-0024. Owner-only review is not pursued; nothing was built on it.
+- **Amended 2026-11-30 by the owner** — §5: a Claude runner follows its family.
+  Its full version is the one the installed Claude CLI resolves the family name
+  to, not an id written in the runner table.
 - **Relates:** `bin/fleet-models`, `bin/orchestrator` `RUNNERS`,
   `operator/talos` `dispatch-review.py`, `operator/lynceus` `api/lynceus/models.py`,
   `operator/epeius` (the box).
@@ -94,6 +97,19 @@ alias." What survives: a review names the exact version that wrote it. What
 changes: the full version is required of every runner, so an alias runner is
 fixed rather than refused at a reviewer position.)*
 
+A Claude runner follows its family (Fable, Opus, Sonnet, Haiku). Its full
+version is the id the installed Claude CLI resolves the family name to, read
+once per CLI version and stored. The owner may set one family to a named full
+version until the CLI's own answer for that family next changes. A move to a
+new version needs no decision: the owner is notified once, and nothing is
+replayed. A runner still passes a full version id when it starts a model, and a
+review still records the full version that wrote it.
+*(Amended by the owner, 2026-11-30. For a Claude runner it read "a full, pinned
+version id, never an alias". What survives: every spawn and every record names
+a full version, never a family name, so reviews by different versions can still
+be compared. What changes: where a Claude runner's full version comes from. A
+runner of any other vendor still names its full version in the runner table.)*
+
 **6. The open-weights box is set in the same policy file** (ADR-0011 §3), for a
 group of repositories, by the same reviewed change as §2. No repository sets it
 today.
@@ -133,8 +149,8 @@ ADR-0031 §8's minimum class does not apply to it."
 - `operator/talos` `dispatch-review.py` launches a review only through
   `claude -p`. Each other runner needs a review spawn path before it can
   review. A plan does this.
-- `bin/orchestrator` applies the open-weights box only where the repository
-  sets it; the spawn-time refusal (ADR-0011 Consequences) becomes that check.
+- `bin/orchestrator` applies the open-weights box only where the model policy
+  file sets it for a group of repositories (§6 as amended); the spawn-time refusal (ADR-0011 Consequences) becomes that check.
   No open-weights runner has a spawn path today, so nothing running changes.
 - `operator/lynceus` offers every runner at every position, as `fleet-models`
   allows.

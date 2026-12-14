@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  fleet-usage agent — each macOS host measures its own jobs (plan 0269).
+
+  This is the TEMPLATE `fleet-usage install <host>` writes to
+  ~/Library/LaunchAgents on every macOS host, opshost included. Do not copy it by
+  hand: install replaces @HOME@ with the host's home and @HOST@ with the host's
+  fleet name, copies the agent, and bootstraps this unit in gui/<uid>.
+
+  It runs the INSTALLED copy (~/.local/share/fleet-usage/fleet-usage), never the
+  pin, so a pin move never restarts it by surprise. When opshost's pull sees the
+  installed copy differ from the pin's, it sends the new one over the same ssh
+  and the agent re-executes itself.
+
+  KeepAlive relaunches it only after a failure, and ThrottleInterval keeps a
+  crash loop to one start a minute. No ProcessType, Nice or LowPriorityIO: the
+  agent is a one-second sampler and must keep its rhythm when the host is busy,
+  which is when its numbers matter.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.eunomia.fleet-usage-agent</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>@HOME@/.local/share/fleet-usage/fleet-usage</string>
+    <string>agent</string>
+    <string>--host</string>
+    <string>@HOST@</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>@HOME@/.local/state/fleet-usage/agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.local/state/fleet-usage/agent.log</string>
+</dict>
+</plist>

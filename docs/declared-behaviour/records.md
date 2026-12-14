@@ -80,4 +80,4 @@ section. Additions require a change to that section.
 `lane-skipped` `lane-ended` `credits-window-opened`
 `credits-window-closed` `credits-spent` `credits-cap-reached`
 `credits-reservation-expired` `credits-refused` `credits-grant-given`
-`credits-grant-revoked` `credits-job-spent`.
+`credits-grant-revoked` `credits-job-spent` `auto-resolved`.

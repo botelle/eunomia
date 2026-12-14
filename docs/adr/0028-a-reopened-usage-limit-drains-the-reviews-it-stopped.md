@@ -8,6 +8,7 @@
   many retries run at once). §1, §5, §6 and §7 are unchanged.
   [ADR-0018](0018-a-review-the-review-path-could-not-run-may-be-resumed.md) §4
   (what "at most one … across both kinds" counts while a drain runs).
+- **Amended by:** [ADR-0038](0038-a-review-takes-one-slot-in-each-vendors-pool.md) — §3: ADR-0016 §4's one slot is now one pool per vendor account; the drain stays outside the pools, and ADR-0028's Why stands
 - **Relates:** [ADR-0021](0021-a-review-that-ended-without-a-verdict-is-retried-once.md)
   §2 and §4, and [ADR-0024](0024-no-review-requires-a-named-model.md) (the same
   reviewer is the same ordinal and account; this applies that rule to every
@@ -45,6 +46,8 @@ more. Retries already running finish.
 The drain's slots are additional to ADR-0016 §4's one slot, which ADR-0018 §4
 and ADR-0021 §2 share. That slot still admits one retry of any other kind while
 a drain runs, and the drain never takes it.
+
+*(Amended 2026-12-08 by ADR-0038. The one slot this paragraph names is now one pool per vendor account, sized by `review_slots`. The drain still takes none of their slots, and its slots are still additional to them, for the reason above: a drain lasting hours does not hold up the probes and retries that share the pools. What survives: `review_drain_concurrency` still bounds one drain, and a new stop or a closing gate still starts nothing more.)*
 
 **4. A retry is skipped, not spent, when it has nothing to review.** On top of
 ADR-0016 §2, a stop is skipped if its head is already contained in the base

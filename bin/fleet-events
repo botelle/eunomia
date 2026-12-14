@@ -105,6 +105,10 @@ EVENT_TYPES = {
     "credits-cap-reached", "credits-reservation-expired", "credits-refused",
     # plan 0166: intakebot jobs billed by grant (see bin/fleet-emit).
     "credits-grant-given", "credits-grant-revoked", "credits-job-spent",
+    # plan 0264 (plan 0237 D2 step 4): an Auto seat's `launch=True` call
+    # resolved one concrete runner (see bin/fleet-emit). `detail`: see
+    # SPEC.md "auto-resolved".
+    "auto-resolved",
 }
 
 _ARCHIVE_RE = re.compile(r"^events-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.jsonl$")

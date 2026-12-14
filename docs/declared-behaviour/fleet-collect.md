@@ -44,6 +44,22 @@ tracks, kept current with one small forge request per sweep.
 - Also fills the settings and settings-change-audit tables the first time
   they are absent or empty, by replaying `fleet-setting-changed` events
   just ingested.
+- Plan 0269: a seventh, local source — the mirror of every host's
+  `fleet-usage` files under `usage/` in the fleet area
+  (`<host>/jobs-YYYYMMDD.jsonl`, `<host>/hosts-YYYYMMDD.jsonl`, and
+  `pull-YYYYMMDD.jsonl`) — is read into three derived tables: `job_usage`
+  (one row per `job_id`; a `job_id` written twice is kept once), `host_usage`
+  (one row per host and minute) and `usage_pull` (one row per host and pull
+  cycle). Each row carries `source`, the mirror path relative to `usage/`
+  including the host directory, `created_at` (the file's own `first_seen`,
+  `minute` or `cycle_at`) and `updated_at` (when the row was written). A
+  changed file is replaced whole under its own `source`, so re-reading one
+  host's day file never touches another host's rows. The tables are created
+  with `CREATE TABLE IF NOT EXISTS`; the schema version is unchanged. A view,
+  `job_usage_ci`, joins each `ci` job to the one CI task of the same
+  repository and head commit whose run window overlaps the job's, and gives
+  the number of candidate tasks; with none or several it names nothing. A file
+  that fails to read counts as an ingest failure, like any other source.
 - Reads three local sources under the fleet area it is pointed at (a
   transcript tree, the event ledger, and per-lease run logs); a fourth
   local source, the orchestrator's own writer-output tree (plan 0197 D1),
@@ -68,7 +84,12 @@ tracks, kept current with one small forge request per sweep.
 
 **Shape.** Every stored free-text field that could carry sensitive
 content (a run-log fact blob, an event detail blob, a tool call's target)
-is redacted before storage, and a short "target" label for a tool call is
+is redacted before storage (with the conf's `content` shapes, then its own
+credential-shaped patterns, writing `[redacted]`; plan 0271), and a short "target" label for a tool call is
 kept deliberately narrow — a file path, a shell command's verb only
 (never its arguments), or a subagent's type and description.
 
+**Plan 0278 (pull_request_sync).** The table gains `window_started_at` (TEXT, NULL
+when no window is pending). An existing database gets it from an idempotent
+`ALTER TABLE ... ADD COLUMN` at start-up; `SCHEMA_VERSION` does not move, so no
+derived table is dropped.

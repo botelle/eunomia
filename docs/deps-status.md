@@ -26,11 +26,22 @@ them. It checks nothing about approvals or authorship.
 
 ## `pending`, and who is paged
 
-`pending` means the program could not decide: an unreadable PR list, plan file
-or plans directory, or a dependency check that raised. It never posts
-`success` on a guess. It pages the owner once per episode (the same channel as
+`pending` means the program could not decide: an unreadable plan file or plans
+directory, a dependency plan that exists but cannot be read, or a dependency
+check that raised. It never posts `success` on a guess. It pages the owner once per episode (the same channel as
 `fleet-watch`'s notifications, `FLEET_NTFY_URL`), and pages again only after
 the PR has been decided and then goes undecidable again.
+
+An **unreadable or truncated pull-request list** posts nothing: the heads of
+the pull requests it did not return are unknown, so there is nothing to post
+on. Such a pull request keeps whatever status it had, possibly an earlier
+`success`. The owner is paged once per episode ("cannot list every open PR").
+
+A dependency plan that the plans index skipped (its file could not be read)
+would read as `dangling`, "no plan … found". For a same-repository plan-id
+dependency reported that way, `plans/<dep>.md` is read directly: a 404 stays
+`failure`; an unreadable file, or one that exists, is `pending`, `cannot read
+plan <dep>`, which pages like any other `pending`.
 
 ## Who posts
 
@@ -40,8 +51,41 @@ return the `agent_merger` login (`mergebot`); anything else refuses the whole
 run, posts nothing and pages.
 
 A status is posted only when its state or description differs from the latest
-`eunomia/deps` status *mergebot* created on that head. Another account's status
-in the same context neither suppresses nor satisfies it.
+`eunomia/deps` status *mergebot* created on that head — with one exception.
+Forgejo's combined and required-context checks take the newest status per
+context, whoever created it, so when the newest status in the context on a head
+was created by another account, the program posts again even if mergebot's own
+latest matches, and pages the owner once per head and context. This holds for
+every context the program posts. Only the creator login decides whose status
+is newest, never its description or state. An unreadable status list on a
+`strict` context posts nothing.
+
+A failed post (any HTTP status but 200/201) is logged and pages once per
+repository episode, titled `fleet-deps cannot post`, naming the repository,
+context and HTTP status. The episode ends at the first successful post to that
+repository.
+
+## When a status is posted (plan 0267)
+
+Two paths run the same per-pull-request function (`_judge`), so a pull request
+cannot read `success` from one and `failure` from the other:
+
+- **A delivery.** `fleet-depsd serve` receives the signed `pull_request`
+  delivery for a new or updated head and spawns
+  `fleet-deps pr <owner/repo> <number>`. That reads the one pull request from
+  the forge (never the delivery's own head or body) and posts its contexts
+  within a minute of the push. It posts nothing for a repository `repos.conf`
+  does not list, a pull request that is not open, or a base other than
+  `main`, and it never clears another pull request's pending markers.
+  `fleet-depsd` does not hold mergebot's token; the child fetches it through
+  `FLEET_DEPS_TOKEN_CMD`.
+- **The sweep.** `fleet-deps once`, every 60 seconds, walks every repository.
+  It is now the backstop for a missed delivery, a missing webhook secret, and
+  a plan merging on `main` that changes the answer for pull requests nobody
+  pushed to. It logs one line when it ends (wall time, repositories walked,
+  pull requests judged); `pr` logs its own wall time.
+
+Post-on-change makes the overlap harmless; there is no lock between the two.
 
 ## The review dispatcher
 

@@ -74,7 +74,7 @@ not be this repository (use the bare id for that).
 | `unmet` | the repository is not in `config/repos.conf`, or the plan's status is not `done` |
 | `dangling` | no plan with that id exists in `<owner/repo>`'s `plans/` on `main` |
 | `abandoned` | the plan is `status: abandoned` — this edge will never resolve |
-| `unreadable` | `<owner/repo>`'s `plans/` could not be read this cycle |
+| `unreadable` | `<owner/repo>`'s `plans/` could not be read this cycle. A repository with no `plans/` directory on a `main` the token can read is not unreadable: it has no plans and no holds |
 
 `fleet-plan lint` errors on a malformed entry, a repository not in
 `config/repos.conf`, this repository named instead of the bare id, or a `404`
@@ -170,6 +170,11 @@ holds it while another plan in the same repository is **in flight** and the two
   `overlap:<id>`; the detail names the first shared path and the pull request.
   One page per plan, as for any block. The hold clears by itself.
 - Two `ready` plans that overlap: the lower id dispatches, the other is held.
+- The hold is judged only for a plan that would otherwise dispatch: after the
+  marked-PR decisions, so a `ready` plan with a merged or closed marked PR and
+  no `redispatch` is classified stuck (below), never reported or paged as
+  blocked on overlap. On the no-PR path it runs after the `branch-on-origin`
+  check.
 - Only `paths:` is read; a plan already running is never stopped.
 
 ## Reading what is blocked
@@ -201,6 +206,7 @@ fleet-events --type plan-blocked
 | `built-not-done` | a plan's newest marked PR is merged and its body carries no `Plan-partial:` line, yet the plan still says `ready` (plan 0211 D1) |
 | `partial` | the merged PR's body carries `Plan-partial: <id>` — `detail` is the `Remainder:` text from the next line, or `no Remainder: line` |
 | `closed-unmerged` | the plan's newest marked PR closed without merging, and no fresh `redispatch` comment followed |
+| `branch-on-origin` | form `branch`, `dependency` `feat/<slug>`: the plan has no marked PR, and its branch is already on origin (plan 0275). Nothing is dispatched onto it. Paged once per episode, naming the lease-less routes: keep the commits under another name and delete `feat/<slug>`, delete it deliberately, or set the plan `abandoned`. `respawn` does not work (no lease is held). Cleared only when the branch is gone; an open marked PR does not clear it. While a marked PR is open the entry's detail names the routes that work then (merge it through review, or close it and delete the branch and post `redispatch` on the closed PR, or `abandoned`), since the branch-only routes would strand the plan on a closed PR. An unreadable branch read skips the plan that cycle, with no page |
 
 **`orphan` vs `unmet` for a `path:` entry.** A `path:` dependency that does
 not exist on main is `unmet` when *some* `ready`/`draft` plan this cycle read

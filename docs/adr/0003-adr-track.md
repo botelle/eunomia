@@ -7,6 +7,8 @@
   carries the flow-spec edit; the spec change is its own following pull request.
 - **Amended by:** [ADR-0024](0024-no-review-requires-a-named-model.md), 2026-10-21 — §5: the
   mediator's model is configuration, not Fable.
+- **Amended by:** [ADR-0019](0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md), 2026-09-29 — §4: on an autonomous repository a `tests` PR is merged by the merger on two approvals, not by its own human merge (recorded 2026-12-10).
+- **Amended by:** [ADR-0024](0024-no-review-requires-a-named-model.md) §2, 2026-10-21 — §3: the testers are configuration on the same terms as reviewers, so "a different vendor on purpose" is no longer a requirement (recorded 2026-12-10).
 - **Relates:** `plans/0004-plan-dispatcher.md` (the orchestrator loop this hangs off),
   `plans/0011-review-loop.md` (the reviewer contract, whose independence argument this
   extends from review to tests), **[ADR-0002](0002-candidate-green.md)** (candidate

@@ -11,6 +11,7 @@
 - **Amended by:** [ADR-0030](0030-a-review-held-by-a-closed-gate-resumes-itself.md) — §1 and §6: the orchestrator may also record the stop and write the resume request, for a review it held for a closed reviewer gate or that a reviewer's usage limit stopped, bounded by §7
 - **Amended by:** [ADR-0033](0033-an-interrupted-dispatch-with-an-open-pull-request-is-resumed.md) — "What is still not permitted" no longer covers a stop that record's §1 names as an interruption, when the plan has an open marked pull request
 - **Amended 2026-11-17 by the owner** — §3 and §5: a seat set to a list does not wait for the stopped model's reset; it resolves to another member (see ADR-0033 as amended that day)
+- **Amended by:** [ADR-0038](0038-a-review-takes-one-slot-in-each-vendors-pool.md) — §4: the one slot becomes one pool per vendor account, sized by the owner's `review_slots` setting; a spend takes a slot in each account its seats may spend, all or nothing
 - **Relates:** [ADR-0012](0012-a-transient-failure-may-release-its-own-lease.md)
   (whose "what is still not permitted" says a new case needs its own record; this
   is that record), [ADR-0013](0013-every-repo-is-tested-and-its-reviewer-is-configuration.md)
@@ -68,6 +69,8 @@ review runs fleet-wide. A retry that stops at the limit again holds every other
 retry until the next reset.
 
 *(Amended 2026-10-27 by ADR-0028 §3. Once the gate has reopened, up to `review_drain_concurrency` (1–4) retries run at once, plan-document PRs first, at most one per head. They are additional to this one slot, which ADR-0018 and ADR-0021 still share. What survives: a new stop at the limit, or a gate closing again, starts nothing more.)*
+
+*(Amended 2026-12-08 by ADR-0038, on the owner's decision that day. "At most one retried review runs fleet-wide" read as one slot for every vendor. It is now one pool per vendor account, sized by `review_slots` (starting at 3). Each retry, probe and queue dispatch takes one slot in each account its seats may spend, all or nothing. A drained retry still takes none (ADR-0028 §3). ADR-0018 and ADR-0021, which shared this slot, share the pools. What survives: a retry that stops at the limit again still holds every other retry on that account until the next reset, and a closed gate still holds that account's work whatever slots are free. The gate's own reset probe (§3) is not held by it: it takes its slot and runs, because it is how the gate reopens.)*
 
 **5. The same reviewer.** A retry resolves the reviewer exactly as the stopped
 attempt did. Switching to another model because this one is exhausted is a

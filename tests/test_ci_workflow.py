@@ -221,11 +221,26 @@ COVERED_BY_THE_FAST_LANE = {
         "tests/test_plan_dependencies.py::test_the_repos_own_depends_on_edges_are_six_warnings_zero_errors",
         "tests/test_plan_graph.py::test_graph_on_main_emits_a_node_per_plan_every_edge_tagged",
         "tests/test_plan_ledger.py::test_the_live_ledger_scopes_to_this_repo_and_carries_only_what_it_can_prove",
+        "tests/test_fleet_plan.py::test_verbatim_template_copy_is_refused",
     ],
     "docs/adr/": [
         "tests/test_adr_status.py",
         "tests/test_orchestrator_session.py::test_the_zone_rule_matches_the_documented_rule",
     ],
+}
+
+# Hits the detector reads as real that are fixtures (plan 0274 D4), keyed by
+# node id ("tests/x.py::test_y", or "tests/x.py" for a module-level or helper
+# hit) with the reason. Fix a misreading here, never by narrowing the detector.
+# An entry that no longer produces a hit fails the guard, so the list cannot go
+# stale.
+NOT_A_REAL_READER = {
+    "tests/test_fleet_cli_canary.py::test_lane_fails_when_no_files_are_returned":
+        "builds `repo = tmp_path / \"canary-src\"` and writes plans/ into it; `cc.ROOT` is "
+        "assigned that fixture, not read, but the guard sees the name ROOT in scope",
+    "tests/test_fleet_rebase.py::test_the_drift_test_fails_when_ci_ignores_a_path_check_4_lacks":
+        "spells `'docs/adr/**'` only as text it substitutes into a tmp_path copy of "
+        "ci.yml's paths-ignore list; it reads ci.yml, never anything under docs/adr/",
 }
 
 _REPO_ANCHORS = {"ROOT", "REPO_ROOT", "__file__"}
@@ -263,17 +278,68 @@ def _mentions(node, prefix):
     return False
 
 
+def _path_root(node):
+    """The leftmost operand of a `/` chain, or the receiver of a call or
+    attribute chain: `tmp_path` in `tmp_path / "docs"` and `tmp_path.joinpath(..)`."""
+    while True:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            node = node.left
+        elif isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            node = node.func.value
+        else:
+            return node
+
+
+def _root_is_tmp(node):
+    """Is the root of this path expression a tmp name (`tmp_path`, or a call
+    to a tmp builder, or `Path(tmp_path)`)? Only then is it a fixture."""
+    root = _path_root(node)
+    if isinstance(root, ast.Name):
+        return root.id in _TMP_NAMES
+    if isinstance(root, ast.Call):
+        if isinstance(root.func, ast.Name) and root.func.id in _TMP_NAMES:
+            return True
+        return any(_root_is_tmp(a) for a in root.args)
+    return False
+
+
+def _expression_of(node, parents):
+    """The path expression a hit belongs to, and the call it is an argument
+    of, if any: a string inside a `/` chain or an f-string is judged by the
+    chain, a bare string argument by the receiver of the call it is passed to."""
+    top = node
+    while True:
+        up = parents.get(id(top))
+        if isinstance(up, ast.BinOp) and isinstance(up.op, ast.Div) or isinstance(up, ast.JoinedStr):
+            top = up
+        else:
+            break
+    if isinstance(top, ast.JoinedStr):
+        first = top.values[0] if top.values else None
+        return first.value if isinstance(first, ast.FormattedValue) else None
+    up = parents.get(id(top))
+    if isinstance(up, ast.Call) and top is not up.func and isinstance(up.func, ast.Attribute):
+        return up.func.value
+    return top
+
+
 def real_readers(source, prefix):
     """(line, scope) of every place `source` reads a REAL file under `prefix`.
 
     How a real read is told from a fixture: the reference must sit in a scope
     (the enclosing function, or the module for a top-level statement) that is
-    anchored to the repository — it names ROOT/REPO_ROOT/`__file__` — and does not
-    build its tree under tmp_path. A test that builds `src / "plans"` in tmp_path,
-    or passes the string "plans/0001-x.md" as an argument, is not a read of this
-    repo's files. `scope` is the test function's name, or None for module level
+    anchored to the repository — it names ROOT/REPO_ROOT/`__file__` — and the
+    path expression it belongs to must not be rooted in a tmp name. The root is
+    the leftmost operand of the `/` chain or the receiver of the call. A test
+    that builds `tmp_path / "plans"` is not a read of this repo's files; one
+    that merely ALSO takes `tmp_path` and reads `ROOT / "plans"` is (plan 0274
+    D4: the old rule dropped any hit in a function that named a tmp name at
+    all). `scope` is the test function's name, or None for module level
     and non-test helpers, which are attributed to every test in the file."""
     tree = ast.parse(source)
+    parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     hits = []
     # A docstring talks ABOUT a tree; it reads nothing.
     docstrings = {id(n.body[0].value) for n in ast.walk(tree)
@@ -289,7 +355,8 @@ def real_readers(source, prefix):
         if id(node) not in docstrings and _mentions(node, prefix):
             scope = func if func is not None else stmt
             names = _names(scope)
-            if names & _REPO_ANCHORS and not names & _TMP_NAMES:
+            expr = _expression_of(node, parents)
+            if names & _REPO_ANCHORS and not (expr is not None and _root_is_tmp(expr)):
                 is_test = func is not None and func.name.startswith("test_")
                 hits.append((node.lineno, func.name if is_test else None))
         for child in ast.iter_child_nodes(node):
@@ -299,9 +366,26 @@ def real_readers(source, prefix):
     return sorted(set(hits), key=lambda h: (h[0], h[1] or ""))
 
 
-def unguarded_readers(tests_dir, ignored_prefixes, covered):
+def _not_real(rel, scope, not_real):
+    return rel in not_real or (scope is not None and f"{rel}::{scope}" in not_real)
+
+
+def stale_not_a_real_reader(tests_dir, ignored_prefixes, not_real):
+    """Node ids in `not_real` that no longer produce a hit."""
+    live = set()
+    for src in sorted(tests_dir.glob("*.py")):
+        rel = f"tests/{src.name}"
+        for prefix in ignored_prefixes:
+            for _line, scope in real_readers(src.read_text(), prefix):
+                live.add(rel)
+                if scope is not None:
+                    live.add(f"{rel}::{scope}")
+    return sorted(set(not_real) - live)
+
+
+def unguarded_readers(tests_dir, ignored_prefixes, covered, not_real=()):
     """Every `file:line` that reads a real file under an ignored prefix and is not
-    named in that prefix's fast-lane list."""
+    named in that prefix's fast-lane list (or in `not_real`)."""
     out = []
     for src in sorted(tests_dir.glob("*.py")):
         rel = f"tests/{src.name}"
@@ -309,7 +393,7 @@ def unguarded_readers(tests_dir, ignored_prefixes, covered):
             allowed = covered.get(prefix, [])
             for line, scope in real_readers(src.read_text(), prefix):
                 ok = rel in allowed or (scope is not None and f"{rel}::{scope}" in allowed)
-                if not ok:
+                if not ok and not _not_real(rel, scope, not_real):
                     out.append(f"{rel}:{line} reads {prefix}")
     return out
 
@@ -337,7 +421,9 @@ def test_nothing_the_suite_reads_is_ignored_by_ci():
     tree is not seen."""
     prefixes = _ignored_prefixes()
     here = Path(__file__).resolve().parent
-    bad = unguarded_readers(here, prefixes, COVERED_BY_THE_FAST_LANE)
+    bad = unguarded_readers(here, prefixes, COVERED_BY_THE_FAST_LANE, NOT_A_REAL_READER)
+    assert not stale_not_a_real_reader(here, prefixes, NOT_A_REAL_READER), (
+        "NOT_A_REAL_READER names a node id that no longer produces a hit; drop it")
     assert not bad, (
         "ci.yml ignores trees the suite reads, so a push touching only them gets "
         f"no gate: {bad}. Either drop the prefix from paths-ignore, or add the "
@@ -367,6 +453,45 @@ def test_the_guard_catches_a_new_reader(tmp_path):
                    "tests/test_new.py:6 reads docs/adr/"], bad
     covered["docs/adr/"].append("tests/test_new.py::test_reads_an_adr")
     assert len(unguarded_readers(tmp_path, ["docs/adr/"], covered)) == 1
+
+
+def test_a_function_that_takes_tmp_path_is_judged_per_expression(tmp_path):
+    """Plan 0274 D4: taking `tmp_path` does not hide a real read in the same
+    function; only a path rooted in a tmp name is a fixture."""
+    (tmp_path / "test_mixed.py").write_text(
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parent.parent\n"
+        "def test_real_read_beside_a_fixture(tmp_path):\n"
+        "    return ROOT / 'docs' / 'adr' / 'x.md'\n"
+        "def test_fixture_only(tmp_path):\n"
+        "    return tmp_path / 'docs' / 'adr'\n"
+        "def test_fixture_string_beside_root(tmp_path):\n"
+        "    ROOT.exists()\n"
+        "    return tmp_path.joinpath('docs/adr/x.md')\n")
+    bad = unguarded_readers(tmp_path, ["docs/adr/"], {})
+    assert bad == ["tests/test_mixed.py:4 reads docs/adr/"], bad
+
+
+def test_the_guard_reports_a_reader_whose_hand_listed_entry_is_removed():
+    """The zone-rule test takes tmp_path and reads ROOT/docs/adr: it was covered
+    only because it was listed. Without its entry, the guard must see it."""
+    entry = "tests/test_orchestrator_session.py::test_the_zone_rule_matches_the_documented_rule"
+    covered = {k: [e for e in v if e != entry] for k, v in COVERED_BY_THE_FAST_LANE.items()}
+    assert entry in fast_lane_tests()
+    here = Path(__file__).resolve().parent
+    bad = unguarded_readers(here, _ignored_prefixes(), covered, NOT_A_REAL_READER)
+    assert any(b.startswith("tests/test_orchestrator_session.py:") for b in bad), bad
+
+
+def test_a_stale_not_a_real_reader_entry_fails_the_guard(tmp_path):
+    (tmp_path / "test_x.py").write_text("def test_y():\n    pass\n")
+    assert stale_not_a_real_reader(
+        tmp_path, ["docs/adr/"], {"tests/test_x.py::test_y": "gone"}) == ["tests/test_x.py::test_y"]
+
+
+def test_the_template_test_is_in_the_plans_fast_lane():
+    assert ("tests/test_fleet_plan.py::test_verbatim_template_copy_is_refused"
+            in COVERED_BY_THE_FAST_LANE["plans/"])
 
 
 def test_the_fast_lane_never_covers_the_executed_docs():
@@ -625,20 +750,46 @@ def _extract_job_block(job_name):
     return m.group(1)
 
 
-def test_tests_job_runs_on_cihost_only():
-    """The tests job runs on the macOS host label only.
+def test_tests_job_runs_on_ci_only():
+    """The tests job asks for the `ci` kind, not for cihost.
 
-    ADR-0007, amended 2026-11-08: the full suite no longer runs a second time
-    on `cihost-linux`. The matrix keeps one label so the status name
-    `CI / tests (cihost)` and the CI_LABEL variable are unchanged."""
+    ADR-0035: any host whose runner answers `ci` can take it. The matrix keeps
+    one label so CI_LABEL works; the status is `CI / tests (ci)`, which
+    bin/fleet-watch (main_tests_context_prefix) and talos's dispatch-review.py
+    still match by the `CI / tests` prefix."""
     job_block = _extract_job_block("tests")
     assert job_block, "tests job not found"
     m = re.search(r"^\s*label:\s*\[([^\]]*)\]", job_block, re.M)
     assert m, "tests job has no flow-style matrix label list"
     labels = [l.strip() for l in m.group(1).split(",") if l.strip()]
-    assert labels == ["cihost"], f"tests matrix should be [cihost], got {labels}"
+    assert labels == ["ci"], f"tests matrix should be [ci], got {labels}"
     assert re.search(r"runs-on:\s*\$\{\{\s*matrix\.", job_block), \
         "runs-on does not reference matrix variable"
+
+
+def test_plans_lint_job_runs_on_ci():
+    """plans.yml's lint needs only python3, git and the forge API, so it asks
+    for the `ci` kind (ADR-0035)."""
+    body = PLANS.read_text()
+    m = re.search(r"^  lint:\n((?:    .*\n|\n)*)", body, re.M)
+    assert m, "lint job not found"
+    assert re.search(r"^    runs-on: ci$", m.group(1), re.M), \
+        "plans.yml lint must run on ci"
+
+
+def test_the_two_ci_jobs_share_host_setup():
+    """`tests` (ci.yml) and `lint` (plans.yml) both run the full suite on the
+    `ci` kind, so a fresh `ci` account needs the same setup for both: the
+    per-run fleet dir bin/fleet-models refuses to run without. Only that is
+    compared: the rest of the two scratch steps is not."""
+    for path in (CI, PLANS):
+        run = _step_run(path, "per-run scratch (plan 0113)")
+        assert 'mkdir -p "$scratch/fleet"' in run, \
+            f"{path.name}: scratch step must make the per-run fleet dir"
+        assert 'echo "EUNOMIA_FLEET_DIR=$scratch/fleet"' in run, \
+            f"{path.name}: scratch step must export EUNOMIA_FLEET_DIR"
+        assert "$HOME/dev/.fleet" not in run.replace("~/dev/.fleet", ""), \
+            f"{path.name}: must not create a persistent fleet dir in $HOME"
 
 
 def test_probe_reach_job_exists_and_covers_both_labels():
@@ -889,8 +1040,14 @@ def test_talos_contract_job_pins_plan_0097():
     assert re.search(r"^    runs-on: cihost$", job, re.M), "talos-contract must run on cihost only"
     assert re.search(r"^    needs: tests$", job, re.M), \
         "needs: tests keeps it out of the tests job's shared workspace"
-    assert "git clone" in job and "file://" in job and "--depth 1" in job
-    assert "secrets." not in job, "the job reads talos credential-free"
+    assert "git clone" in job and "--depth 1" in job
+    # Forgejo left the runner's host on 2026-11-29: talos is read over ssh with
+    # the key the runner already holds, never from a path on the runner's disk.
+    assert re.search(r"^      FORGE_GIT_BASE: ssh://git@forge\.example:2222$", job, re.M)
+    assert '"$FORGE_GIT_BASE/operator/talos.git"' in job
+    assert "BatchMode=yes" in job, "a refused key must fail, not prompt"
+    assert 'remote remove origin' in job, "nothing later may push through the clone"
+    assert "secrets." not in job, "no secret is passed to the job"
     migrate = job.index("bin/fleet-db-migrate")
     seed_code = job.index("fleet-models set default code_reviewer")
     seed_plan = job.index("fleet-models set default plan_reviewer")
@@ -898,3 +1055,23 @@ def test_talos_contract_job_pins_plan_0097():
     assert migrate < seed_code < test and migrate < seed_plan < test, \
         "order must be migrate, seed, then the test"
     assert re.search(r"TIMING.*step=total.*seconds=", job)
+
+
+def test_scratch_dir_suffixes_stay_short():
+    """The two full-suite jobs put TMPDIR under `0113-r<run>-<suffix>`, and the
+    suite binds AF_UNIX sockets there (test_codex_confinement.py,
+    test_muse_tester.py). macOS caps a socket path at 104 bytes and the `ci`
+    account's runner work dir is long, so a 17-character suffix
+    (`cihost-first-push`) failed both tests in Plans / lint (task 16228). Keep
+    each job's suffix to 4 characters: a literal, or ci.yml's matrix label."""
+    plans = _step_run(PLANS, "per-run scratch (plan 0113)")
+    m = re.search(r'scratch="\$\{RUNNER_TEMP:-/tmp\}/0113-r\$\{GITHUB_RUN_ID:-0\}-([^"]+)"', plans)
+    assert m and "$" not in m.group(1) and len(m.group(1)) <= 4, \
+        f"plans.yml scratch suffix must be a literal of at most 4 characters, got {m and m.group(1)!r}"
+    ci = _step_run(CI, "per-run scratch (plan 0113)")
+    assert '0113-r${GITHUB_RUN_ID:-0}-${CI_LABEL:-tests}"' in ci
+    labels = re.findall(r"^\s+label:\s*\[([^\]]*)\]|^\s+- label:\s*(\S+)",
+                        _extract_job_block("tests"), re.M)
+    names = [x.strip() for a, b in labels for x in (a.split(",") if a else [b]) if x.strip()]
+    assert names and all(len(n) <= 4 for n in names), \
+        f"ci.yml tests matrix labels name the scratch dir and must be short: {names}"

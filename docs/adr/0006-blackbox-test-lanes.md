@@ -28,6 +28,7 @@
   **Plan 0231, 2026-11-15** — §8 is met by plan 0103's `fleet-triage`, and a
   verified `test-harness-gap` class is a finding `fleet-merge` acts on (§8's
   amendment below).
+- **Amended by:** [ADR-0019](0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md), 2026-09-29 — §5: on an autonomous repository the merger merges the `tests` PR on two approvals; no different human reads it (recorded 2026-12-10).
 - **Relates:** [ADR-0005](0005-pinned-repo-reads.md), whose tool-grant rule this
   depends on; `plans/0013-fleet-repo-enable.md`, whose unbuilt second half is
   a hard prerequisite (§1).

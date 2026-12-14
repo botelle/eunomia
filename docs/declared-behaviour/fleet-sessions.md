@@ -35,7 +35,8 @@ output. See `docs/fleet-sessions.md` for the full field-by-field derivation.
   `~/dev/.fleet/fleet-sessions-pr-cache.json`): a 60-second echo of forge
   reads `list` has already made, holding nothing durable. Losing it costs one
   extra forge read, never a wrong fact.
-- `list`'s data goes to stdout (one JSON array with `--json`, one line per
+- `list`'s data goes to stdout (a `wrap_up` ask in it is redacted by
+  `bin/fleet-collect`'s `_redact`: the conf's `content` shapes, then its own) (one JSON array with `--json`, one line per
   session otherwise); diagnostics nowhere — an unreadable transcript or an
   unreachable forge is absorbed into the answer (`unknown`/absent fields),
   not reported on stderr, because `list` is meant to run from a live API on

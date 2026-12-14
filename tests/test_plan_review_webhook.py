@@ -383,31 +383,29 @@ def test_a_claim_time_skipped_row_is_revived_not_swallowed(world):
     assert count == 1
 
 
-def test_a_delivery_for_a_code_change_is_204_and_persists_nothing(world):
-    """`pull_request` fires for every pull request in an enrolled repository,
-    code changes included — `_enqueue_plan_review` must filter by the
-    changed-file position the same way `_reconcile_plan_reviews` already
-    does, or every code PR's lifecycle event would spend one of the worker's
-    bounded per-pass claims on a job `_dispatch_one` was always going to
-    skip anyway."""
+def test_a_delivery_for_a_code_change_writes_one_row_and_a_repeat_writes_none(world):
+    """Plan 0258 D1: `pull_request` fires for every pull request in an enrolled
+    repository and the queue takes them all, code changes included. A second
+    delivery at the same head is `_enqueue`'s own idempotence: no second row."""
     world.forge.set_pull("operator/x", 22, "a" * 40)
     world.forge.set_files("operator/x", 22, [{"filename": "bin/fleet-thing", "status": "modified"}])
     srv, ctx, base = _server(world)
     try:
         status, _ = _post_webhook(base, _pr_payload("operator/x", 22, "opened"))
-        assert status == 204
-        assert not ctx.review_dirty.is_set()
+        assert status == 202
+        assert ctx.review_dirty.is_set()
+        status, _ = _post_webhook(base, _pr_payload("operator/x", 22, "synchronize"))
+        assert status == 202
     finally:
         srv.shutdown()
         srv.server_close()
-    assert _jobs(world) == []
+    assert [r[:3] for r in _jobs(world)] == [("operator/x", 22, "a" * 40)]
 
 
-def test_a_code_change_skipped_row_is_never_revived_by_a_same_head_delivery(world):
-    """Unlike a draft/closed/merged flip, a change's position at a FIXED head
-    cannot flip with no new commit — so a row the worker already left
-    `skipped` for "not a plan filing" must stay `skipped` forever at that
-    head, not get revived into a job that will only be skipped again."""
+def test_a_skipped_code_change_row_is_revived_by_a_same_head_delivery(world):
+    """A code pull request is eligible like any other (plan 0258 D1), so a row
+    left `skipped` at its head — for a flippable reason such as a draft — is
+    revived by a delivery that finds it eligible now."""
     world.forge.set_pull("operator/x", 23, "a" * 40)
     world.forge.set_files("operator/x", 23, [{"filename": "bin/fleet-thing", "status": "modified"}])
     con = world.connect()
@@ -415,15 +413,13 @@ def test_a_code_change_skipped_row_is_never_revived_by_a_same_head_delivery(worl
         con, "operator/x", 23, "a" * 40, actor="test", reason="setup")
     assert created
     assert DEPSD.planreview._transition(
-        con, job_id, "skipped", actor="test", action="skip",
-        reason="not a plan filing")
+        con, job_id, "skipped", actor="test", action="skip", reason="PR is a draft")
     con.close()
 
     srv, ctx, base = _server(world)
     try:
         status, _ = _post_webhook(base, _pr_payload("operator/x", 23, "reopened"))
-        assert status == 204
-        assert not ctx.review_dirty.is_set()
+        assert status == 202
     finally:
         srv.shutdown()
         srv.server_close()
@@ -432,7 +428,7 @@ def test_a_code_change_skipped_row_is_never_revived_by_a_same_head_delivery(worl
     state = con.execute(
         "SELECT state FROM plan_review_job WHERE id=?", (job_id,)).fetchone()[0]
     con.close()
-    assert state == "skipped"
+    assert state == "queued"
 
 
 def test_a_pull_unreadable_from_the_forge_is_503_and_persists_nothing(world):
@@ -573,13 +569,12 @@ def test_reconcile_recovers_a_lost_delivery(world):
     assert "reconcile" in rows[0][4]
 
 
-def test_reconcile_skips_a_non_plan_filing(world):
-    """A code change is not this queue's business — talos's own
-    `reviewer_position` would hand it to `code_reviewer`."""
+def test_reconcile_enqueues_a_code_change(world):
+    """Plan 0258 D1: a code change is this queue's business too."""
     world.forge.set_pull("operator/x", 12, "e" * 40)
     world.forge.set_files("operator/x", 12, [{"filename": "bin/fleet-thing", "status": "modified"}])
     DEPSD._reconcile_plan_reviews(str(world.db))
-    assert _jobs(world) == []
+    assert [r[:2] for r in _jobs(world)] == [("operator/x", 12)]
 
 
 def test_reconcile_skips_a_draft(world):
@@ -646,14 +641,13 @@ def test_reconcile_pages_past_the_first_page_to_recover_a_late_pull_request(worl
     for n in range(1, 13):   # 12 open PRs in one repo, page size 5 below
         world.forge.set_pull("operator/x", n, f"{n:02x}" * 20)
         world.forge.set_files("operator/x", n, [{"filename": "bin/noise", "status": "modified"}])
-    # The one plan PR sorts onto the THIRD page at page size 5 (PRs 11-12).
-    world.forge.set_files("operator/x", 12, [{"filename": "plans/0012-x.md", "status": "added"}])
+    # PRs 11-12 sort onto the THIRD page at page size 5.
 
     DEPSD._reconcile_plan_reviews(str(world.db), prs_per_repo=5, max_pages_per_repo=3)
 
     rows = _jobs(world)
-    assert len(rows) == 1
-    assert rows[0][:3] == ("operator/x", 12, f"{12:02x}" * 20)
+    assert len(rows) == 12
+    assert ("operator/x", 12, f"{12:02x}" * 20) in {r[:3] for r in rows}
 
 
 def test_reconcile_warns_rather_than_silently_truncating_past_the_page_cap(world, capsys):
@@ -712,8 +706,9 @@ def test_reconcile_with_no_enrolled_repos_does_nothing(world, monkeypatch):
 
 def test_the_bounded_worker_wake_claims_and_dispatches_through_plan_0188(world, monkeypatch):
     """`_run_plan_review_worker` is a thin caller: it claims through plan
-    0188's own `_claim_jobs()` and dispatches through its own
-    `_dispatch_one()` — never a restated version of either."""
+    0188's own `_claim_jobs()` and checks through its own
+    `_check_one()` (plan 0320 split `_dispatch_one` into it and
+    `_spend_one`) — never a restated version of either."""
     world.forge.set_pull("operator/x", 20, "1" * 40)
     con = world.connect()
     DEPSD.planreview._enqueue(con, "operator/x", 20, "1" * 40)
@@ -721,11 +716,11 @@ def test_the_bounded_worker_wake_claims_and_dispatches_through_plan_0188(world, 
 
     calls = []
 
-    def fake_dispatch_one(con, job, holder):
+    def fake_dispatch_one(con, job, holder, **kw):
         calls.append((job["repo"], job["pr"], job["head_sha"], holder))
         DEPSD.planreview._fenced(con, job, holder, "done", "done", "fake dispatch")
 
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", fake_dispatch_one)
+    monkeypatch.setattr(DEPSD.planreview, "_check_one", fake_dispatch_one)
     DEPSD._run_plan_review_worker(str(world.db))
 
     assert calls and calls[0][:3] == ("operator/x", 20, "1" * 40)
@@ -775,10 +770,10 @@ def test_the_worker_wake_releases_a_job_whose_dispatch_raised(world, monkeypatch
     DEPSD.planreview._enqueue(con, "operator/x", 21, "2" * 40)
     con.close()
 
-    def boom(con, job, holder):
+    def boom(con, job, holder, **kw):
         raise RuntimeError("simulated crash mid-dispatch")
 
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", boom)
+    monkeypatch.setattr(DEPSD.planreview, "_check_one", boom)
     DEPSD._run_plan_review_worker(str(world.db))
 
     con = world.connect()
@@ -800,10 +795,10 @@ def test_the_worker_wake_releases_a_job_whose_dispatch_raised_systemexit(world, 
     DEPSD.planreview._enqueue(con, "operator/x", 23, "4" * 40)
     con.close()
 
-    def boom(con, job, holder):
+    def boom(con, job, holder, **kw):
         raise SystemExit("an unanticipated sys.exit() deep in dispatch_review")
 
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", boom)
+    monkeypatch.setattr(DEPSD.planreview, "_check_one", boom)
     DEPSD._run_plan_review_worker(str(world.db))   # must not raise
 
     con = world.connect()
@@ -829,15 +824,15 @@ def test_the_worker_claims_one_job_at_a_time_not_a_batch(world, monkeypatch):
     calls = []
     real_claim_jobs = DEPSD.planreview._claim_jobs
 
-    def spy_claim_jobs(con, holder, limit, claim_ttl):
+    def spy_claim_jobs(con, holder, limit, claim_ttl, **kw):
         calls.append(limit)
-        return real_claim_jobs(con, holder, limit, claim_ttl)
+        return real_claim_jobs(con, holder, limit, claim_ttl, **kw)
 
-    def fake_dispatch_one(con, job, holder):
+    def fake_dispatch_one(con, job, holder, **kw):
         DEPSD.planreview._fenced(con, job, holder, "done", "done", "fake dispatch")
 
     monkeypatch.setattr(DEPSD.planreview, "_claim_jobs", spy_claim_jobs)
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", fake_dispatch_one)
+    monkeypatch.setattr(DEPSD.planreview, "_check_one", fake_dispatch_one)
     DEPSD._run_plan_review_worker(str(world.db), limit=3)
 
     assert calls == [1, 1, 1]   # three separate claims of one job each, never a single claim of three
@@ -863,12 +858,12 @@ def test_the_worker_wake_does_not_reclaim_the_sole_held_job_within_one_pass(worl
 
     calls = []
 
-    def flaky(con, job, holder):
+    def flaky(con, job, holder, **kw):
         calls.append(job["id"])
         DEPSD.planreview._fenced(con, job, holder, "held", "hold",
                                  "simulated transient failure", bump_attempt=True)
 
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", flaky)
+    monkeypatch.setattr(DEPSD.planreview, "_check_one", flaky)
     DEPSD._run_plan_review_worker(str(world.db), limit=3)
 
     assert len(calls) == 1   # not reclaimed a second or third time this pass
@@ -882,30 +877,31 @@ def test_the_worker_wake_does_not_reclaim_the_sole_held_job_within_one_pass(worl
 
 def test_the_worker_wake_holds_a_job_without_dispatching_when_the_review_quota_is_closed(
         world, monkeypatch):
-    """`_dispatch_one` itself never calls `review_quota_hold` — that gate is
-    `bin/orchestrator`'s own first-attempt review loop's, taken before ITS
-    OWN call to `dispatch_review()`. This worker wakes with nobody watching
-    (a timer, a webhook), so it must take the same gate itself, before
-    `_dispatch_one` ever reaches the forge — proven here by making
-    `_dispatch_one` an assertion failure if reached. No attempt is spent: a
+    """This worker wakes with nobody watching (a timer, a webhook), so it hands
+    `_dispatch_one` the quota gate, asked with the job's resolved position
+    (plan 0258 D1) before any dispatch — proven here by making
+    `dispatch_review` an assertion failure if reached. No attempt is spent: a
     closed gate is not a dispatch failure."""
     world.forge.set_pull("operator/x", 41, "8" * 40)
+    world.forge.set_files("operator/x", 41, [{"filename": "plans/0041-x.md", "status": "added"}])
     con = world.connect()
     DEPSD.planreview._enqueue(con, "operator/x", 41, "8" * 40)
     con.close()
 
-    class FakeOrch:
-        @staticmethod
-        def review_quota_hold(repo, position):
-            assert (repo, position) == ("operator/x", "plan_reviewer")
-            return "held: session closed until unknown (seat claude)"
+    seen = []
 
-    def boom_dispatch_one(con, job, holder):
+    def closed(repo, position):
+        seen.append((repo, position))
+        return "held: session closed until unknown (seat claude)"
+
+    def boom_dispatch(*a, **k):
         raise AssertionError("must not dispatch while the review quota is closed")
 
-    monkeypatch.setattr(DEPSD.planreview, "_orch_mod", lambda: FakeOrch)
-    monkeypatch.setattr(DEPSD.planreview, "_dispatch_one", boom_dispatch_one)
+    orch = DEPSD.planreview._orch_mod()
+    monkeypatch.setattr(orch, "review_quota_hold", closed)
+    monkeypatch.setattr(orch, "dispatch_review", boom_dispatch)
     DEPSD._run_plan_review_worker(str(world.db))
+    assert seen == [("operator/x", "plan_reviewer")]
 
     con = world.connect()
     state, reason, attempts = con.execute(

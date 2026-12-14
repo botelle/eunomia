@@ -50,7 +50,7 @@ evaluation; see below.
    critical group (no `paths` key) refuses every `src` PR there. A policy or
    catalog that cannot be read (bad JSON, an unknown key, a catalog sha256
    that no longer matches its pin) is undecidable, not "no critical paths":
-   the pass pages and merges nothing.
+   the pass pages and merges nothing. See "A failed critical-path read", below.
 5. The author is none of the `agent_merger`, `reviewer` or `second_reviewer`
    accounts (from the role table, plan 0106).
 6. The `reviewer` and `second_reviewer` accounts (two different accounts) each
@@ -152,7 +152,7 @@ evaluation; see below.
    is logged again rather than folded into one dedup stamp for all of
    check 9.
 10. Forgejo reports the PR `mergeable`.
-11. `main` state (plan 0228 D1, plan 0230 D2): `bin/fleet-watch`'s record for
+11. `main` state, logged as `11 main state` (plan 0228 D1, plan 0230 D2): `bin/fleet-watch`'s record for
     this repository, read once per repository per pass before any PR is
     looked at, is usable (parses as an object, `written_at` at most ten
     minutes old) and its `tip` equals `main`'s current tip — read fresh here,
@@ -233,19 +233,129 @@ implementer's to fix — never pages.
 
 A body with a `Tests-for: <id>` line selects this list: autonomous repository;
 base `main`; exactly one `Tests-for` line (and no `Plan:` line) naming a plan
-on `main` at `ready` or `done`; every changed file under `tests/lane/**` with
-no rename; nothing under a `critical: true` repository group's paths (check
-`t3b`, the same check as `4b`, immediately after the `tests/lane/**` check);
-the author is the lane wrapper's account (the `author` role) and not a
-reviewer or `mergebot`; both reviewers approved the head; the latest
-`eunomia/meeting` status on the head is `success`, was created by the
-`agent_merger` account, and carries a description starting `met:` (check
-`t5 meeting`, plan 0228 D4 — check 7's rule, reused, amended by plan 0249
-D1b: no status, a non-`success` latest, one from another account, or a
-`success` with no `met:` description — `fleet-deps` also posts `success`
+on `main` at any status but `abandoned` (plan 0229 D1 relaxes this from
+`ready`/`done`: ADR-0019 §4 only asks that the lane name "a plan on `main`",
+and a plan parked `draft` after its own implementation already merged, #1475
+plan 0191, still gets its regression tests landed); every changed file under
+`tests/lane/**` with no rename; nothing under a `critical: true` repository
+group's paths (check `t3b`, the same check as `4b`, immediately after the
+`tests/lane/**` check); the author is the lane wrapper's account (the
+`author` role) and not a reviewer or `mergebot`; both reviewers approved the
+head; the latest `eunomia/meeting` status on the head is `success`, was
+created by the `agent_merger` account, and carries a description starting
+`met:` (check `t5 meeting`, plan 0228 D4 — check 7's rule, reused, amended by
+plan 0249 D1b: `no eunomia/meeting status on the head`, `eunomia/meeting is
+<state>`, `eunomia/meeting was created by <account>`, or `eunomia/meeting is
+success but not a meeting result (<description>)` — `fleet-deps` also posts `success`
 there for a PR that is not a lane at all, and a status outlives a body edit
 at the same head — all refuse, and none page); CI green as in check 8;
-mergeable; `main` state as in check 11. Same `head_commit_id` merge.
+mergeable (check 10); `11 main state` as in check 11. Same `head_commit_id`
+merge.
+
+### The one human step left is dropped by the program that decides it (plan 0229 D1)
+
+Every lane PR `bin/fleet-lane` has ever opened starts `WIP: tests: <plan> via
+<runner>`, and every one that has ever landed needed a person (or a Claude
+session acting by hand) to edit that title away first — nothing else in the
+fleet removes the prefix. Forgejo itself reports a WIP-titled PR as not
+`mergeable`, so check 10 has to be held back here exactly as check 11 is —
+checking it against the PR as read before the title drop would refuse every
+WIP-titled lane outright, and the PATCH below would never run. Once every
+check above holds except checks 10 (`mergeable`) and 11 (`main` state), and
+the title starts with `WIP:` or `[WIP]` (Forgejo's own work-in-progress
+prefixes, case-insensitive, with any following spaces), this program:
+
+1. PATCHes the title to the remainder.
+2. Re-reads the PR, and refuses (no merge this pass) if the head moved or the
+   title still reads as WIP.
+3. Runs check 10 — the same check, against the re-read PR, now that the
+   title no longer reads as WIP — then check 11, the same check, in the same
+   place: the last forge read before the merge call.
+4. Merges with `head_commit_id`, as always.
+
+If check 10, check 11 (or one-merge-per-repository-per-pass) then refuses,
+the lane is left retitled but unmerged — harmless, since the next pass
+merges it with no title step needed. A failed PATCH, a failed re-read or a moved head is logged
+and the merge waits for the next pass, exactly like a failed merge. The log
+line for a lane landed this way is `merged (dropped WIP prefix)`, distinct
+from `merged (all checks hold)`, so the first unattended landing is visible in
+`merge.log`. `fleetforge` holds no title verb; the PATCH goes through its
+transport directly, the way `bin/fleet-rebase`'s `_close_relanded` and plan
+0176's lane close already do.
+
+## Closing a lane that can never land (plan 0229 D2)
+
+A `tests` PR is **closed**, instead of being run through the list above at
+all, when it is open, has the shape of a lane — t1 (base is `main`) and t3/t3b/t4
+(a plain change under `tests/lane/`, no critical path, authored by the lane
+wrapper's own account) — and either:
+
+- **(a) withheld, after the implementation merged.** At the lane's current
+  head, the `reviewer` or `second_reviewer` account withholds, in the sense
+  `bin/orchestrator`'s `approval_stands` defines it (restated here, not
+  imported — that module starts model sessions and this merger imports
+  nothing that does): its latest APPROVED-or-REQUEST_CHANGES review there is
+  REQUEST_CHANGES, or it has a non-empty COMMENT review there and no
+  APPROVED one. The fleet's reviewers withhold with a `COMMENT`, so the
+  second form is the usual one. The plan's `Plan: <id>` PR (found the way
+  this program already finds one, `bin/fleet-watch`'s
+  `newest_closed_marked_pr`) must also be merged — never open, so the plan
+  can still be re-dispatched with a fresh lane, and never read again once it
+  is.
+- **(b) abandoned.** The `Tests-for:` plan is `abandoned` on `main` — the one
+  status D1's relaxed check t2 above still refuses.
+
+**Its own issue and markers, filed by `mergebot`.** `fleet-triage`'s own
+`Lane-defects-for:` issue is rebuilt from scratch every run and trusts only
+the `author` role; a write here would be invisible to it or erased by it. So
+this uses its own records instead, all written by (and looked up filtered to)
+the `agent_merger` account:
+
+- One issue per `(repo, plan)`, marked `Lane-closed-for: <plan>`, for (a)
+  only — (b) writes no issue. One line per lane, keyed
+  `<!-- lane=<n> head=<sha> -->` and upserted, never rebuilt, naming the
+  withholding reviews by URL (never their text).
+- A comment on the lane PR, carrying
+  `<!-- eunomia:lane-closed-unlanded plan=<plan> head=<sha> -->`, naming the
+  reason and linking the issue (a) or the plan (b) — proof a close was
+  attempted, never that it completed.
+- The close PATCH itself.
+- A second comment, posted only once the close above actually returned
+  success, carrying
+  `<!-- eunomia:lane-closed-unlanded-confirmed plan=<plan> head=<sha> -->` —
+  the one marker a later pass's reopen guard trusts. That guard also honours
+  plan 0176's own `lane-closed-confirmed` marker at the same head: either one
+  found there means a person reopened the lane, and this program leaves it
+  alone until the head moves again.
+
+In that order: the issue line (a only), then the comment, then the close,
+then the confirmation. A write that fails is retried up to 3 times (2s, then
+8s) on a transport failure or a 5xx only, then pages once, through
+`fleet-watch notify`, naming the PR, the head and the step that failed. The
+issue line and the comment are retried by the next pass seeing this same
+pull request in `once()`'s own list of OPEN pull requests, same as any other
+check. The close PATCH, while it keeps failing, is retried the same way too
+— the pull request is still open. Once the close succeeds, though, the pull
+request drops out of that list for good, so a confirmation that then fails
+would never be reached again on its own. A local record of the pending
+confirmation (plan, head, PR number) is what the next pass actually reads
+instead: it is checked before anything else (never re-attempting the close
+for a pull request this record already names, even if a person has reopened
+it in the meantime — the reopen guard above only trusts the posted comment,
+which this record stands in for until it lands), and it is cleared only once
+that comment is confirmed posted — read off the thread directly, never
+through `get_pull`, since the comment is owed regardless of whether the pull
+request has since been reopened or merged.
+
+Whether the plan's implementation has merged (a) is itself cached: once
+true, forever (a merge is one-way), and at most once per plan within a
+single pass even when several of its lanes are withheld — never re-walking
+the whole PR issues index through `newest_closed_marked_pr` for every such
+lane on every pass until the merge happens.
+
+Never spawns the mediator (a withheld lane never ran, so there is nothing for
+it to triage), never closes a withheld lane before its implementation has
+merged, and never touches 0176's own issue, body or markers.
 
 ## What it never touches
 
@@ -254,7 +364,10 @@ plan beyond its own `ready`→`done` flip; anything under `docs/adr/**` or
 `tests/lane/**` in a `src` PR; the enforcing files; a PR touching a critical
 path group (ADR-0031 §6); every PR on a critical repository. It never rebases
 or pushes, never retries a failed merge in the same pass, never schedules an
-auto-merge (`merge_when_checks_succeed`), and never calls a model.
+auto-merge (`merge_when_checks_succeed`), and never calls a model. Its only
+non-merge writes are D1's title PATCH (dropping a lane's `WIP:`/`[WIP]`
+prefix) and D2's issue, comments and close PATCH on a lane that can never
+land — never a defect lane 0176 is still deciding, and never a `src` PR.
 
 ## What it reports
 
@@ -296,6 +409,57 @@ against that scratch copy merges the PR that touches the critical path
 (`fake.merges == [(7, HEAD)]`, where the check holding keeps it at `[]`): the
 check is load-bearing, not a no-op. The call was restored immediately after
 (plan 0201).
+
+## A failed critical-path read (plan 0301)
+
+Check 4b / t3b needs `bin/fleet-models`, `bin/fleet-style` and, through
+`fleet-models`, `bin/orchestrator`. `bin/fleet-merge` no longer loads the
+first two at import: `_critical_hit` loads them inside its guarded read, once
+per process. Anything that goes wrong there (a load failure, a `SyntaxError`,
+an `ImportError`, a `PolicyRefused`, a failing matcher) makes that PR
+`Undecidable`: it gets the per-PR `fleet-merge cannot decide` page, and the
+pass goes on to the next PR and the next repository, and to the confirm retry
+queue. Every repository's critical groups live in the one policy, so every
+`src` and `tests` PR in every autonomous repository is held until the read
+works. That fleet-wide hold is the fail-closed cost. Nothing is cached across
+passes: the first pass whose read works decides the held PRs as usual.
+
+A PR that check 4 already refused (a protected path) is the owner's merge
+whatever 4b would decide, so it keeps the owner-ready page; its detail adds
+that check 4b could not be read. That is how the owner learns a PR repairing
+`bin/fleet-models` or `bin/fleet-style` is ready. A PR repairing
+`bin/orchestrator` is not on `ENFORCING`, is held with the rest, and needs the
+owner's own merge.
+
+**The hold page.** Once per episode, under the marker `critical-read`, the
+merger runs `bin/fleet-alarm` as a child process with the title
+`fleet-merge hold: critical-path read failed`. The program uses angelia only
+(no ntfy), the standard library only, and loads nothing from `bin/`, so it
+still works when `bin/orchestrator` will not load; `config/pages.conf` is not
+consulted, so it is always pushed. A failed delivery removes the marker, and
+`bin/fleet-alarm` is not run again in the same pass (every held PR would
+otherwise re-run it): the next pass tries again. The first pass whose read
+works clears the marker, found by a silent probe at the start of the pass, so
+an episode ends even when no PR reaches check 4b in it. The delivery's own
+one-line status (never the token or the body) is written to the log and to the
+recorded page's detail. The owner-ready page for a repair PR whose check 4b
+could not be read is sent by `bin/fleet-alarm` as well, since `watch.notify`
+sends through `bin/orchestrator`, which may be what failed. The page and
+every log line carry only the exception class name and, for a `SyntaxError`,
+its file (relative to the repository) and line. No exception message is
+written: a load error can quote source and a `PolicyRefused` quotes policy
+values. `bin/fleet-alarm` does not follow redirects, so the service token is
+never sent to another host.
+
+**Guard: none today.** `bin/fleet-alarm` is not on `ENFORCING` (no owner-merge
+exceptions, owner 2026-12-07). Plan 0313 plans to guard it with its watched
+set, but plan 0313 is only `ready`: nothing in `bin/`, `config/` or `launchd/`
+watches this file yet, so until it ships a change to `bin/fleet-alarm` is an
+ordinary reviewed `src` merge that the merger then runs from the live
+deployment with its own environment. The hold marker is written empty before
+the send and holds `sent` after a delivery; an empty marker older than the
+alarm's timeout was left by a process that died before sending, and the next
+pass takes it over and sends again.
 
 ## Why an unreadable policy is undecidable, not permissive, and why the policy files joined `ENFORCING`
 

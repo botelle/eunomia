@@ -35,8 +35,12 @@ reading below 100, dated after the close. It is not a holding scope in the old
 sense (nothing holds the whole fleet) and mopsus probes no vendor gate. A bucket is UsageBar's
 quota key for a model, today only `fable`; a model id maps to it when the
 family token (the second hyphen-separated segment of `claude-<family>-…`)
-equals the key. `claude-fable-5-1` is `model:fable`; `claude-sonnet-5` maps to
-no scope.
+equals the key, found from the id's own text alone, whatever its version — so
+a Fable release `fleet-families` (plan 0261) resolves that `model_scope` has
+never seen before still maps to `model:fable` with no change needed here
+(plan 0262; `sub-fable`'s `model` can move since that plan, this mapping
+cannot). `claude-fable-5-1` is `model:fable`, and so is `claude-fable-5-2`;
+`claude-sonnet-5` maps to no scope.
 
 `quota_gate` holds `scope`, `state` (`closed`/`open`), `closed_at`,
 `resets_at` (nullable), `closed_by` (`meter`, `stop`, `probe`), `evidence` (a lease id,
@@ -97,7 +101,7 @@ nothing emits and pages nothing.
   the lease's runner is codex, closes `vendor:codex` and not `session` or
   `weekly` (plan 0184). Codex's message gives a time of day with no zone ("try
   again at 12:59 PM"), so `resets_at` is unknown and the gate reopens on the
-  meter or a probe. Antigravity and muse writers are not read: neither has
+  meter or by the owner (vendor gates are never probed). Antigravity and muse writers are not read: neither has
   recorded a failing session to take a shape from.
 - **A review stop.** A `review_attempt` row with outcome `quota` closes
   `model:<bucket>` for that row's model, `--evidence review_attempt:<rowid>`,
@@ -134,15 +138,30 @@ do not hold dispatch.
 ## D4 — a reset is probed for, for every closed gate
 
 mopsus probes each closed gate that is due, through `run_probe`
-(`dispatch-review.py --probe-limit --model <id>`), detached under the one
-review-retry lock. `model:<bucket>` uses the stopped attempt's model;
-`session` and `weekly` use `claude-sonnet-5` (`QUOTA_PROBE_MODEL` in
-`bin/mopsus`), whose family has no bucket, so its answer reflects only the
-account-wide limits. A gate with a known `resets_at` is due at `resets_at` + 2
-minutes and not before, then every `review_probe_minutes`; one with none is due
-every `review_probe_minutes`. An answered probe opens the gate it was run for,
-`by probe`. Any other outcome opens nothing (ADR-0016 §3). `fleet-quota open
+(`dispatch-review.py --probe-limit --model <id>`), detached under one slot in
+the probed account's review pool (`session`, `weekly` and `model:<bucket>` are all the `claude` pool;
+plan 0320, ADR-0038). No gate check stands in front of the probe: a closed gate is how a probe is
+due, and a retry behind it still waits for it to open. `model:<bucket>` uses the stopped attempt's model — always
+a Claude bucket (`fquota.model_scope` names no other), so THIS probe — the
+one run for a gate — stays on the Claude path exactly as before; `session`
+and `weekly` use `claude-sonnet-5` (`QUOTA_PROBE_MODEL` in `bin/mopsus`),
+whose family has no bucket, so its answer reflects only the account-wide
+limits. A gate with a known `resets_at` is due at `resets_at` + 2 minutes and
+not before, then every `review_probe_minutes`; one with none is due every
+`review_probe_minutes`. An answered probe opens the gate it was run for, `by
+probe`. Any other outcome opens nothing (ADR-0016 §3). `fleet-quota open
 <scope> --by owner` is always available.
+
+A review-stop RETRY's own probe (ADR-0016 §3, `docs/mopsus.md` "Retrying a
+review") is a different call into `run_probe`, not tied to any gate here: it
+probes the stopped `review_attempt` row's own model directly, and for one a
+registered `local_cli` runner declares under a single subscription harness
+(codex, antigravity or muse) it reaches that harness, as the stopped
+attempt's own ordinal's account (plan 0248, `--probe-harness`/`--ordinal` on
+`--probe-limit`). A `vendor:<account>` gate is still never probed by any
+model, here or there (D1): it opens by the meter alone, or by the owner. Which account that is, and that the probe truly
+runs under it, is talos's own routing (its plan 0061): this repo's contract
+with it ends at the argv it sends.
 
 A `model:<bucket>` gate closed by the meter alone, with no stopped review
 attempt to name a model, has no probe; the meter or the owner opens it. It holds
@@ -190,6 +209,17 @@ identically, so that is a gate too, on the same table and the same
   whose session ends on that record and pushes nothing ends the same way,
   with ` (fix round N)` after the message, and closes the same gate
   (2026-11-13; before, it read "nothing was pushed" and closed nothing).
+  **Every credential stop names its phase**, after the unchanged prefix:
+  ` — before any work` or ` — after work began`. The first-run stop computes it
+  with `work_began()`, as the backend-error stop does, and so does any
+  `claude_token()` stop (the helper "did not run", "produced no token", "no
+  such principal") where it becomes a `plan-failed` reason; the fix-round stop
+  always says `after work began`, because a fix round exists only because a
+  pull request does, and so do the merge-main, fix-round and follow-up wrappers
+  (`merge-main session refused: …`, `round N: fix session refused: …`,
+  `Follow-up for #N refused: …`) around a `claude_token()` stop. mopsus closes the gate on either phase and, once it is
+  open, requeues only the `before any work` form. A credential reason with no
+  phase (a row written before this) counts as `after work began`.
 - **Holding.** `credential` is the Claude account's token, so it holds as
   `session` and `weekly` do (D3): the repos with a seat that spends `claude`,
   and no others. The page reads
@@ -199,8 +229,10 @@ identically, so that is a gate too, on the same table and the same
   knows nothing about credentials) and mopsus starts no probe for it: a probe
   is a model call on a schedule against the credential the gate says is dead,
   and a credential does not recover by itself.
-- **Requeue.** Once open, mopsus releases a held `credential` failure that has
-  no marked PR, as it does a `quota` one, and leaves one with a marked PR alone.
+- **Requeue.** Once open, mopsus releases a held `credential` failure that is
+  `before any work` and has no marked PR and no pushed branch, as it does a
+  `quota` one, and leaves one with a marked PR, a pushed branch, or any other
+  phase alone.
   `credential` is not in `RETRYABLE_CLASSES`: the gate decides when it retries,
   not `retry_limit`.
 

@@ -45,7 +45,8 @@ OWNERS = (("fleet-config", "fleet-config"),
           ("fleet-lane", "fleet-lane"),
           ("fleet-depsd", "fleet-depsd"),
           ("fleet-plan-review", "fleet-plan-review"),
-          ("fleet-followups", "fleet-followups"))
+          ("fleet-followups", "fleet-followups"),
+          ("fleet-families", "fleet-families"))
 
 
 def _load(name, path):

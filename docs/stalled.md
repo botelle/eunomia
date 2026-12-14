@@ -226,3 +226,15 @@ stewardless-HIGH pull requests) were still unsettled by the time this shipped
 is the first thing to read off a live `--dry-run`, and which of `failed-plan`'s
 three actions dominates says the same thing D1's five pull-request states
 already said once: which forgotten step is worth automating next.
+
+## One digest, not a push per item (plan 0283)
+
+Every `fleet-stalled: <state>` page, and every `fleet-stalled: <reason>`
+trouble page, is class `digest` in `config/pages.conf`: it is written to
+`pages.jsonl` and the per-head and per-day dedupe above works as before, but
+nothing is pushed. The 08:00 run ends with one push, `fleet digest`: this run's
+findings by state, the `digest`-class rows in `pages.jsonl` since the last
+delivered digest (or the last 24 hours) by title, and a line pointing at
+`pages.jsonl` and `stalled.log`. A run whose counts are both zero sends none,
+and a digest that fails to send is retried on the next run (`last_digest` in
+`stalled.state.json` moves only on delivery).

@@ -4,13 +4,15 @@
   fleet-sim boot <udid>
   fleet-sim shutdown <udid>
 
-`boot` refuses a 4th booted simulator on this host, requires an ACTIVE `sim`
-lease for this host held by EUNOMIA_SESSION, and on success binds the UDID onto
-that lease under its lock (a legal transition, like `activated`). It refuses,
-never reaps: at capacity it lists who holds what and stops — shutting down
-someone else's sim to make room is Principle 4's line.
+`boot` refuses a simulator past this host's `sims` limit in
+config/hosts.conf (plan 0257), requires an ACTIVE `sim` lease for this host
+held by EUNOMIA_SESSION, and on success binds the UDID onto that lease under
+its lock (a legal transition, like `activated`). It refuses, never reaps: at
+capacity it lists who holds what and stops — shutting down someone else's
+sim to make room is Principle 4's line.
 
 `shutdown` shuts the sim down and clears the lease binding when it matches.
+It does not read config/hosts.conf: a simulator can always be shut down.
 
 FLEET_SIMCTL overrides the simulator CLI (default `xcrun simctl`) — the test
 seam that keeps the suite off real simulators.
@@ -32,7 +34,12 @@ _lib_spec = importlib.util.spec_from_loader("fleetlib", _lib_loader)
 lib = importlib.util.module_from_spec(_lib_spec)
 _lib_loader.exec_module(lib)
 
-MAX_BOOTED = 3
+_hosts_loader = importlib.machinery.SourceFileLoader(
+    "fleethosts", str(Path(__file__).resolve().parent / "fleet-hosts"))
+_hosts_spec = importlib.util.spec_from_loader("fleethosts", _hosts_loader)
+hosts = importlib.util.module_from_spec(_hosts_spec)
+_hosts_loader.exec_module(hosts)
+
 # own copy of the lease-id shape (r8 low): reaching into lib._ID_RE would
 # silently drop every lease if fleetlib renamed a private — the fleet-pkill
 # _SID_RE precedent
@@ -135,6 +142,13 @@ def _boot_locked(udid: str, sid: str) -> int:
     if not leases:
         sys.exit(f"fleet-sim: no ACTIVE sim lease for host {_host()!r} held by "
                  f"{sid!r} — get one (fleet-claim) before booting")
+    # plan 0257: the limit comes from config/hosts.conf, never a fallback —
+    # a host with no row, or no `sims` key on its row, takes none.
+    cap = hosts.limit(_host(), "sims")
+    if cap == 0:
+        sys.exit(f"fleet-sim: {_host()!r} has no sims limit in "
+                 "config/hosts.conf — a host with no row, or no sims= key "
+                 "on its row, takes none")
     foreign = _foreign_binding(sid, udid)
     if foreign:
         sys.exit(f"fleet-sim: {udid} is bound to session {foreign[0]!r} "
@@ -160,7 +174,7 @@ def _boot_locked(udid: str, sid: str) -> int:
         _bind(lease_id, sid, udid)
         print(udid)
         return 0
-    if len(booted) >= MAX_BOOTED:
+    if len(booted) >= cap:
         holders = []
         for rec in lib.all_leases():
             res = lib.resource_of(rec)
@@ -168,7 +182,7 @@ def _boot_locked(udid: str, sid: str) -> int:
                     and res.get("udid") in booted):
                 holders.append(f"{res.get('udid')}={rec.get('holder')}")
         sys.exit(f"fleet-sim: {len(booted)} simulators already booted on "
-                 f"{_host()} (cap {MAX_BOOTED}): {booted}"
+                 f"{_host()} (cap {cap}): {booted}"
                  + (f" — held: {', '.join(holders)}" if holders else "")
                  + ". This tool refuses, never reaps — ask a holder to "
                  "shut one down.")

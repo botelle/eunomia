@@ -44,11 +44,15 @@ In order. Every refusal is logged, paged once, spawns nothing and posts nothing.
 2. **Zone.** The plan file on `main` — NEVER at `--impl-sha`, which is the
    implementer's own commit and inside its own lease — says `zone: public`. An
    allowlist (ADR-0006 §7): this step sends source to a cloud backend. An
-   absent, `private` or malformed zone refuses. Read the same way fleet-watch's
-   `_plan_by_id` reads it, off the store's `origin/main` (`lib.ensure_store`'s
-   ordinary clone, refreshed by its own `git fetch --prune origin`): an
-   implementation branch that edits `plans/<id>.md` to flip `zone: private` to
-   `zone: public` under its own lease no longer moves this gate.
+   absent, `private` or malformed zone refuses. Read from the store's own remote-tracking ref, `refs/remotes/origin/main`, by
+   its full name (`lib.ensure_store`'s ordinary clone, refreshed by its own
+   `git fetch --prune origin`). That is not how fleet-watch (forge API at
+   `main`) or fleet-lane (a worktree at `--sha`) read a plan. It is safe because
+   only the forge's protected `main` moves that ref: an implementation branch
+   that edits `plans/<id>.md` to flip `zone: private` to `zone: public` under
+   its own lease no longer moves this gate. A tag or local branch named
+   `origin/main` would shadow the short name, so the gate refuses when the
+   store has one, and names it.
 3. **Mediator.** `<repo>`'s `mediator` at ordinal 1 resolves through
    `fleet-models`. If nothing resolves it refuses and names the owner's command,
    `fleet-models set default mediator sub-opus`. There is no built-in triager:
@@ -230,6 +234,34 @@ triager and vendor free text sits inside fenced blocks with every line prefixed
 When the triager fails (timeout, non-zero exit, unparseable output, a schema
 failure) the comment is still posted, listing every non-pass as `not triaged` with
 the reason, and the exit code is `3`.
+
+**A second attempt, for two of those failures (plan 0229 D3).** When the
+triager's own output does not parse, or does not validate against
+`config/meeting-triage.schema.json`, this program spawns it once more, in the
+same run, with the identical prompt and directory, before giving up. A
+timeout or a usage-limit/exit-error is never retried: a second identical
+spawn would not fix either, and would spend the subscription again for
+nothing. `triage.json` records `attempts: 2` whenever a retry actually ran
+(1 otherwise); only a second parse-or-schema failure still takes the exit-3
+path above.
+
+**The lane(s) left `undetermined`, filed separately (plan 0229 D3).** On the
+exit-3 path, and for any lane whose disposition ("What happens to the lane",
+below) comes out `undetermined` for any other reason, this program also
+upserts that lane onto an issue of its own: marked
+`Lane-undetermined-for: <plan>`, titled `lane tests for <plan> need a
+decision`, one line per `(lane, findings digest)` keyed
+`<!-- lane=<n> digest=<sha256> -->` and upserted, never rebuilt, carrying the
+triage comment's URL and the exact re-run command,
+`fleet-triage <repo> <plan> --impl-sha <sha>`. This is a SEPARATE issue from
+the `Lane-defects-for:` one below: that issue's body is rebuilt from scratch
+each run from THIS run's own verified defects, and its no-defect notice would
+misread "could not be triaged" as "was a defect" if the two shared a body or
+a marker. The page every undetermined lane already gets (D4, below) is
+unchanged; this issue is in addition to it, not instead of it — and is its
+own disposition step (`"issue"`, pending alongside the lane's own comment),
+retried on every run for as long as the write keeps failing, never
+abandoned merely because the page already went out once for this digest.
 
 **Assert before posting.** The body is refused if any line matches the
 orchestrator's `_ACK_RE` (imported), if any line starts `Plan:`, or if it carries
@@ -431,3 +463,48 @@ decision and every step's pending state are written to `triage.json` before
 the triage comment is even attempted, so a POST that reports failure but
 actually landed is recovered by the next run's thread-marker check, which
 runs the pending steps before returning "already posted".
+
+## Plan 0278: the steward's meeting step
+
+- While `fleet-triage` (a model session) runs, the steward's run log's last phase is
+  `meeting-triage`, which is not a report line, so the plan counts as live.
+  `meeting-triaged` ends it.
+- `fleet-meet` and `fleet-triage` run as children in their own process group and
+  are polled from the steward loop, so owner instructions on the thread are read at
+  the usual interval while a child runs. One child per steward; each is limited to
+  `MEET_TIMEOUT`. A steward that ends or is terminated kills the child's group
+  first: SIGTERM, so `fleet-meet` kills its lane runner (in a session of its own)
+  and sweeps its nonce, then SIGKILL after `MEET_KILL_GRACE_SECS`. The steward takes the same meeting marker the sweep's job takes
+  (`meeting-sweep/<key>.running`) before it starts `fleet-meet`, holds it through
+  the triage, and releases it when no child is left; when the sweep holds it the
+  steward asks again after `MEET_RETRY_SECS`. So the two never write one
+  `findings.json` at once.
+  The marker carries its holder's token and the steward refreshes it on every poll,
+  so a live meeting never looks stale; the sweep treats a marker as a dead job's only
+  past `MEETING_MARKER_STALE_SECS` (two programs' worth of `MEET_TIMEOUT`), and a
+  holder releases only a marker that still carries its own token. The sweep writes a
+  token into its marker too and hands it to its job (`--meeting-token`), so neither
+  the sweep's job nor the steward can release a marker replaced as stale since.
+  The job runs `fleet-meet` and `fleet-triage` each in its own process group, and a
+  timeout ends the group (SIGTERM, then SIGKILL), so a lane runner is not left
+  alive beside the retry. A `fleet-triage` timeout or `OSError` is paged "refused"
+  like any other `fleet-triage` failure. A sweep state from before plan 0278 has
+  no `what` field and its exit 1 is met once more, since `fleet-meet` then exited 1
+  for host failures too. A merge does not
+  kill a running meeting: the steward lets the `fleet-meet`, `fleet-triage` chain
+  finish before it releases its lease, since `fleet-meet`'s current
+  `findings.json` would otherwise stand untriaged and the sweep skips a current
+  document. The sweep's pair of heads also names every extra recorded lane it
+  passes, so a refusal caused by such a lane ends when the lane is removed.
+  The orchestrator's expected reviewers follow the position talos judges, which is
+  the pull request's own changed files (with a rename's old path), never a
+  declared `paths:` glob; the plan's lane is only the fallback when the forge
+  will not list the files.
+- `fleet-meet` exits 4, never 1, for a host-shaped failure (an uncaught worktree,
+  store or runner exception, a `Stop`). Exit 1 of `fleet-meet` is a refusal and is paged "refused" once. Exit 4, a
+  timeout or an `OSError` is a failure: retried after `MEET_RETRY_SECS`, paged
+  "failed" once per head, with the cause, after three in a row. `fleet-triage`
+  exits are as before plan 0278: 0 and 3 end the step, any other exit is a refusal
+  paged once. Retrying a triage that failed is plan 0298's.
+- The triage prompt names the declared-behaviour document the repository has: the
+  `docs/declared-behaviour/` directory, the single file, or says there is none.

@@ -54,13 +54,16 @@ filer's forge id and display name when known, else `null`) and `stages`
 (plan 0225) — a fixed-order object keyed `submitted`/`approved`/`test`/
 `implementation`/`ci`/`review`/`merged`, each naming its own state
 (`empty`/`running`/`completed`/`failed`/`unknown`), timestamps, attempt
-count, budget, token usage, time spent in the stage, failure count, its own
-pull request and a one-sentence note; each row also carries `total_seconds`,
+count, budget, token usage, time spent in the stage, `failures` (a count),
+`pr` (its own pull request number, or `null`) and `note` (one sentence, or
+`null`); each row also carries `total_seconds`,
 `tokens_total` and `waits_on` (plan 0226): `null` exactly when the plan
 file's own `status` is `done` or `abandoned`; otherwise `{kind, stage,
 since, detail, pr}`, `kind` one of `merge`, `running`, `question`,
 `not_closed`, `draft`, `failed`, `held`. See `docs/plan-ledger.md` for the
-full shape. The JSON
+full shape. For `not_closed` with a `partial` hold, `detail` carries a fixed
+sentence naming the pull request and never any pull-request or event text
+(plan 0271). The JSON
 also carries a top-level `pull_index` object naming
 whether `bin/fleet-pulls`' own index is `absent`, `unread`, or `ok` in this
 `fleet.db`, with no forge request made to produce it. `--verdict` and

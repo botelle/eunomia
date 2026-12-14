@@ -2,11 +2,20 @@
 
 The writer half of ADR-0005 §5. `bin/orchestrator` spawns every Claude
 implementer runner with `--tools` (the seven names, what the session *holds*),
-`--strict-mcp-config` (no MCP servers), and `--settings <inline JSON>` built by
-`sandbox_settings()` from `config/implementer-sandbox.json` (a `base` plus one
+`--strict-mcp-config` (no MCP servers), and, once the sandbox is enabled,
+`--settings <inline JSON>` built at spawn by `sandbox_settings()` from `config/implementer-sandbox.json` (a `base` plus one
 overlay per runner). `--allowedTools` stays: under `-p` Bash degrades without it.
 `--restricted` is not passed — it ignores the operator's settings files, which is
 where `fleet-secret-guard` is installed.
+
+The file is read at spawn (`harness_argv`), never at import: `bin/mopsus`,
+`bin/fleet-quota` and the other alarm tools load `bin/orchestrator`, and a bad
+file must not stop them. Every fault in it (unreadable, bad JSON, no `base`, no
+`runners`, an overlay that is not an object, a missing runner) is one `Stop`
+naming the file and the runner, which pages as any spawn refusal does. **While
+`base.sandbox.enabled` is not `true`, no `--settings` argument is passed at all**:
+shipping `"enabled": false` on the command line could switch off a sandbox the
+operator enabled in user settings, and a disabled document protects nothing.
 
 ## What it governs (once enabled; it is currently disabled, see below)
 
@@ -75,7 +84,8 @@ and then rotate a PAT, so the following were **not** done and are not claimed:
 - D2 questions: (1) does the allowlist govern ssh on :3022; (2) does
   `https://127.0.0.1:8200` need an explicit entry or is loopback exempt (it is
   listed explicitly, which is safe either way); (3) does `--settings` leave the
-  `fleet-secret-guard` hook in place — expected yes, **unproven**. If (3) is
+  `fleet-secret-guard` hook in place — expected yes, **unproven** (and so is the
+  comment above `SANDBOX_CONFIG` in `bin/orchestrator`). If (3) is
   no, stop: the sandbox removed the guard;
 - the injected-instruction fixture, the before case on `main`, the refusal
   after, and the push-still-works half. Until that exists this is not evidence

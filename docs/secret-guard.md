@@ -16,7 +16,8 @@ the refusal names the sanctioned alternative and **never echoes the file's conte
 **`fleet-leak-watch` — detection (launchd, 2 min).** Prevention is never perfect: a
 secret can arrive in tool *output* the guard couldn't predict. The watcher scans new
 `tool_result` content for the credential shapes in the families table below and
-ntfys on first sight — rule, file, line, **never the matched text**. The shape list
+ntfys on first sight of each distinct value, once however many transcripts or rules
+turn it up — rules, file, 1-based absolute line, **never the matched text**. The shape list
 is not a literal in the script: it is the `content` rows of
 `config/secret-patterns.conf`, the same file the CR content gate reads, and the
 script keeps built-in fallback shapes only for a conf it cannot read (it says so on
@@ -76,11 +77,18 @@ rows, so it needs the reinstall only to stay byte-identical with `main`.
   (`-w`, or `-g` which prints on stderr, including clustered `-ws`) and
   `keychain-dump` refuses `dump-keychain -d`. Attribute-only forms (`-s` alone,
   `-G`, `-D`, bare `dump-keychain`, `-r`) and `add-generic-password` (a write) pass.
-  **This does not close the Keychain read.** It is matching over a shell string: a
-  `python3 -c` calling the Security framework through `ctypes`, a compiled helper,
-  or any program that reads the Keychain itself matches nothing, and a session that
-  knows the rule can avoid the word `security`. What covers that is a sandbox and a
-  dedicated uid; neither exists yet.
+  Quotes and backslashes around the display flag and inside the verb (`'-w'`,
+  `-\w`, `-''w`, `$'-w'`, `find-generic-'password'`, `dump-keychain '-d'`) are
+  refused too, and so is `security` run with `-i` or `-p` before its verb
+  (`security-interactive`): in that mode it reads its verbs from stdin, so
+  `echo 'find-generic-password -w -s x' | security -i` would run a verb no other
+  row sees (plan 0271). Over-blocking an interactive `security` is accepted; no
+  fleet script uses it.
+  **This does not close the Keychain read.** It is matching over a shell string.
+  Still unseen: a framework call (a `python3 -c` using the Security framework
+  through `ctypes`), a compiled helper, a command that never contains the word
+  `security`, and a shell that builds the word at run time. What covers those is a
+  sandbox and a dedicated uid; neither exists yet.
 - **Covered, as a text rule only (plan 0109):** a session naming
   `fetch-forgejo-mergebot-token.sh` or `fetch-forgejo-rev2bot-token.sh`, refused by the
   `mergebot-token-helper` and `rev2bot-token-helper` `cmd` rows (ADR-0019 §4-§5). The

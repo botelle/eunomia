@@ -6,7 +6,8 @@
 Releases the plan's dispatch lease, through `fleet-release --force`, only when
 ALL of these hold: exactly one dispatch lease exists for (REPO, PLAN_ID); it is
 dead (`is_orphaned`); a `plan-failed` event names it and is newer than its
-`activated`; and no marked PR exists and the forge could be read. It never
+`activated`; and no marked PR exists and the forge could be read; and the lease's branch is not
+on origin (a pushed branch with no PR is the owner's to place, eunomia#719). It never
 spawns — the watcher re-dispatches under the cap and the quota gate — and it
 has no --force: a live lease is never released here.
 """
@@ -106,8 +107,31 @@ def marked_pr_check(repo, plan_id):
         return "unreadable"
 
 
+def branch_check(repo, rec, plan_id):
+    """`_branch_on_origin` for the lease's branch: True, False or None."""
+    branch = lib.resource_of(rec).get("branch") or f"feat/{fwatch.slug_of(plan_id)}"
+    try:
+        token, _ = fwatch._token()
+        if not token:
+            return branch, None
+        return branch, fwatch._branch_on_origin(repo, "", branch, token)
+    except Exception:
+        return branch, None
+
+
+def held_lease_routes(branch):
+    """What works while the lease stays held — shared by the refusal here and
+    mopsus's `requeue_skip` (its own copy of the wording, bin/mopsus)."""
+    return (f"open a pull request carrying `Plan: <id>` on {branch} as implbot "
+            "(a pull request opened as the owner is not read: `marked_pr` counts "
+            "only implbot-authored ones) and post `respawn` on it; or delete "
+            f"{branch} deliberately and run fleet-requeue again. Releasing the "
+            "lease by hand (`fleet-release --force`) leaves only the watcher's "
+            "lease-less routes")
+
+
 def check(repo, plan_id):
-    """Run the four checks; return (lease record, failure reason) or raise."""
+    """Run the five checks; return (lease record, failure reason) or raise."""
     rec = resolve_lease(repo, plan_id)
     lease = rec.get("id")
     if not lib.is_orphaned(rec):
@@ -127,6 +151,13 @@ def check(repo, plan_id):
                           "on it instead")
         raise Refusal(f"PR #{num} is closed or merged and carries the marker — post "
                       "`redispatch` on it instead")
+    branch, on = branch_check(repo, rec, plan_id)
+    if on is None:
+        raise Refusal(f"the forge could not be read, so whether {branch} is on "
+                      "origin cannot be ruled out")
+    if on:
+        raise Refusal(f"{branch} is already on origin with no pull request — "
+                      f"requeueing would rebuild pushed work. {held_lease_routes(branch)}")
     reason = (ev.get("detail") or {}).get("reason") or "-"
     return rec, reason
 

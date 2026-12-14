@@ -169,3 +169,50 @@ def test_a_ready_plans_orphaned_lease_with_an_open_pr_holds(tmp_path):
                       [_pr(7, Q)], lease_setup=lambda m: _q_lease(m, live=False))
     assert n == 0
     assert len(ev) == 1 and ev[0]["detail"]["dependency"] == f"overlap:{Q}"
+
+
+# ------------------------------------------------- eunomia#1220: after dedupe
+# The overlap hold is judged only for a plan that would otherwise dispatch. A
+# `ready` plan with a merged marked PR is classified stuck as before plan 0171,
+# never reported or paged as blocked on overlap.
+def _watch(tmp_path, plans, pulls):
+    orch, log = tw._stub_orchestrator(tmp_path)
+    mod = tw._load(tmp_path / "fleet", FLEET_WATCH_REPOS=REPO, FLEET_WATCH_CAP="3",
+                   FLEET_OPERATOR_UID="3")        # the `redispatch` comment is readable
+    texts = {f"{pid}.md": _plan(pid, paths, st)
+             for pid, (paths, st) in plans.items()}
+    # no branch on origin: the branch check (plan 0275) is not under test here
+    base = _api_factory_multi(plan_texts=texts, pulls=pulls)
+    mod_api = lambda m, p, b=None, t=None: ((404, None) if "/branches/" in p
+                                           else base(m, p, b, t))
+    tw._wire(mod, mod_api, orch)
+    notes = []
+    mod.notify = lambda t, b, *a, **k: (notes.append((t, b)), True)[1]
+    return mod, notes
+
+
+def test_a_stuck_plan_is_never_reported_or_paged_as_overlap(tmp_path):
+    mod, notes = _watch(tmp_path, _two(["bin/x"], ["bin/x"]),
+                        [dict(_pr(5, P, "merged"), merged_at="2026-12-01T00:00:00Z",
+                              closed_at="2026-12-01T00:00:00Z"), _pr(7, Q)])
+    # an overlap entry and page marker left from before the plan was built
+    mod._report_blocked(REPO, P, f"overlap:{Q}", "overlap", "overlap", "stale")
+    notes.clear()
+    assert mod.cycle() == 0
+    reasons = [e["detail"]["reason"] for e in tw._events(tmp_path / "fleet", "plan-blocked")
+               if e["detail"]["plan"] == P]
+    assert reasons == ["overlap", "built-not-done"]       # the seed, then stuck
+    assert not [n for n in notes if "overlap" in n[1]]
+    # the stale overlap state was cleared by classifying it stuck (stuck forms
+    # are paged by mopsus, not here)
+    assert mod._blocked_state(REPO, P) == "pr:#5|built-not-done"
+
+
+def test_a_ready_plan_with_no_pr_held_on_overlap_reports_and_pages_once(tmp_path):
+    mod, notes = _watch(tmp_path, _two(["bin/x"], ["bin/x"]), [_pr(7, Q)])
+    assert mod.cycle() == 0
+    assert mod.cycle() == 0
+    ev = [e for e in tw._events(tmp_path / "fleet", "plan-blocked")
+          if e["detail"]["plan"] == P]
+    assert len(ev) == 1 and ev[0]["detail"]["reason"] == "overlap"
+    assert len([n for n in notes if P in n[1] and "overlap" in n[1]]) == 1

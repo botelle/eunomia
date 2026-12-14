@@ -17,7 +17,9 @@
   *(Amended 2026-09-29: this said the edit lands with plan 0095's
   implementation, citing plan 0094's lease on `SPEC.md`. A plan's path lease
   does not bind a `docs` pull request, and ADR-0014 §3 orders the docs link
-  separately.)*
+  separately. Amended 2026-12-10: the first half is wrong. `bin/fleet-prepush`
+  refuses any push that touches another session's active `paths` lease, a `docs`
+  change included, so a docs change to a leased path waits for the lease.)*
 
 ## Context
 

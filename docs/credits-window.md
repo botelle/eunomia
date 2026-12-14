@@ -82,7 +82,7 @@ PR still open next month starts from $0.
 ## `record`
 
 ```
-fleet-credits record [--dry-run] --repo R --pr N --model M --usd X --session S
+fleet-credits record [--dry-run] [--estimated] --repo R --pr N --model M --usd X --session S
 ```
 
 Appends the reported spend and settles the **newest** open reservation for that repo, PR
@@ -90,8 +90,26 @@ and model (an older one belongs to a crashed run). The spend takes the reservati
 window, even if the window has since closed; with no matching reservation it is still
 written, with `window_id` NULL, which means "no window was open". Prints the row as JSON.
 `--dry-run` validates and prints the row and writes, emits and pages nothing. The caps
-are enforced by the run's `--max-budget-usd`; `record` stores the reviewer's figure and
-never an estimate.
+are enforced by the run's `--max-budget-usd`; `record` stores the reviewer's figure as
+given.
+
+A session is booked once (plan 0270). `credit_spend` has a unique index on `session_id`;
+`record` looks the session up first, and when it is already booked it inserts nothing,
+settles no reservation, emits no `credits-spent` and checks no cap, prints the row with
+`"duplicate": true`, writes one stderr line naming the stored row (and which of repo, pr,
+model, usd or estimated differ), and **exits 0** (talos spools any non-zero `record` and
+replays it). The stored row is never updated. If the table already holds two rows for one
+`session_id`, every `fleet-credits` command exits non-zero naming the session and changes
+nothing.
+
+`--estimated` (plan 0263) marks that figure as priced at an unpriced Claude version's
+predecessor rate (`bin/fleet-reviews` `cost_for`, reading `config/model-prices.json` and
+`bin/fleet-families previous`) rather than the model's own rate — the dispatcher passes
+it when the model it ran had no price row. Stored in the `estimated` column of
+`credit_spend` (and, for `record-job`, `credit_job_spend`); without the flag it is 0. A
+cap counts an estimated dollar exactly as any other — the column marks provenance, not a
+discount. `status [--json]` reports how much of the month's and each pull request's
+spend is estimated.
 
 A reservation not settled within 4 hours is **booked at its full amount** (a
 `credit_spend` row with session `expired:<reservation id>`), evented as
@@ -102,7 +120,9 @@ after checking the Console, the owner runs `release ID`.
 
 Tables (all with `created_at`/`updated_at`): `credit_window`, `credit_reservation`,
 `credit_spend`, `credit_notice`, `credit_release` (and, for intakebot jobs, `credit_grant`,
-`credit_job_reservation`, `credit_job_spend`). Events and their `detail` keys:
+`credit_job_reservation`, `credit_job_spend`). `credit_spend` and `credit_job_spend` each
+carry an `estimated` column (plan 0263, `NOT NULL DEFAULT 0`), added to a database that
+predates it on next open. Events and their `detail` keys:
 
 | event | detail |
 |---|---|
@@ -144,7 +164,7 @@ A intakebot job (plan 0166, [ADR-0023](adr/0023-a-fable-review-may-bill-api-cred
 
 ```
 fleet-credits decide-job [--peek] --job J --principal P --meter credits|subscription --model M --json
-fleet-credits record-job [--dry-run] --job J --principal P --model M --usd X --session S
+fleet-credits record-job [--dry-run] [--estimated] --job J --principal P --model M --usd X --session S
 ```
 
 `decide-job` prints the `decide` object with one more key:
@@ -178,7 +198,8 @@ fleet-credits record-job [--dry-run] --job J --principal P --model M --usd X --s
   that job, principal and model, emits `credits-job-spent`, and fires the cap-reached
   notice for the grant (`grant:<principal>`), the intakebot month (`intakebot-month`) and the overall
   month (`month`). A grant has no window, so its notices de-duplicate per UTC month. With no
-  reservation the row is still written.
+  reservation the row is still written. `--estimated` marks that row the same way `record`
+  does for a review (above); the intakebot caps count it exactly as any other dollar.
 
 **One month, one total.** `credits_monthly_usd` is review spend + review reservations + job
 spend + job reservations, so a review and a job can never be granted the same money.
@@ -195,7 +216,10 @@ cap (and revives a revoked grant). `status [--json]` has a `intakebot` section: 
 this month's spend and reservations, the intakebot month total, and open job reservations.
 
 Keys: `credits_intakebot_job_usd` (0-200, built-in 5) and `credits_intakebot_monthly_usd` (no
-ceiling, built-in 25; the overall month bounds it). Events: `credits-grant-given` (`principal`, `monthly_usd`), `credits-grant-revoked`
+ceiling, built-in 25; the overall month bounds it). Both are set only with
+`fleet-config set`: they have no environment fallback, because the intakebot worker runs these
+commands and could otherwise raise its own caps (plan 0270). `fleet-config get` reports
+`default` until a row is set. Events: `credits-grant-given` (`principal`, `monthly_usd`), `credits-grant-revoked`
 (`principal`), `credits-job-spent` (`job`, `principal`, `model`, `usd`, `billing`:
 `grant`\|`window`). `credits-cap-reached` for intakebot carries `cap`
 (`grant`\|`intakebot-month`\|`month`), `principal`, `job`, `total`, `limit`.

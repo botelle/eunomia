@@ -6,7 +6,8 @@
   nothing, rebases nothing. Daily, an hour after fleet-orphans so the two
   reports do not race the same repositories at once.
 
-  Install (opshost): set FLEET_NTFY_URL to the Fleet-ops push URL, then
+  Install (opshost): FLEET_ANGELIA_* ship filled; set FLEET_NTFY_URL (the
+  fallback) to the Fleet-ops push URL, then
     mkdir -p ~/dev/.fleet
     cp launchd/org.eunomia.fleet-stalled.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.eunomia.fleet-stalled.plist
@@ -34,6 +35,34 @@
   <dict>
     <!-- replace with the real Fleet-ops push URL at install; empty = print-only -->
     <key>FLEET_NTFY_URL</key><string></string>
+
+    <!-- angelia, tried FIRST by every page; FLEET_NTFY_URL above is only the
+         fallback. Shipped FILLED, not blank: `fleet-svc audit` reports a
+         shipped non-empty key that the installed copy lacks as drift, so a
+         unit installed without its page channel fails the audit instead of
+         recording "no channel configured" for weeks (2026-11: 590 pages).
+         None of these is a secret. The token is NEVER here: the helper named
+         by TOKEN_CMD prints it per page. -->
+    <!-- Calls out of this repository (ADR-0022; eunomia is not a contract
+         repository, so this comment is the evidence):
+         * TOKEN_CMD: operator/hosttools, bin/fetch-angelia-token.sh at
+           2a7329b, installed into ~/bin by hosttools's sync.sh. Contract
+           relied on (bin/orchestrator `angelia_token`): takes no arguments,
+           reads the app id from FLEET_ANGELIA_APP, exits 0 with the token as
+           the last non-blank stdout line, inside 60 s.
+         * URL: operator/angelia on edgehost. `POST /api/v1/send` with the
+           X-Angelia-App / X-Angelia-Token headers is angelia/main.py at
+           556dfd2 (auth in angelia/auth.py).
+         * APP lynceus, USER operator: in no commit. The app entry is runtime
+           config on edgehost (ANGELIA_APPS), written by operator/hosttools
+           bin/seed-angelia-app.sh at 2a7329b; USER is the id the lynceus
+           app registers its devices under (`POST /api/v1/register`).
+           Checked live 2026-11-30: a send under these four values from
+           each paging unit answered sent=2. -->
+    <key>FLEET_ANGELIA_URL</key><string>http://192.0.2.12:8793</string>
+    <key>FLEET_ANGELIA_APP</key><string>lynceus</string>
+    <key>FLEET_ANGELIA_USER</key><string>operator</string>
+    <key>FLEET_ANGELIA_TOKEN_CMD</key><string>/Users/operator/bin/fetch-angelia-token.sh</string>
   </dict>
   <key>StartCalendarInterval</key>
   <dict>

@@ -183,18 +183,35 @@ fleet-models set default plan_reviewer sub-fable
 keep their names (`DEFAULT_RUNNER` and stored rows refer to them) and now pin the
 full id their alias resolved to when measured, so what they run is unchanged.
 
+**A Claude runner's `model` can move on its own now (plan 0262, ADR-0026 §5 as
+amended 2026-11-30).** Seven runners declare a `follows` family
+(`fable`/`opus`/`sonnet`/`haiku`) instead of only a fixed literal: at import,
+`bin/orchestrator` asks `bin/fleet-families` which full version that family
+resolves to right now, and that id becomes the runner's `model` AND the
+`--model` value in its argv. The table below gives each one's SEED — the
+literal it falls back to when `fleet-families` has no answer (no database, no
+table, no row for that family) — not necessarily what it is running today.
+
+| runner | follows | seed (fallback) | measured 2026-10-24 by |
+|---|---|---|---|
+| `sub-sonnet`, `api-sonnet` | `sonnet` | `claude-sonnet-5-5` | `claude -p "say ok" --model sonnet --output-format json`, `modelUsage` key |
+| `sub-opus` | `opus` | `claude-opus-5-5` | the same with `--model opus` |
+| `sub-fable` | `fable` | `claude-fable-5-1` | already pinned |
+| `sub-opus-5-5` | `opus` | `claude-opus-5-5` | already pinned |
+| `sub-sonnet-5` | `sonnet` | `claude-sonnet-5` | already pinned |
+
+Every runner below names a fixed literal still — only the seven above follow
+a family:
+
 | runner | declared model | measured 2026-10-24 by |
 |---|---|---|
-| `sub-sonnet`, `api-sonnet` | `claude-sonnet-5-5` | `claude -p "say ok" --model sonnet --output-format json`, `modelUsage` key |
-| `sub-opus` | `claude-opus-5-5` | the same with `--model opus` |
-| `sub-fable` | `claude-fable-5-1` | already pinned |
-| `sub-opus-5-5`, `sub-sonnet-5` | `claude-opus-5-5`, `claude-sonnet-5` | already pinned |
 | `sub-codex` | `gpt-6-astra` (`-m`) | codex's own session record under `~/.codex/sessions` for runs given no model (`"model":"gpt-6-astra"`); `codex exec` was not re-run |
-| `sub-codex-sol` | `gpt-6.1-sol` (`-m`) | `~/.codex/models_cache.json` (plan 0202); built from `sub-codex`'s own template, so it carries the same confinement |
+| `sub-codex-sol` | `gpt-6.2-sol` (`-m`) | `~/.codex/models_cache.json` (plan 0202); built from `sub-codex`'s own template, so it carries the same confinement |
 | `sub-codex-terra` | `gpt-6.1-terra` (`-m`) | `~/.codex/models_cache.json` (plan 0202); same template |
 | `sub-codex-luna` | `gpt-6-luna` (`-m`) | `~/.codex/models_cache.json` (plan 0202); same template |
-| `sub-antigravity` | `gemini-4-argon-high` (`--model`) | `antigravity models`, 2026-10-30: the highest Gemini 4 Argon tier it offers (`-low`, `-medium`, `-high`). The owner chose the highest model for reviewer seats on 2026-10-30. Until then this was `gemini-4-argon-medium`, the CLI's default label in `~/.gemini/antigravity-cli/cli.log` |
-| `sub-antigravity-flash` | `gemini-3.8-flash-high` (`--model`) | `antigravity models`, read for plan 0202; built from `sub-antigravity`'s own template |
+| `sub-codex-astra` | `gpt-6.3-astra` (`-m`) | codex 0.177.3, 2026-12-12: listed in `~/.codex/models_cache.json` and a one-prompt `codex exec -m gpt-6.3-astra` answered. Codex 0.166.0 refuses it ("not supported when using Codex with a ChatGPT account"). Same template |
+| `sub-antigravity` | `gemini-4-neon-high` (`--model`) | antigravity 1.5.20 dropped every `gemini-4-argon-*` id (`antigravity models`, 2026-11-30; `--model gemini-4-argon-low` answers "not recognized as a known model"). The owner chose Neon at the same tier on 2026-11-30; a one-prompt `antigravity --print= --model gemini-4-neon-high` answered that day. Was `gemini-4-argon-high` from 2026-10-30 (the owner chose the highest tier for reviewer seats), and `gemini-4-argon-medium` before that |
+| `sub-antigravity-flash` | `gemini-4-carbon-high` (`--model`) | antigravity 1.5.20 no longer lists `gemini-3.8-flash-high` (2026-11-30). The owner chose `gemini-4-carbon-high` that day, and a one-prompt call on it answered. Built from `sub-antigravity`'s own template |
 | `sub-haiku` | `claude-haiku-5-5` (`--model`) | the catalog id itself (plan 0202); seated through `_claude_argv` exactly like `sub-sonnet-5` |
 | `sub-muse` | `muse-wonder-1.0` (no argv: talos launches it) | a one-prompt `muse exec --model muse-wonder-1.0` answered on the owner's subscription, 2026-10-30, while `muse-wonder` and `muse-wonder-full-1.0` were refused by the server ("does not exist or you lack access"). `muse model-profile show` resolves any name, so it proves nothing about access. Replaced `muse-spark-1.3` (2026-10-29) |
 | `hosted-glm-5.3` | `z-ai/glm-5.3-20260816` | OpenRouter's `canonical_slug` for `z-ai/glm-5.3`, 2026-10-29 (plan 0172) |
@@ -202,9 +219,10 @@ full id their alias resolved to when measured, so what they run is unchanged.
 
 `sub-codex-sol`, `sub-codex-terra`, `sub-codex-luna` and `sub-haiku` (plan
 0202) are implementer and reviewer runners, like their base — none of them is
-a tester: no tester adapter exists for any of these CLIs yet (see the
-`tester` section below), so seating one at `tester` stops loud at
-`fleet-lane`'s `check_runner`, which is not a regression.
+a tester. The three Codex ids are refused at `fleet-models set`/`resolve`
+itself (plan 0240, see the `tester` section below); `sub-haiku` has no tester
+adapter yet, so seating it at `tester` stops loud at `fleet-lane`'s
+`check_runner` instead, which is not a regression.
 
 **`sub-antigravity-flash` is the exception (plan 0243): it CAN hold
 `tester`.** It shares `sub-antigravity`'s adapter entry in `bin/fleet-lane`'s
@@ -236,6 +254,11 @@ $ fleet-models reviewers operator/eunomia code_reviewer --json
   "family": "fable", "layer": "default"}, ...]
 ```
 
+`model` is the version `sub-fable` actually carries right now (plan 0262) —
+its seed `claude-fable-5-1` only while `fleet-families` has no family row for
+`fable`; once the owner's CLI (or a bridge) answers, `model` is that answer
+instead, with no change to this command's shape.
+
 One object per enabled ordinal, in order. It exits 3 when ordinal 1 does not
 resolve, naming the fix (`fleet-models set default code_reviewer sub-fable`).
 `position` is limited to the two reviewer positions. This is what
@@ -258,25 +281,41 @@ reads `reviewers`; that is its own plan in `operator/talos`.
 
 ## The `tester` position can now name a vendor, and nothing reads it yet
 
-*Plan 0066.* `bin/orchestrator`'s `RUNNERS` registry carries two vendor
-runners, `sub-antigravity` (Google's Antigravity CLI) and `sub-codex` (OpenAI's
-Codex CLI), so a repo can record
+*Plan 0066.* `bin/orchestrator`'s `RUNNERS` registry carries vendor runners
+that can resolve at `tester`, so a repo can record
 
 ```
 fleet-models set operator/eunomia tester sub-antigravity
-fleet-models set operator/eunomia tester 2 sub-codex
 ```
 
-and read both back, in ordinal order, exactly as any other `tester` row does.
-Both are cloud backends behind ADR-0006 §7's zone allowlist: only a
-`zone: public` plan can resolve either, the same rule that already gates
-`sub-sonnet` and the rest of the Claude-family runners.
+and read it back exactly as any other `tester` row does. It is a cloud
+backend behind ADR-0006 §7's zone allowlist: only a `zone: public` plan can
+resolve it, the same rule that already gates `sub-sonnet` and the rest of the
+Claude-family runners.
 
-**`sub-codex` is registered, confined and wired.** `codex exec -s
-read-only` confines writes, not reads (ADR-0006 §6); plan 0101 supplies the
-isolation outside the CLI as a macOS sandbox profile at the front of the
-registry argv (`config/codex-tester.sb`, see `docs/test-lane.md`). It was wired
-on 2026-10-13, on the confined-versus-bare live measurement that plan requires.
+**No Codex runner can serve `tester`** (plan 0240; owner, 2026-11-16).
+`validate_runner` refuses every runner whose harness is `codex`
+(`runner_harness(r) == "codex"`) at `tester`, by harness rather than by name,
+so `sub-codex`, `sub-codex-sol`, `sub-codex-terra`, `sub-codex-luna` and any
+later Codex runner are all refused:
+
+```
+$ fleet-models set operator/eunomia tester sub-codex
+fleet-models: 'sub-codex' cannot serve tester: Codex is not eligible as a
+tester (owner, 2026-11-16)
+```
+
+Codex cannot start as a tester under `config/codex-tester.sb`: since a recent
+release it must create `$CODEX_HOME/tmp/arg0` at start, and the profile
+denies that write (measured 2026-11-05, plan 0207's review). Allowing the
+write would be unsafe, because the owner's unconfined codex runs programs
+from that directory, and moving the directory needs a codex control that may
+not exist. Plans 0207 and 0239, which tried to fix the profile instead, are
+abandoned. `config/codex-tester.sb` and `bin/fleet-lane`'s `sub-codex` lane
+adapter stay in the tree — they record measured confinement work — but a
+refused seat never reaches them. Codex keeps every other seat it holds today:
+it still reviews (`REVIEW_HARNESSES`, above) and implements
+(`writer_argv`, below).
 
 **Setting a `tester` row changes nothing about what runs**, and not because of
 a bug: **nothing dispatches a test lane today.** ADR-0006 §1's flag has no
@@ -534,13 +573,20 @@ the table is rebuilt from the ledger like `repo_model`. Clearing a setting write
 
 **Inheritance**, first hit wins: the repo's own row, then the `default` row for
 that position and ordinal, then the harness default (`repo` for a `claude`
-runner, `change` for every other harness). With no rows every seat resolves to
-what `dispatch-review.py` grants today.
+runner, and now for `codex` and `muse` too; `change` for every other harness).
+Since plan 0182 an unset codex or muse seat resolves to `repo`; an explicit
+`change` row is kept and still withholds tools.
 
 **Two ceilings**, which no row can lift:
 
-- A runner whose harness is not `claude` reviews without tools (talos plan 0033;
-  an epeius reviewer gets the prompt only), so it resolves to `change`.
+- A runner whose harness has no measured repository reader resolves to `change`.
+  Measured today: `claude`, `codex`, `muse` (talos plan 0040, evidence in
+  operator/talos `reviewer-facts/repo-access-evidence.json`, commits `ed8f274`
+  codex and `5b13bfb` muse, wrapper under `reviewer-uid/`). `antigravity` has no
+  evidence entry yet and an epeius reviewer gets the prompt only; both are refused
+  with the reason in `access show`. A setting is not proof of an installation:
+  talos checks the root-owned wrapper, profile, broker and payload digests on
+  every spawn and refuses on a stale host rather than falling back to diff-only.
 - `lane_reviewer` (talos plan 0028) and `style_reviewer` (talos plan 0031) always
   resolve to `change`. A lane PR carries vendor-written tests nobody has read, and a
   style review reads only its evidence folder. talos enforces both whatever it is told.
@@ -592,13 +638,123 @@ model the catalog lists in more than one of the four groups — a model's tier
 must be unambiguous. `tier_of_runner(runner)` is exported for plans 0235 and
 0237 to call, so the classification is read once.
 
+**A `follows` runner whose own version the catalog has not met yet (plan
+0262 D2)** is walked back through `fleet-families previous`, at most five
+steps, to its nearest catalogued predecessor, and listed under THAT
+predecessor's tier rather than `unclassified`. Its `runners` entry carries
+`"as"` instead of being a bare name:
+
+```
+$ fleet-models tiers
+complex: claude-fable-5-1 (sub-fable (as claude-fable-5-1; not in the catalog))
+...
+unclassified: local-qwen (qwen3.6:35b-a3b-q8_0)
+```
+
+(a live example once `fable` is bridged past `claude-fable-5-1`; with no
+bridge, `sub-fable` prints as a bare name, unchanged). `--json`'s matching
+entry is `{"runner": "sub-fable", "as": "claude-fable-5-1"}`. No catalogued
+predecessor found: unchanged, member of every deny group and
+`unclassified`. A runner that declares no `follows` is never walked.
+
 **Refreshing the vendored copy** is a cross-repository, reviewed change, never
 a hand-edit: `operator/modeltiers`'s `bin/vendor-catalog <this checkout>`
 writes both `config/model-catalog.json` and `config/model-catalog.pin.json`
 from that repository's `catalog.json` at `HEAD`, pinned by commit and sha256;
 commit the two files as they come out and cite the commit vendored from. This
-vendored at operator/modeltiers commit `208d0916e8a37c486a71f656d2e0d1885c448329`
-(PR #12, "claude-sonnet-5 and the Codex gpt-5.6 ids join their classes").
+vendored at operator/modeltiers commit `a8c200c25bd2477e4cd1d319d903a56a049c2970`
+(PR #16, "gpt-6.2-sol joins the catalog and class-general"; it also brings in
+#15's `claude-fable-5-2`, which had not been vendored).
 
 **This plan changes no seat, runner or routing.** It only makes the tiers
 readable; plans 0235-0237 act on them, each with its own review.
+
+## An Auto value (`auto-<tier>`, plan 0237)
+
+`auto-complex`, `auto-general`, `auto-focused` and `auto-light` name a tier
+instead of a runner, optionally with a preferred member
+(`auto-complex:sub-fable`). `get` shows the stored value, and `get --resolve`
+shows what it would resolve to now without launching anything. **`set`
+accepts all four at `implementer`, `plan_reviewer`, `code_reviewer`,
+`style_reviewer` and `lane_reviewer` (plan 0264 wired all five); every other
+position still refuses it.** See `docs/auto-model-tiers.md`.
+
+## A seat offers only the runners its type can start and the policy allows
+(`fleet-models choices`, plan 0247)
+
+Replaces plan 0235 (eunomia#1542), which went four review rounds on a seat
+floor and a set-time adapter check before the owner settled a simpler model
+(owner, 2026-11-17/18): a seat has a **type** — what its own program lets the
+model do — and whether a tool can be started for a type is a fact about the
+tool, checked once per tool rather than once per model per position:
+
+| type | positions |
+|---|---|
+| `write` | `implementer` |
+| `read` | `plan_reviewer`, `code_reviewer`, `style_reviewer`, `lane_reviewer`, `mediator`, `followup_triage` |
+| `docs` | `tester` |
+| (none) | `impl_supervisor`, `test_supervisor` — nothing starts them today |
+
+`fleet-models choices <repo> <position> [--ordinal N] [--json]` prints the
+seat's type, its default tier (below), the stored runner, and one row per
+`RUNNERS` entry: `runner`, `model`, `harness`, `tier`, `offered`, and, when
+not offered, `reason: {"kind", "text"}`. A runner is not offered for one of
+two reasons:
+
+- **`type`** — the program that would start this seat could not start this
+  runner at all. Read from that program's own table, never a second copy
+  kept here (ADR-0026 §4): `validate_runner` (no repository) for
+  `implementer` and every reviewer position — the same check `set`/
+  `resolve` already make; membership in `bin/fleet-lane`'s adapter table at
+  `tester`; membership in `bin/fleet-triage`'s `ADAPTERS` at `mediator`/
+  `followup_triage`.
+- **`policy`** — a deny rule in `config/model-policy.json` refuses it here.
+  `type` wins when both apply.
+
+**Tiers are a convention, never a rule.** `SEAT_DEFAULT_TIER` names
+`focused` for `implementer`, `complex` for ordinal 1 of `plan_reviewer`/
+`code_reviewer`, `general` for every other seat — read only for `choices`'
+own `default` list (the offered runners of that tier, catalog order) and
+for `reseat`'s replacement, below. Nothing here refuses a runner, or even
+remarks on one, for being outside its seat's tier (owner, 2026-11-18:
+"pr1 being complex should be a convention not a hard rule").
+
+**Nothing here changes what `set`, `resolve` or `validate_runner` accept or
+refuse.** A runner `choices` marks not-offered can still be `set` and still
+resolve, exactly as before plan 0247 — `choices` is a second, read-only
+opinion about what a picker should show, not a third gate.
+
+## A policy change previews its own effect before it merges (plan 0247)
+
+A pull request on this repository that changes `config/model-policy.json`
+gets one comment from `fleet-watch`, once per cycle, naming every seat
+merging it would change: `fleet-models policy preview --candidate PATH
+[--json]` compares `choices`' offered set, across `'default'` and every
+`config/repos.conf` repository, under the shipped file and under `PATH`.
+A seat whose stored runner is dropped moves to the first still-offered
+runner of its own default tier (`outcome: "moves"`, `to`), or is `blocked`
+when that tier has nothing left either — the comment's first line is then
+`Do not merge: N seats would have no model. Set each to an allowed runner,
+or withdraw the rule.` A seat that only loses OTHER runners is `narrowed`;
+one that gains any is `widened`. The comment never blocks the merge itself
+— only branch protection can, and a required status for it is a forge
+change outside this plan's lease — so a merged policy with a `blocked` row
+leaves that seat refused and paged, exactly the state the comment warned
+of.
+
+**After the merge**, `fleet-watch` calls `fleet-models policy reseat` once
+the shipped file's own content has changed: every seat the policy now
+denies moves to the runner the LAST COMMENT for that exact content already
+announced for it — never a live recomputation that might disagree with
+what the owner actually saw and merged. A seat `reseat` cannot move
+(`blocked`, or a disagreement with that comment, `mismatch`) is left alone
+and paged once, `Seat has no model the policy allows`. `reseat` never
+widens a seat, never raises or lowers a tier, and never moves one for a
+reason other than the shipped policy denying its stored runner.
+
+**Still not here:** a deny rule — `tests/lane/test_0155_model_policy.py`
+pins the shipped file's deny list empty, and a source pull request may not
+touch `tests/lane/**`; the first real rule needs that test changed by the
+test lane first. Also not here: operator/lynceus reading `choices` for its
+own model picker, and the seat-minimum plan 0237 still describes against
+plan 0235's retired design — both named as follow-ups, neither built.

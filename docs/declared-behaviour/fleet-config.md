@@ -9,6 +9,23 @@ shared database, with every change also appended as a durable event so the
 setting can be rebuilt from the event ledger alone if the database is
 lost. Subcommands: `get`, `set`, `list`.
 
+`review_slots` (plan 0320, ADR-0038) is how many reviews may run at once in
+each vendor account's pool, queue and mopsus together. Its value is a
+comma-separated `<pool>=<n>` string over the pools `claude`, `codex`, `gemini`
+and `muse` (`n` an integer 1 to 12; no bool, float, sign or repeat; an unknown
+pool such as `openai` is refused by name, and `0` is refused because pausing an
+account is its gate's job), printed canonically with every pool in that order:
+a pool not given is 3, so the default is `claude=3,codex=3,gemini=3,muse=3`.
+`set review_slots codex=5` lays the pools it names over the stored value, so it
+changes codex alone and leaves the others as they were; the read-and-write
+happens in one write transaction, so two concurrent sets of different pools both
+survive. It has no environment variable: a tunable is a setting changed in
+Lynceus (plan 0067), or with `fleet-config set` until that ships.
+
+`credits_intakebot_job_usd` and `credits_intakebot_monthly_usd` have a built-in value
+and no environment variable (plan 0270): only `fleet-config set` changes them,
+so the intakebot worker's own environment cannot raise its caps.
+
 A second, closed set of settings is repo-scoped (`review_bar`, `autonomy`,
 `intakebot_filing`, `main_tests_contexts`): `get`, `set` and `unset` each take
 `--repo <owner/repo|default>`, resolved as the repository's own row, else
@@ -56,7 +73,10 @@ each key means and its full validation.
 - Event emitted on every value-changing `set`: `fleet-setting-changed`,
   appended before the database transaction commits. `detail` carries
   exactly the key and its old and new value — a repo-scoped change adds
-  `repo`, a subscription-scoped change adds `subscription`; documented as
+  `repo`, a subscription-scoped change adds `subscription`, a host-scoped
+  change (plan 0286: `host_setting` and `host_setting_change`, written by
+  `set_host_value`/`unset_host_value` and called only by `fleet-hosts`;
+  there is no host verb on this CLI) adds `host`; documented as
   never to carry a credential.
 - Stdout: `get` prints the key, its value, source, and last-changed time
   (or the same as JSON). A key with neither an environment fallback nor a

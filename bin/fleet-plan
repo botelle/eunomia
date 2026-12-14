@@ -1495,7 +1495,7 @@ def _svg(data: dict) -> str:
 
 # plan 0226: defined OUTSIDE the ledger span (below) on purpose —
 # `fleet-watch._stuck_form`'s own word for a merged work PR, read here only
-# to find the "Left to do" sentence, must never spell the literal this
+# to find the partial-hold event, must never spell the literal this
 # span's own `test_no_column_or_string_in_the_ledger_asserts_built_or_not`
 # bans: the ledger reports provenance, never a verdict on whether a plan
 # was built.
@@ -1872,9 +1872,10 @@ STAGE_NAMES = ("submitted", "approved", "test", "implementation", "ci", "review"
 # dependency: nothing here imports intakebot.
 INTAKEBOT_MARKER = "Filed by intakebot from an accepted business plan"
 
-# bin/fleet-meet's MEET_TIMEOUT_SECONDS, near line 86 — a constant there, cited
-# by number rather than imported, the same way plan 0196 D2 names it.
-_TEST_LANE_BUDGET_SECONDS = 900
+# The `lane_run` attempt the test stage times is bounded by bin/fleet-lane's
+# SPAWN_TIMEOUT_SECONDS (1800), not by bin/fleet-meet's MEET_TIMEOUT_SECONDS
+# (plan 0278 D9). A test asserts the two are equal.
+_TEST_LANE_BUDGET_SECONDS = 1800
 
 _NO_TOKENS = {"input": None, "output": None, "cache_read": None, "source": "not recorded"}
 
@@ -3358,7 +3359,10 @@ def _waits_on(pid: str, fm: dict, row: dict, runs: list, sources: dict, repo: st
         newest_event = events[-1] if events else None
         if newest_event is not None and newest_event.get("form") == _HOLD_EVENT_MERGED_FORM \
                 and newest_event.get("reason") == "partial":
-            detail += f" Left to do: {newest_event.get('detail')}"
+            # A fixed sentence, never the event's text: Lynceus publishes `detail`
+            # and the Remainder line restates the technical plan (plan 0271 D4).
+            detail += (f" PR #{settled_pr['number']} records that part of the "
+                       "plan was left undone.")
         return result("not_closed", "merged", settled_pr.get("merged_at"), detail,
                       settled_pr["number"])
 

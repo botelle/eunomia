@@ -38,7 +38,7 @@ def test_fresh_db_gets_every_owner_table(tmp_path):
     db = tmp_path / "fleet.db"
     r = _run(BIN / "fleet-db-migrate", db)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("ok fleet-") == 7   # plan 0241 adds fleet-followups
+    assert r.stdout.count("ok fleet-") == 8   # plan 0261 adds fleet-families
     assert "lane_run" in _names(db)
     assert {"fleet_setting", "repo_setting", "repo_setting_change", "repo_model",
             "repo_model_change", "review", "model_price"} <= _names(db)

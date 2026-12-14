@@ -14,10 +14,11 @@ import pytest
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
 
-CODEX_VARIANTS = (("sub-codex-sol", "gpt-5.6-sol"),
+CODEX_VARIANTS = (("sub-codex-sol", "gpt-6.2-sol"),
                   ("sub-codex-terra", "gpt-5.6-terra"),
-                  ("sub-codex-luna", "gpt-5.6-luna"))
-ANTIGRAVITY_VARIANTS = (("sub-antigravity-flash", "gemini-3.8-flash-high"),)
+                  ("sub-codex-luna", "gpt-5.6-luna"),
+                  ("sub-codex-astra", "gpt-6.3-astra"))
+ANTIGRAVITY_VARIANTS = (("sub-antigravity-flash", "gemini-4-carbon-high"),)
 ALL_VARIANTS = CODEX_VARIANTS + ANTIGRAVITY_VARIANTS
 
 
@@ -59,6 +60,7 @@ def test_the_runner_exists_and_pins_the_exact_id(orch, name, model):
     ("sub-codex-sol", "openai", "codex"),
     ("sub-codex-terra", "openai", "codex"),
     ("sub-codex-luna", "openai", "codex"),
+    ("sub-codex-astra", "openai", "codex"),
     ("sub-antigravity-flash", "google", "antigravity"),
     ("sub-haiku", "claude", "claude"),
 ])
@@ -75,7 +77,8 @@ def test_validate_runner_passes_at_every_position(fm, name, position):
     fm.validate_runner(name, position)
 
 
-@pytest.mark.parametrize("name", ["sub-codex-sol", "sub-codex-terra", "sub-codex-luna"])
+@pytest.mark.parametrize("name", ["sub-codex-sol", "sub-codex-terra", "sub-codex-luna",
+                                  "sub-codex-astra"])
 def test_codex_variants_spend_the_codex_account(orch, name):
     r = orch.RUNNERS[name]
     assert orch._VENDOR_ACCOUNT[r.family] == "codex"
@@ -136,17 +139,26 @@ def test_sub_antigravity_is_a_literal_copy_of_todays_runner(orch):
     assert r.argv == (
         orch.ANTIGRAVITY_BIN, "--print=", "--input-format", "stream-json",
         "--output-format", "stream-json", "--mode", "plan", "--sandbox",
-        "--json-schema", "<schema>", "--model", "gemini-4-argon-high",
+        "--json-schema", "<schema>", "--model", "gemini-4-neon-high",
     )
     assert r.writer_argv == (
         orch.ANTIGRAVITY_BIN, "--print=", "--input-format", "stream-json",
         "--output-format", "stream-json", "--mode", "accept-edits",
-        "--sandbox", "--disable-slash-commands", "--model", "gemini-4-argon-high",
+        "--sandbox", "--disable-slash-commands", "--model", "gemini-4-neon-high",
     )
     assert (r.local, r.needs, r.extra_env, r.unwired, r.family, r.model,
            r.provenance, r.settings_must_not_grant) == (
-        False, "local_cli", (), "", "google", "gemini-4-argon-high",
+        False, "local_cli", (), "", "google", "gemini-4-neon-high",
         "us-hosted", ("~/.gemini/antigravity-cli/settings.json",))
+
+
+def test_only_sub_haiku_among_these_follows_a_claude_family(orch):
+    # Plan 0262: `follows` is for the seven Claude seats in bin/orchestrator's
+    # own table; none of this plan's catalog variants (Codex, antigravity) is
+    # one, and `_model_variant`/`_claude_argv` do not add it.
+    for name, _ in CODEX_VARIANTS + ANTIGRAVITY_VARIANTS:
+        assert orch.RUNNERS[name].follows == ""
+    assert orch.RUNNERS["sub-haiku"].follows == "haiku"
 
 
 def test_flash_still_declares_settings_must_not_grant(orch):
@@ -154,9 +166,12 @@ def test_flash_still_declares_settings_must_not_grant(orch):
         "~/.gemini/antigravity-cli/settings.json",)
 
 
-def test_an_argon_seat_spends_gemini_and_argons_own_limit(orch):
+def test_a_neon_seat_spends_gemini_alone(orch):
+    # antigravity 1.5.20 dropped the argon ids (2026-11-30); `_MODEL_ACCOUNT`
+    # still names argon, so the neon seat that replaced it spends no
+    # model-own limit until a meter reading says neon has one.
     assert orch.runner_accounts(orch.RUNNERS["sub-antigravity"], "operator/x",
-                                "lane_reviewer") == ["gemini", "gemini-argon"]
+                                "lane_reviewer") == ["gemini"]
     assert orch.runner_accounts(orch.RUNNERS["sub-antigravity-flash"], "operator/x",
                                 "lane_reviewer") == ["gemini"]
     assert orch.runner_accounts(orch.RUNNERS["sub-codex-luna"], "operator/x") == ["codex"]

@@ -186,19 +186,30 @@ class _Plans:
 class _MergeCommitForge(_Plans):
     """Main as a merge-commit merge leaves it: the path log names the branch
     commit B, whose own /pull is empty; only the merge commit M has a PR."""
+    M = "d" * 40
+
     def list_commits(self, repo, sha=None, path=None, page=1, limit=50):
         if path:
             return 200, [{"sha": "b" * 40}]
+        if sha == self.M:
+            return 200, [{"sha": self.M, "parents": [{"sha": "0" * 40},
+                                                     {"sha": "b" * 40}]}]
         if page > 1:
             return 200, []
         return 200, [
-            {"sha": "m" * 40, "parents": [{"sha": "0" * 40}, {"sha": "b" * 40}]},
+            {"sha": self.M, "parents": [{"sha": "0" * 40}, {"sha": "b" * 40}]},
             {"sha": "b" * 40, "parents": [{"sha": "0" * 40}]},
             {"sha": "0" * 40, "parents": []},
         ]
 
+    def compare_commits(self, repo, base, head):
+        return 200, {"total_commits": 1 if base == "0" * 40 else 0}
+
     def get_commit_pull(self, repo, sha):
-        return (200, self.pull) if sha == "m" * 40 else (404, None)
+        if sha != self.M:
+            return 404, None
+        return 200, dict(self.pull, merge_commit_sha=self.M,
+                         base={"ref": "main"})
 
 
 def test_a_merge_commit_merge_resolves_through_the_merge_commit(mod, monkeypatch):

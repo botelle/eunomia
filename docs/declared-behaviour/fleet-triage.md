@@ -29,12 +29,24 @@ paged once (a lane that never ran gets this last one, with no test of its own
 to show). A lane whose own tests all passed gets no disposition at all —
 `docs/meeting-triage.md`, "What happens to the lane".
 
+When the triager's own output does not parse, or does not validate against
+`config/meeting-triage.schema.json`, it is spawned once more in the same run,
+with the identical prompt and directory (plan 0229 D3) — never for a timeout
+or a usage-limit/exit-error, which a second identical spawn would not fix.
+`triage.json` records `attempts` (1 or 2); only a second parse-or-schema
+failure still takes the exit-3 path. On that path, and for any lane whose
+disposition is `undetermined` for any other reason, a lane's own line is
+also upserted onto a SEPARATE issue, `Lane-undetermined-for: <plan>`, one
+line per `(lane, findings digest)` — never the `Lane-defects-for:` issue
+below, whose body is rebuilt from scratch each run and would misread "could
+not be triaged" as "was a defect".
+
 **Exit codes.**
 - `0`: the comment was posted, was already posted for this findings digest, every
   test passed or no test ran for this meeting (nothing to triage either way), or
   a dry run or `--no-post` completed.
 - `1`: refused — findings missing, invalid or for another plan or sha, a zone that
-  is not `public`, no `mediator`, a runner outside the adapter table, a token
+  is not `public`, an `origin/main` tag or branch in the store, no `mediator`, a runner outside the adapter table, a token
   helper that did not run or printed no token (the reason names the variable
   and the helper's path, never what it printed), a thread that could not be
   read in full, a comment that failed the assert-before-post, or a post that
@@ -124,6 +136,15 @@ to show). A lane whose own tests all passed gets no disposition at all —
 - A run log under the fleet work area. No database table and no event — plan
   0176 left `lane-closed`/`lane-kept` event-type registration (`bin/fleet-emit`,
   `bin/fleet-events`) as a follow-up, because the event set needs a SPEC PR.
+- One issue per `(repo, plan)`, marked `Lane-undetermined-for: <plan>`, for
+  any lane an exit-3 run or an ordinary `undetermined` disposition leaves
+  undecided (plan 0229 D3) — created or edited, upserting one line per
+  `(lane, findings digest)`, never rebuilt; its own body and marker, never
+  shared with `Lane-defects-for:` above. This write is its own disposition
+  step, gated on `d["pending"]` like every other, and retried on every run
+  for as long as it keeps failing — never abandoned once the one-time
+  "lane(s) undetermined" page for this digest has already fired, since
+  that page and this write are tracked separately.
 
 **Shape.** The comment lists the plan, the implementation sha, each lane pull
 request with its head and prompt hash, and the triager's runner and reported
@@ -133,3 +154,7 @@ triaged. Classes are `implementation-defect`, `spec-or-contract-defect`,
 `test-harness-gap`, `skip-needs-contract` and `undetermined`. A verified citation
 proves the cited text exists, not that the class is right.
 
+**Plan 0278 (prompt).** The prompt names the declared-behaviour document the
+implementation worktree has: `docs/declared-behaviour/` when that directory
+exists, `docs/declared-behaviour.md` when only the file does, and says there is
+none otherwise.

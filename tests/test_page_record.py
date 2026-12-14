@@ -184,7 +184,7 @@ def test_record_page_raising_does_not_fail_the_page(tmp_path):
 def test_a_fleet_orphans_page_names_fleet_orphans(tmp_path):
     fd = tmp_path / "fleet"
     mod = _load_fleet_orphans(fd)
-    assert mod._notify("fleet-orphans: orphan", "operator/x branch sha") is True
+    assert mod._notify("Watcher blind", "operator/x branch sha") is True
     rows = _rows(fd)
     assert rows[0]["unit"] == "fleet-orphans"
     assert rows[0]["delivered"] is False
@@ -244,3 +244,112 @@ def test_leak_watch_record_page_raising_does_not_fail_the_alert(tmp_path):
     finally:
         mod.importlib.machinery.SourceFileLoader = orig_loader
     assert not (fd / "pages.jsonl").exists()
+
+
+# --- angelia first, in the two pagers that used to speak ntfy only -----------
+#
+# 2026-11: bin/fleet-orphans and bin/fleet-leak-watch each carried their own
+# ntfy-only sender, so putting FLEET_ANGELIA_* on their units changed nothing.
+# And when ntfy rescued a page angelia had failed, the record said nothing
+# about angelia, which hid a week-long angelia outage.
+
+class _Resp:
+    def read(self):
+        return b""
+
+
+def test_fleet_orphans_pages_through_angelia_first(tmp_path, monkeypatch):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_orphans(fd, FLEET_ANGELIA_URL="http://a",
+                              FLEET_NTFY_URL="http://n/topic")
+    sent, posted = [], []
+    mod.orch.send_angelia = lambda t, b: (sent.append((t, b)), (True, "sent=1"))[1]
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout=0: (posted.append(1), _Resp())[1])
+    assert mod._notify("Watcher blind", "operator/x branch sha") is True
+    assert sent == [("Watcher blind", "operator/x branch sha")]
+    assert posted == []                        # ntfy is the fallback only
+    rows = _rows(fd)
+    assert rows[0]["delivered"] is True and rows[0]["detail"] == "angelia sent=1"
+
+
+def test_fleet_orphans_keeps_why_angelia_failed_when_ntfy_rescues(tmp_path, monkeypatch):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_orphans(fd, FLEET_ANGELIA_URL="http://a",
+                              FLEET_NTFY_URL="http://n/topic")
+    mod.orch.send_angelia = lambda t, b: (False, "timeout")
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout=0: _Resp())
+    assert mod._notify("t", "b") is True
+    rows = _rows(fd)
+    assert rows[0]["delivered"] is True
+    assert rows[0]["detail"] == "ntfy after angelia: timeout"
+
+
+def test_fleet_orphans_angelia_alone_failing_is_a_failed_page(tmp_path):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_orphans(fd, FLEET_ANGELIA_URL="http://a")
+    mod.orch.send_angelia = lambda t, b: (False, "timeout")
+    assert mod._notify("t", "b") is False
+    rows = _rows(fd)
+    assert rows[0]["delivered"] is False and rows[0]["detail"] == "angelia: timeout"
+
+
+def test_leak_watch_pages_through_angelia_first(tmp_path, monkeypatch):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_leak_watch(fd, FLEET_ANGELIA_URL="http://a",
+                                 FLEET_NTFY_URL="http://n/topic")
+    sent, posted = [], []
+    mod._send_angelia = lambda t, m: (sent.append((t, m)), (True, "sent=2"))[1]
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout=0: (posted.append(1), _Resp())[1])
+    assert mod._notify("T", "the message", "the record body") is True
+    assert sent == [("T", "the message")] and posted == []
+    rows = _rows(fd)
+    assert rows[0]["delivered"] is True and rows[0]["detail"] == "angelia sent=2"
+    assert rows[0]["body"] == "the record body"   # never the prose message
+
+
+def test_leak_watch_with_only_angelia_configured_is_not_no_channel(tmp_path):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_leak_watch(fd, FLEET_ANGELIA_URL="http://a")
+    mod._send_angelia = lambda t, m: (False, "HTTP 401")
+    assert mod._notify("T", "m", "rb") is False
+    assert _rows(fd)[0]["detail"] == "angelia: HTTP 401"
+
+
+def test_leak_watch_keeps_why_angelia_failed_when_ntfy_rescues(tmp_path, monkeypatch):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_leak_watch(fd, FLEET_ANGELIA_URL="http://a",
+                                 FLEET_NTFY_URL="http://n/topic")
+    mod._send_angelia = lambda t, m: (False, "timeout")
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout=0: _Resp())
+    assert mod._notify("T", "m", "rb") is True
+    assert _rows(fd)[0]["detail"] == "ntfy after angelia: timeout"
+
+
+def test_fleet_watch_keeps_why_angelia_failed_when_ntfy_rescues(tmp_path, monkeypatch):
+    fd = tmp_path / "fleet"
+    mod = _load_fleet_watch(fd, FLEET_ANGELIA_URL="http://a",
+                            FLEET_NTFY_URL="http://n/topic")
+    mod._orchestrator_module = lambda: type(
+        "O", (), {"send_angelia": staticmethod(lambda t, b: (False, "timeout")),
+                  "record_page": staticmethod(_real_record(fd))})
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout=0: _Resp())
+    assert mod.notify("t", "b") is True
+    rows = _rows(fd)
+    assert rows[0]["delivered"] is True
+    assert rows[0]["detail"] == "ntfy after angelia: timeout"
+
+
+def _real_record(fd):
+    def record(title, body, delivered, detail="", extra=None):
+        row = {"title": title, "body": body, "delivered": delivered,
+               "detail": detail}
+        row.update(extra or {})
+        Path(fd).mkdir(parents=True, exist_ok=True)
+        with open(Path(fd) / "pages.jsonl", "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+    return record

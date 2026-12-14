@@ -135,6 +135,16 @@ ships `FLEET_NTFY_URL` empty and it is still empty — `unfilled`, information,
 not drift. Drift asks "is this the file we shipped"; the alert-path columns
 ask "can this unit page anyone". Neither answers the other.
 
+## An owner command run at a terminal has no unit, and no row here
+
+`fleet-families bridge` and `fleet-credits on` (and the rest of each
+program's owner-only commands) run at a terminal, by hand — they have no
+launchd unit and so no row in this report. Since plan 0265, each borrows
+`org.eunomia.fleet-watch`'s own installed channel (`bin/ownerchannel.py`)
+before it pages, rather than configuring one of its own. So that unit's
+`angelia` and `ntfy` columns answer, for those commands too, the question
+"can this page anyone" — there is no second row to add.
+
 ## No secret VALUE, ever — only key names and states
 
 The report prints key **names** (`FLEET_NTFY_URL`, `FLEET_ANGELIA_URL`, an

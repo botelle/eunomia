@@ -258,7 +258,12 @@ FOCUSED = "sub-sonnet"    # claude-sonnet-5-5 -> class-focused
 LIGHT = "sub-haiku"       # claude-haiku-5-5  -> class-light
 
 
-def test_runner_model_ids_match_catalog_classes():
+def test_runner_model_ids_match_catalog_classes(tmp_path, monkeypatch):
+    # Plan 0262: isolate FLEET_DB before `orchestrator` loads — `sub-fable`
+    # now follows the `fable` family, and this fleet's own owner has it
+    # bridged on the real `fleet.db` (measured 2026-12-02: `claude-fable-5-2`,
+    # not the `claude-fable-5-1` seed this table is written against).
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
     fm = _load(ROOT / "bin" / "fleet-models", "fm_class_check")
     orch = _load(ROOT / "bin" / "orchestrator", "orch_class_check")
     cat = fm.load_catalog()
@@ -267,6 +272,32 @@ def test_runner_model_ids_match_catalog_classes():
     for name, cls in want.items():
         model = orch.RUNNERS[name].model
         assert model in fm._catalog_members(cat, cls), (name, model, cls)
+
+
+def test_a_deny_rule_still_binds_a_follower_judged_as_its_predecessor(tmp_path, monkeypatch):
+    """Plan 0262 D2: `sub-fable` bridged past the catalog is judged as the
+    predecessor `claude-fable-5-1` it replaced, so a deny rule naming
+    `class-complex` (which carries that predecessor) still binds it — the
+    rule a bare `claude-fable-5-1` id would have bound keeps binding."""
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
+    fam = _load(ROOT / "bin" / "fleet-families", "fam_mp_follow")
+    con = fam.connect_db(str(tmp_path / "fleet.db"))
+    fam._write_family(con, "fable", "claude-fable-5-1", "2.1.301",
+                      "/usr/bin/claude", None, None, "cli", 0.0)
+    fam._write_family(con, "fable", "claude-fable-5-2", "2.1.301",
+                      "/usr/bin/claude", None, None, "cli", 1.0)
+    con.commit()
+    con.close()
+    orch = _load(ROOT / "bin" / "orchestrator", "orch_mp_follow")
+    fm = _load(ROOT / "bin" / "fleet-models", "fm_mp_follow")
+    r = orch.RUNNERS["sub-fable"]
+    assert r.model == "claude-fable-5-2"
+    pol = {"v": 2, "repo_groups": {"r": {"repos": ["operator/x"]}},
+          "deny": [{"models": "class-complex", "repos": "r",
+                   "positions": ["implementer"], "covers": "change", "why": "x"}]}
+    rules = fm.matching_rules("sub-fable", "implementer", "operator/x",
+                              runner=r, pol=pol, cat=fm.load_catalog())
+    assert len(rules) == 1
 
 
 def path_scoped_policy(repo="operator/l", deny_pos=("*",), covers="read", why="x"):

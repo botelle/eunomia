@@ -288,6 +288,40 @@ def test_respawn_with_other_text_stays_an_instruction(tmp_path):
         assert mod.pending_control_comments([_instr(10, body)]) == []
 
 
+@pytest.mark.parametrize("body", ["reland", "Reland" + MINOS_SIG, "`reland`"])
+def test_a_bare_reland_is_acked_once_and_runs_nothing(tmp_path, body):
+    mod = _load(tmp_path, EUNOMIA_STEWARD_POLL="5")
+    thread = [_instr(10, body)]
+    assert mod.pending_instructions(thread) == []
+    assert [c["id"] for c in mod.pending_reland_comments(thread)] == [10]
+    forge = FakeForge(thread)
+    ran, released = [], []
+    _steward(mod, forge, ran, released)
+    assert ran == []
+    assert len(forge.posted) == 1
+    assert "Ack: #10" in forge.posted[0]
+    assert "fleet-rebase" in forge.posted[0] and "not an instruction" in forge.posted[0]
+    done = thread + [_ack(20, 10)]
+    assert mod.pending_instructions(done) == []
+    assert mod.pending_reland_comments(done) == []
+
+
+def test_reland_with_other_text_stays_an_instruction(tmp_path):
+    mod = _load(tmp_path)
+    for body in ("reland\nand fix the flaky test",
+                 "reland" + MINOS_SIG + "\nand fix the flaky test"):
+        pend = mod.pending_instructions([_instr(10, body)])
+        assert [c["body"] for c in pend] == [body]
+        assert mod.pending_reland_comments([_instr(10, body)]) == []
+
+
+def test_respawn_is_not_a_reland_and_reland_is_not_respawn(tmp_path):
+    mod = _load(tmp_path)
+    assert mod.lib.is_control_comment("reland") is False
+    assert mod.lib.is_reland_control_comment("respawn") is False
+    assert mod.pending_reland_comments([_instr(10, "respawn")]) == []
+
+
 def test_a_foreign_respawn_is_unchanged(tmp_path):
     mod = _load(tmp_path)
     c = _c(10, STRANGER, "respawn")
@@ -359,11 +393,45 @@ def test_the_frozen_ack_shows_the_comment_to_post(tmp_path):
     assert "only permits a push" in note
 
 
-def test_the_frozen_ack_truncates_a_long_instruction(tmp_path):
+def test_the_frozen_ack_echoes_a_long_instruction_whole(tmp_path):
     mod = _load(tmp_path)
     note = _frozen(mod, "x" * 500)
-    assert "unfreeze\n" + "x" * 200 + "\u2026\n```" in note
-    assert "x" * 201 not in note
+    assert "unfreeze\n" + "x" * 500 + "\n```" in note
+    assert "\u2026" not in note
+
+
+SECRET_PAT = "ghp_" + "a1B2c3D4" * 5          # a shape FINDINGS matches
+
+
+@pytest.mark.parametrize("text", [
+    "zebra " + "y" * 200 + " token " + "0123456789abcdef" * 2 + "01234567",
+    "walrus " + SECRET_PAT + " for the push",
+])
+def test_a_secret_shaped_instruction_is_never_echoed(tmp_path, text):
+    mod = _load(tmp_path)
+    note = _frozen(mod, text)
+    assert "zebra" not in note and "walrus" not in note and "y" * 20 not in note
+    assert "0123456789abcdef" not in note and SECRET_PAT not in note
+    assert "not echoed" in note
+    assert "`unfreeze`" in note and "followed by the change" in note
+    assert "```" not in note
+    assert "`Follows: #7`" in note
+
+
+def test_a_withheld_frozen_note_names_the_shape(tmp_path):
+    mod = _load(tmp_path)
+    assert "`long-hex`" in _frozen(mod, "a" * 40)
+
+
+def test_the_posted_frozen_comment_has_no_40_hex_run(tmp_path):
+    import re
+    mod = _load(tmp_path, EUNOMIA_STEWARD_POLL="5")
+    forge = FakeForge([])
+    mod._forge = lambda: (_ff(), forge)
+    text = "pin to " + "ab" * 20 + " please"
+    mod.post_comment(
+        "operator/x", 7, mod.frozen_note("approved", "br", "fb", 7, text), forge, _ff())
+    assert forge.posted and not re.search(r"[0-9a-f]{40}", forge.posted[0])
 
 
 def test_the_frozen_ack_fence_survives_backticks_in_the_text(tmp_path):
@@ -376,7 +444,67 @@ def test_a_bare_grant_ack_explains_itself(tmp_path):
     mod = _load(tmp_path)
     note = mod.bare_grant_note("br")
     assert note.startswith("`unfreeze` accepted.")
-    assert ("This grants a push but names no change. To have me do something on "
-            "the approved branch, post `unfreeze` and the change together, for "
-            "example `unfreeze` then `rebase onto main and resolve the conflicts`."
+    assert "This grants a push but names no change." in note
+    assert ("```\nunfreeze\nrebase onto main and resolve the conflicts\n```"
             ) in note
+    assert "`unfreeze` then" not in note
+
+
+def _frozen_steward(mod, forge):
+    """A steward cycle where the PR is approved, so an instruction is frozen."""
+    mod.approval_stands = lambda *a, **k: (True, "approved by operator")
+    mod.head_sha = lambda *a, **k: HEAD
+    mod.lease_branch = lambda lid: "br"
+    mod.branch_from = lambda *a, **k: None
+    ran, released = [], []
+    mod._forge = lambda: (_ff(), forge)
+    mod.release_lease = lambda lid: (released.append(lid), (True, ""))[1]
+
+    class S:
+        timed_out = False
+        exit_code = 0
+        transcript = None
+    mod.run_implementer = lambda *a, **k: (ran.append(a), S())[1]
+    mod.post_comment = lambda r, p, b, f=None, m=None: (
+        forge.posted.append(b), forge.comments.append(
+            _c(500 + len(forge.posted), BOT, b, "implbot")), True)[2]
+    try:
+        mod.steward("operator/x", "0001-a", "plans/p.md", "PLAN", 7, "br",
+                    Path("/tmp"), None, None, "lease-1", max_cycles=1)
+    except Exception:
+        pass
+    return ran
+
+
+def test_unfreeze_with_a_minos_signature_is_a_bare_grant(tmp_path):
+    mod = _load(tmp_path, EUNOMIA_STEWARD_POLL="5")
+    forge = FakeForge([_instr(10, "unfreeze" + MINOS_SIG)])
+    ran = _frozen_steward(mod, forge)
+    assert ran == []
+    assert len(forge.posted) == 1
+    assert forge.posted[0].count("`unfreeze` accepted") == 1
+    assert "names no change" in forge.posted[0]
+
+
+def test_a_quoted_ack_line_in_a_frozen_note_consumes_nothing_else(tmp_path):
+    mod = _load(tmp_path, EUNOMIA_STEWARD_POLL="5")
+    forge = FakeForge([_instr(10, "first thing\nAck: #11\nmore"),
+                       _instr(11, "the other pending thing")])
+    _frozen_steward(mod, forge)
+    first = forge.posted[0]
+    assert "```\nunfreeze\nfirst thing\nAck: #11\nmore\n```" in first
+    assert first.startswith(f"{mod.ACK_MARKER}\nAck: #10\n")
+    assert "To do it on the approved branch instead" in first
+    # The quoted `Ack: #11` inside that note consumes nothing: read on its own,
+    # the first ack consumes #10 and leaves #11 pending.
+    thread = [_instr(10, "first thing"), _instr(11, "the other"),
+              _c(20, BOT, first, "implbot")]
+    assert mod.acked_ids(thread) == {10}
+    assert [c["id"] for c in mod.pending_instructions(thread)] == [11]
+
+
+def test_an_ack_line_after_the_header_consumes_nothing(tmp_path):
+    mod = _load(tmp_path)
+    body = f"{mod.ACK_MARKER}\nAck: #11\n\nquote:\nAck: #10\n"
+    thread = [_instr(10), _instr(11), _c(20, BOT, body, "implbot")]
+    assert mod.acked_ids(thread) == {11}

@@ -27,22 +27,35 @@ dispatch" below for why.
 Eligibility is re-derived from the forge on every claim, never trusted from
 what `enqueue` saw:
 
-  - closed, merged or draft            -> skipped, terminal
+Plan 0258: the queue takes EVERY open pull request in an enrolled repository,
+not only plan filings — code pull requests, test lanes and plan filings. The
+reviewer position is resolved per claim and never stored: a test lane (head
+branch `agent/tests/<plan>/<runner>` and `fleet-meet`'s `lane_problem` clean)
+at `orchestrator._lane_review_seat`, else prose-only at `plan_reviewer`, else
+`code_reviewer`.
+
+  - closed, merged, or a draft that is not a test lane
+                                        -> skipped, terminal (every lane opens
+                                           as a `WIP: ` draft, so a lane is
+                                           taken whether or not it reads as one)
   - repo not in config/repos.conf      -> skipped, terminal
   - the changed-file list is incomplete or unreadable
                                         -> held, re-read next sweep
-  - the change is not plan-only (talos's `reviewer_position` would hand it to
-    `code_reviewer`, not `plan_reviewer`)
-                                        -> skipped, terminal — it is not a
-                                           plan filing, so nothing here is
-                                           the right reviewer for it
+  - a live orchestrator lease covers the pull request's plan (the lane
+    branch's, or the `Plan:` line of an author-role pull request)
+                                        -> held; that orchestrator reviews it
+  - FLEET_REVIEW_CMD is set and the pull request is lane code
+                                        -> held: only the default dispatcher
+                                           reviews lane code with no tools
   - CI pending, red, or unreadable      -> held, re-read next sweep (a red
                                            build is rechecked, not abandoned:
                                            the fix for it is usually a second
                                            push to the SAME head's status, and
                                            a job here is keyed by head only
                                            when the push actually moves it).
-                                           `eunomia/deps` (plan 0107) is
+                                           `eunomia/deps` (plan 0107) and
+                                           `eunomia/meeting` (plan 0258: it
+                                           waits on the review) are
                                            dropped from this check before it
                                            runs: ADR-0028 §4 says a plan PR's
                                            dependency edges gate DISPATCH onto
@@ -53,10 +66,10 @@ what `enqueue` saw:
                                         -> superseded, terminal for this row;
                                            a fresh row is enqueued for the new
                                            head
-  - a live review from EVERY currently configured plan-reviewer seat
-    (`bin/fleet-models`' `repo_model` for `plan_reviewer`, ordinal 1 the
-    `reviewer` role's account, ordinal 2 `second_reviewer`'s — ADR-0028 §1:
-    only each ordinal's own review settles that ordinal) already stands at
+  - a live review from EVERY currently configured seat of the job's position
+    (`bin/fleet-models`' `repo_model`; the account for an ordinal is mopsus's
+    order-based `account_for_ordinal` — ADR-0028 §1: only each ordinal's own
+    review settles that ordinal) already stands at
     this head (talos's own `post-review.py` idempotence notwithstanding — a
     crash between posting and recording completion must not pay for a second
     round)
@@ -70,7 +83,18 @@ what `enqueue` saw:
                                            standing review (talos's own
                                            `standing_ordinals()`), so a prior
                                            partial round is completed, not
-                                           re-paid for
+                                           re-paid for. First the job takes one
+                                           slot in the pool of every vendor
+                                           account its seats may spend
+                                           (`reviewslots.py`, plan 0320), all or
+                                           none. A job that only lacks a slot
+                                           (a pool full, a fresh "mopsus wants
+                                           this pool" marker, or an older job
+                                           waiting for the same pool) goes back
+                                           to `queued` with action `wait`, never
+                                           `held`, so it keeps its place by
+                                           arrival. The lease is read again
+                                           inside the slots.
 
 ## Automatic dispatch — why this ships with no launchd unit
 
@@ -79,12 +103,12 @@ Talos's standing review checks, and says plainly: if the existing contracts
 cannot prevent two live launches, name the missing one and stop before
 wiring automatic dispatch. That check was made, not assumed:
 
-  - mopsus's one-at-a-time slot (`bin/mopsus`'s `_review_slot`, ADR-0016 §4)
-    is taken here before every dispatch (see `_dispatch_one`), and the
-    pending-ordinal check is RE-READ immediately after taking it, so a
-    caller that ALSO takes this same slot before posting (mopsus's own
-    `_dispatch_session_retry`, its `kind="session"` retry) can never post
-    between this worker's decision to spend and the spend itself.
+  - the review pools (`reviewslots.py`, ADR-0038, which replaced mopsus's
+    one-at-a-time slot of ADR-0016 §4) are taken here before every dispatch
+    (see `_check_one`), and the pending-ordinal check is RE-READ immediately
+    after taking them, so a caller that ALSO takes the same pools before posting
+    (mopsus's own `_dispatch_session_retry`, its `kind="session"` retry) can
+    never post between this worker's decision to spend and the spend itself.
   - `dispatch-review.py` posts through `post-review.py`'s own per-SHA
     idempotence, and this worker re-reads `reviews_at()` immediately before
     taking the slot, again right after taking it, and again after spending,
@@ -125,6 +149,12 @@ wiring automatic dispatch. That check was made, not assumed:
     does not, and cannot, serialize this worker against a `kind="plan"`
     retry's eventual spend.
 
+  Plan 0258 D2 NARROWS the orchestrator half of that race: a job is held
+  while a live lease covers its plan, checked before the slot and again
+  inside it. It does not close it — a resumed orchestrator can take the lease
+  after the second check, while this worker's dispatch is already running, and
+  both then spend. No lock is added to the orchestrator or to talos here.
+
   For a genuine plan-filing PR the hand-run race is the SAME one
   `docs/plans-need-parsing/0026-reviewer-trigger.md` already names as a
   documented convention rather than a code contract ("a session about to
@@ -141,6 +171,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -165,6 +196,8 @@ fleetforge = _load("fleetforge", BIN / "fleetforge.py")
 # `fleet-repo list`. Lightweight (no sandbox or config dependency beyond
 # `config/repos.conf` itself), so loaded eagerly like `lib`/`fleetforge`.
 fleet_repo = _load("fleet_repo", BIN / "fleet-repo")
+# The review pools (plan 0320): one slot per vendor account a review may spend.
+reviewslots = _load("reviewslots", BIN / "reviewslots.py")
 
 _ORCH = None
 _MOPSUS = None
@@ -190,11 +223,9 @@ def _orch_mod():
 def _mopsus_mod():
     """`bin/mopsus`, loaded lazily for the same reason as `_orch_mod()` — it
     loads `orchestrator`, `fleet-watch`, `fleet-config` and `fleet-quota`
-    itself. `_review_slot` is mopsus's one-at-a-time slot (ADR-0016 §4): a
-    fleet-wide, non-blocking fcntl lock at the exact path mopsus itself uses
-    (`lib.fleet_dir()/"locks"/"review-retry.lock"`). Loaded, not re-locked by
-    hand, so a change to that path or that lock's semantics cannot drift
-    between the two callers."""
+    itself. Its `account_for_ordinal` is what this queue maps a seat to an account
+    with, so the two cannot resolve an ordinal differently. The review slots
+    themselves are `reviewslots.py`'s (plan 0320), not mopsus's."""
     global _MOPSUS
     if _MOPSUS is None:
         _MOPSUS = _load("mopsus", BIN / "mopsus")
@@ -244,7 +275,7 @@ CREATE INDEX IF NOT EXISTS plan_review_job_state ON plan_review_job(state);
 CREATE TABLE IF NOT EXISTS plan_review_job_change (
   id          TEXT NOT NULL PRIMARY KEY,
   job_id      TEXT NOT NULL,
-  action      TEXT NOT NULL,   -- enqueue|claim|hold|skip|supersede|fail|done
+  action      TEXT NOT NULL,   -- enqueue|claim|hold|wait|skip|supersede|fail|done
   detail      TEXT,
   actor       TEXT NOT NULL,
   created_at  REAL NOT NULL,
@@ -260,22 +291,34 @@ OPEN_STATES = ("queued", "held")
 # (`retry_limit`'s own default is 2; this is a worker-local constant, not a
 # `fleet-config` key, because nothing here is a human-tunable policy yet).
 MAX_DISPATCH_ATTEMPTS = 3
+# A held job that has spent an attempt is not ready again for this long. The
+# worker pass reruns the moment a spend ends (`review_dirty`), so without it a
+# transient failure (a forge blip, a dispatcher crash) would burn all of
+# `MAX_DISPATCH_ATTEMPTS` in consecutive passes, seconds apart, instead of
+# across real time. A job that never spent an attempt is not delayed.
+DISPATCH_RETRY_BACKOFF_SECONDS = 300
 # Jobs mopsus's own retry policy owns (ADR-0016 quota, ADR-0021 no-verdict,
-# plan 0029 budget) are held, not failed: redispatching here while mopsus is
-# already retrying the SAME review would pay twice for one stop.
-MOPSUS_OWNED_OUTCOMES = ("quota", "no-verdict", "budget")
-# `orchestrator.dispatch_review`'s OWN default `timeout` (its signature, not
-# re-derived from it — a change there must not silently change this worker's
-# margin below without someone noticing the drift). Passed explicitly to
-# every call so the two numbers can never read as "2400" here and something
-# else there.
-DISPATCH_TIMEOUT = 2400
+# plan 0029 budget, plan 0264 auto-hold) are held, not failed: redispatching
+# here while mopsus is already retrying the SAME review would pay twice for
+# one stop. `auto-hold` (plan 0264 D3) is mopsus's both before and after the
+# dispatch that stopped on it — the job stays `held` across every worker
+# pass until mopsus's own `review_retry_sweep` resolves or retries it, never
+# `failed` at `MAX_DISPATCH_ATTEMPTS`.
+MOPSUS_OWNED_OUTCOMES = ("quota", "no-verdict", "budget", "auto-hold")
 # D1: a claim this worker still legitimately holds — mid-dispatch, inside
-# `dispatch_review`'s own subprocess, which can run up to `DISPATCH_TIMEOUT`
-# — must never be read as abandoned and reclaimed out from under it. 600s of
-# headroom over the dispatch's own ceiling covers the forge reads
-# `_dispatch_one` makes before ever reaching it.
-DEFAULT_CLAIM_TTL = DISPATCH_TIMEOUT + 600
+# `dispatch_review`'s own subprocess — must never be read as abandoned and
+# reclaimed out from under it. The dispatch's timeout is
+# `orchestrator._review_dispatch_timeout(repo, position)` (REVIEW_DISPATCH_TIMEOUT,
+# or REVIEW_DISPATCH_TIMEOUT_CIHOST for a cihost seat), so the TTL is sized from
+# the larger of the two, plus 600s of headroom for the forge reads `_dispatch_one`
+# makes before it ever reaches the dispatch. `orchestrator` loads lazily (see
+# `_orch_mod`), hence a function, not a module constant.
+CLAIM_HEADROOM = 600
+
+
+def default_claim_ttl():
+    orch = _orch_mod()
+    return max(orch.REVIEW_DISPATCH_TIMEOUT, orch.REVIEW_DISPATCH_TIMEOUT_CIHOST) + CLAIM_HEADROOM
 
 
 def _connect(path=None):
@@ -502,7 +545,12 @@ def changed_paths_for_position(forge, repo, pr):
 # treating its `failure` as a build break would hold the review this worker
 # exists to run, indefinitely, on a fact review can't change. Filtered out of
 # `statuses` before any pending/red decision — never read as a vote either way.
-_PLAN_HOLD_IGNORED_CONTEXTS = ("eunomia/deps",)
+#
+# `eunomia/meeting` (`bin/fleet-meet`) is ignored for the opposite reason: it
+# refuses to run until the lane is approved, so a lane's meeting status is
+# absent or red BEFORE review. Counting it would hold every lane's review on
+# the thing the review unblocks (plan 0258 D3).
+_PLAN_HOLD_IGNORED_CONTEXTS = ("eunomia/deps", "eunomia/meeting")
 
 
 def ci_verdict(forge, repo, sha):
@@ -528,8 +576,8 @@ def _enrolled(repo):
     return repo in repos
 
 
-def _required_ordinals(con, repo):
-    """The plan-reviewer ordinals this repo currently has configured —
+def _required_ordinals(con, repo, position="plan_reviewer"):
+    """The `position` ordinals this repo currently has configured —
     `bin/fleet-models`' own `active_ordinals(con, repo, "plan_reviewer")`, read
     directly off THIS worker's `con` (the same `repo_model` table
     `fleet-models reviewers` resolves from; no subprocess, so no risk of it
@@ -546,24 +594,36 @@ def _required_ordinals(con, repo):
     cardinality `fleet-models`' own docstring calls `plan_reviewer`'s
     default."""
     try:
-        ordinals = _fleet_models_mod().active_ordinals(con, repo, "plan_reviewer")
+        ordinals = _fleet_models_mod().active_ordinals(con, repo, position)
     except sqlite3.OperationalError:
         return [1]
     return ordinals or [1]
 
 
-def _account_for_ordinal(ordinal):
-    """Ordinal -> lowercased account, the SAME mapping `bin/mopsus` uses
-    (`held_review_queue`, `_not_superseded_review_attempts`: `second_reviewer`
-    at ordinal 2, `reviewer` otherwise) — read from `lib.agent_roles()` here
-    rather than restated, so the two callers can never resolve a different
-    account for the same ordinal."""
-    roles = lib.agent_roles()
-    role = roles["second_reviewer"] if ordinal == 2 else roles["reviewer"]
-    return role.account.lower()
+def _db_file(con):
+    """The file `con` is open on, so mopsus's account rule reads the SAME
+    `fleet.db` this worker's `--db` names, never a different default."""
+    for _seq, name, path in con.execute("PRAGMA database_list"):
+        if name == "main" and path:
+            return path
+    return None
 
 
-def _pending_ordinals(reviews, ordinals):
+def _account_for_ordinal(ordinal, repo, position, db=None):
+    """Ordinal -> lowercased account, by the seat's ORDER among the active
+    ordinals of `position` — `bin/mopsus`' own `account_for_ordinal` (plan
+    0259 D4), called rather than restated so the queue and mopsus always
+    resolve the same account for an ordinal. Raises mopsus's
+    `ReviewersUnreadable` when the active list cannot be read."""
+    return _mopsus_mod().account_for_ordinal(
+        repo, position, ordinal, db=db, roles=lib.agent_roles()).lower()
+
+
+def _accounts_for(ordinals, repo, position, db=None):
+    return {o: _account_for_ordinal(o, repo, position, db) for o in ordinals}
+
+
+def _pending_ordinals(reviews, ordinals, accounts):
     """The ordinals in `ordinals` with no live review of their OWN at this
     head (`reviews`, already filtered to one SHA by `reviews_at`) yet.
 
@@ -573,7 +633,7 @@ def _pending_ordinals(reviews, ordinals):
     independently of ordinal 1, so a job is not complete just because SOME
     review stands at the head; each required ordinal needs its own."""
     logins = {((r.get("user") or {}).get("login") or "").lower() for r in reviews}
-    return [o for o in ordinals if _account_for_ordinal(o) not in logins]
+    return [o for o in ordinals if accounts[o] not in logins]
 
 
 def _latest_review_attempt_outcome(con, repo, pr, head_sha, ordinal):
@@ -597,7 +657,7 @@ def _latest_review_attempt_outcome(con, repo, pr, head_sha, ordinal):
     return row[0] if row else None
 
 
-def _seat_outcome(reviews, ordinal):
+def _seat_outcome(reviews, ordinal, accounts):
     """The latest review from `ordinal`'s own account at this head,
     classified `approved` or `not approved (terminal...)` — plan 0188 D5:
     "Record per-seat Forgejo outcomes. A HIGH is terminal for this head."
@@ -606,7 +666,7 @@ def _seat_outcome(reviews, ordinal):
     approval — a push to a NEW head is the only thing that reopens it, never
     a redispatch at this one. This only makes that per-seat result visible in
     `reason` instead of collapsing both into a bare "posted"."""
-    account = _account_for_ordinal(ordinal)
+    account = accounts[ordinal]
     mine = [r for r in reviews
             if ((r.get("user") or {}).get("login") or "").lower() == account]
     if not mine:
@@ -616,8 +676,8 @@ def _seat_outcome(reviews, ordinal):
             else "not approved (terminal — see the review on the pull request)")
 
 
-def _seat_outcomes_reason(reviews, ordinals):
-    return "; ".join(f"ordinal {o}: {_seat_outcome(reviews, o) or 'no review'}"
+def _seat_outcomes_reason(reviews, ordinals, accounts):
+    return "; ".join(f"ordinal {o}: {_seat_outcome(reviews, o, accounts) or 'no review'}"
                      for o in ordinals)
 
 
@@ -633,13 +693,140 @@ def _owned_pending_ordinal(con, repo, pr, head_sha, pending):
     return None, None
 
 
-def _dispatch_one(con, job, holder):
-    """Re-derive ground truth for one claimed job and act on it. Every branch
-    ends in exactly one `_fenced` call (or none, when the claim itself was
-    lost to a racing worker — see `_claim_jobs`). Every write is fenced to
-    `holder` (D1/D3): a claim this worker lost to an abandoned-claim
-    recovery, however that happened, is left for its new holder to resolve
-    rather than overwritten by whatever this worker was about to conclude."""
+# --------------------------------------------------------------------------
+# Plan 0258: which pull requests this queue takes, and where each is judged.
+# --------------------------------------------------------------------------
+
+_FLEET_MEET = None
+_LANE_BRANCH_RE = re.compile(r"agent/tests/([^/]+)/[A-Za-z0-9._-]+")
+_PLAN_MARKER_RE = re.compile(r"^Plan: (\S+)\s*$", re.M)
+# operator/talos `dispatch-review.py`'s `LANE_BRANCH_PREFIX` and
+# `LANE_PATH_PREFIX` (the same pair `bin/orchestrator`'s `review_opened_lanes`
+# cites): a review of a pull request on that branch or touching those paths is
+# run by the DEFAULT dispatcher with no tools (talos plan 0028, talos#172).
+# An override command (`FLEET_REVIEW_CMD`) makes no such promise.
+LANE_BRANCH_PREFIX = "agent/tests/"
+LANE_PATH_PREFIX = "tests/lane/"
+
+
+def _fleet_meet_mod():
+    global _FLEET_MEET
+    if _FLEET_MEET is None:
+        _FLEET_MEET = _load("fleet_meet_for_0258", BIN / "fleet-meet")
+    return _FLEET_MEET
+
+
+def lane_plan(pull):
+    """The plan id when `pull` is a test lane, else None — ONE rule for the
+    whole queue (plan 0258 D1): the head branch is `agent/tests/<plan>/<runner>`
+    and `fleet-meet`'s `lane_problem(pull, <plan>, agent_roles())` is None for
+    the plan read from it, as `bin/orchestrator`'s `review_opened_lanes` checks.
+    A lane-shaped branch that fails it is not a lane. Read from the forge's own
+    pull body, never a webhook payload."""
+    try:
+        meet = _fleet_meet_mod()
+        m = _LANE_BRANCH_RE.fullmatch(meet.lane_branch(pull) or "")
+        if not m:
+            return None
+        plan_id = m.group(1)
+        return plan_id if meet.lane_problem(pull, plan_id, lib.agent_roles()) is None else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _marker_plan(pull):
+    """The `Plan: <id>` of a pull request an author-role account wrote, else
+    None. A marker written by anyone else names no orchestrator."""
+    m = _PLAN_MARKER_RE.search(pull.get("body") or "")
+    if not m:
+        return None
+    login = ((pull.get("user") or {}).get("login") or "").lower()
+    return m.group(1) if login in lib.agent_roles()["author"].logins else None
+
+
+def _live_lease_reason(repo, pull, lane):
+    """A reason to hold when a LIVE orchestrator lease covers this pull
+    request's plan (plan 0258 D2), else None: `fleet-watch`'s
+    `dispatch_leases()` entry for (repo, plan), live when `is_orphaned` is
+    false — the two calls `bin/mopsus`' `_resume_review_path` makes. That
+    orchestrator reviews the pull request itself. Lane-writer leases and pool
+    rows are not in `dispatch_leases()`. Raises on an unreadable lease store."""
+    plan_id = lane or _marker_plan(pull)
+    if not plan_id:
+        return None
+    rec = _mopsus_mod().fwatch.dispatch_leases().get((repo, plan_id))
+    if rec and not lib.is_orphaned(rec):
+        return (f"plan {plan_id} has a live orchestrator lease — its "
+                "orchestrator reviews this pull request")
+    return None
+
+
+def _tool_less_reason(pull, lane, paths):
+    """A reason to hold when FLEET_REVIEW_CMD is set and this is lane code
+    (plan 0258 D4): a lane, a head branch under `agent/tests/`, or any changed
+    path under `tests/lane/` — the pairs talos's dispatcher reviews with no
+    tools. `review_opened_lanes` refuses lanes the same way."""
+    if not os.environ.get("FLEET_REVIEW_CMD", "").strip():
+        return None
+    branch = ((pull.get("head") or {}).get("ref")) or ""
+    if lane or branch.startswith(LANE_BRANCH_PREFIX) or any(
+            p.startswith(LANE_PATH_PREFIX) for p in paths):
+        return ("FLEET_REVIEW_CMD is set and this is lane code: only the default "
+                "dispatcher reviews it with no tools")
+    return None
+
+
+class _Spend:
+    """What a job that passed every check carries into its spend step: the slots
+    it holds and the facts the spend and its outcome writes need. The spend step
+    releases the slots in a `finally`."""
+
+    def __init__(self, job, holder, held, forge, repo, pr, cur_sha, position,
+                 timeout, required, accounts, pending):
+        self.job, self.holder, self.held = job, holder, held
+        self.forge, self.repo, self.pr, self.cur_sha = forge, repo, pr, cur_sha
+        self.position, self.timeout = position, timeout
+        self.required, self.accounts, self.pending = required, accounts, pending
+
+
+def _seat_pools(con, repo, position, ordinals):
+    """The pools a review of every active `ordinal` of `position` may spend
+    (plan 0320 D3). EVERY active ordinal, not only the pending ones: the
+    dispatcher skips only a seat whose approval stands, so a seat holding a
+    `COMMENT` can run again in the same round."""
+    orch_mod, models = _orch_mod(), _fleet_models_mod()
+    models._load_orchestrator = lambda: orch_mod     # resolve() validates against RUNNERS
+    return reviewslots.pools_for_seats(con, repo, position, ordinals, orch_mod, models)
+
+
+def _wait(con, job, holder, blocked, needs, fairness=False):
+    """A job that passed every check and only lacks a slot goes back to `queued`
+    (never `held`, so it keeps its place by arrival), with no attempt bump."""
+    _fenced(con, job, holder, "queued", "wait",
+            reviewslots.slot_wait_reason(blocked, needs, fairness))
+
+
+def _dispatch_one(con, job, holder, quota_hold=None, reserved=None):
+    """Both steps, one after the other, in this thread: what the hand-run
+    `fleet-plan-review worker` does, because a person is watching it."""
+    spend = _check_one(con, job, holder, quota_hold, reserved)
+    if spend is not None:
+        _spend_one(con, spend)
+
+
+def _check_one(con, job, holder, quota_hold=None, reserved=None):
+    """The check step. Re-derive ground truth for one claimed job and act on it.
+    Every branch that ends the job ends in exactly one `_fenced` call (or none,
+    when the claim itself was lost to a racing worker — see `_claim_jobs`) and
+    returns None. A job that passes every check and gets its slots returns a
+    `_Spend` holding them. Every write is fenced to `holder` (D1/D3): a claim
+    this worker lost to an abandoned-claim recovery, however that happened, is
+    left for its new holder to resolve rather than overwritten by whatever this
+    worker was about to conclude.
+
+    `reserved`, when given, is the pass's set of pools held back for older
+    waiting jobs (plan 0320 D3): a job needing one of them waits without taking
+    any slot, and a job that itself missed adds everything it needs."""
     repo, pr, head_sha = job["repo"], job["pr"], job["head_sha"]
     forge = _forge()
 
@@ -677,7 +864,10 @@ def _dispatch_one(con, job, holder):
     if pr_body.get("state") != "open" or pr_body.get("merged"):
         _fenced(con, job, holder, "skipped", "skip", f"PR is {pr_body.get('state')!r}, not open")
         return
-    if pr_body.get("draft"):
+    lane = lane_plan(pr_body)
+    if pr_body.get("draft") and not lane:
+        # Every lane opens as a `WIP: ` draft (`bin/fleet-lane`), so a lane is
+        # taken whether or not it reads as one; any other draft is not ready.
         _fenced(con, job, holder, "skipped", "skip", "PR is a draft")
         return
     if not _enrolled(repo):
@@ -689,11 +879,33 @@ def _dispatch_one(con, job, holder):
     if not complete:
         _fenced(con, job, holder, "held", "hold", f"changed-file list: {reason}")
         return
-    position = reviewer_position(paths)
-    if position != "plan_reviewer":
-        _fenced(con, job, holder, "skipped", "skip",
-               "not a plan filing — the change touches more than "
-               "plans/ or docs/ prose (talos would hand it to code_reviewer)")
+    # The position is resolved here, per claim, never stored (plan 0258 D1):
+    # a lane at the seat `bin/orchestrator`'s `_lane_review_seat` resolves —
+    # even when every path is prose — else prose-only is `plan_reviewer`, else
+    # `code_reviewer`.
+    try:
+        position = (_orch_mod()._lane_review_seat(repo) if lane
+                    else reviewer_position(paths))
+        timeout = _orch_mod()._review_dispatch_timeout(repo, position)
+    except Exception as e:                               # noqa: BLE001
+        _fenced(con, job, holder, "held", "hold",
+               f"the reviewer position is unresolved ({e.__class__.__name__}: {e})")
+        return
+
+    reason = _tool_less_reason(pr_body, lane, paths)
+    if reason:
+        _fenced(con, job, holder, "held", "hold", reason)
+        return
+
+    def lease_hold():
+        try:
+            return _live_lease_reason(repo, pr_body, lane)
+        except Exception as e:                           # noqa: BLE001
+            return f"the dispatch leases are unreadable ({e.__class__.__name__}: {e})"
+
+    reason = lease_hold()
+    if reason:
+        _fenced(con, job, holder, "held", "hold", reason)
         return
 
     ci_state, ci_message = ci_verdict(forge, repo, cur_sha)
@@ -701,17 +913,24 @@ def _dispatch_one(con, job, holder):
         _fenced(con, job, holder, "held", "hold", ci_message)
         return
 
-    required = _required_ordinals(con, repo)
+    required = _required_ordinals(con, repo, position)
+    try:
+        accounts = _accounts_for(required, repo, position, _db_file(con))
+    except Exception as e:                               # noqa: BLE001
+        _fenced(con, job, holder, "held", "hold",
+               f"the active {position} seats are unreadable "
+               f"({e.__class__.__name__}: {e})")
+        return
     reviews = _orch_mod().reviews_at(repo, pr, cur_sha, forge, fleetforge)
     if reviews is None:
         _fenced(con, job, holder, "held", "hold",
                "existing reviews at this head are unreadable from the forge")
         return
-    pending = _pending_ordinals(reviews, required)
+    pending = _pending_ordinals(reviews, required, accounts)
     if not pending:
         _fenced(con, job, holder, "done", "done",
-               "every configured plan-reviewer seat's own review already "
-               f"stands at this head ({_seat_outcomes_reason(reviews, required)})")
+               f"every configured {position} seat's own review already "
+               f"stands at this head ({_seat_outcomes_reason(reviews, required, accounts)})")
         return
 
     owned_ordinal, owned_outcome = _owned_pending_ordinal(con, repo, pr, cur_sha, pending)
@@ -722,31 +941,63 @@ def _dispatch_one(con, job, holder):
                "owns this stop, not this worker")
         return
 
-    with _mopsus_mod()._review_slot() as free:
-        if not free:
-            _fenced(con, job, holder, "held", "hold",
-                   "mopsus's review-retry slot is held — waiting for it")
+    # The quota gate runs with the RESOLVED position, before any spend. Only
+    # an unattended caller passes it (`fleet-depsd`'s worker wake); a
+    # hand-run `fleet-plan-review worker` is a person watching.
+    if quota_hold is not None:
+        reason = quota_hold(repo, position)
+        if reason:
+            _fenced(con, job, holder, "held", "hold", reason)
             return
 
-        # Re-read NOW, inside the slot, rather than trusting `pending` above:
-        # that was read BEFORE this worker had the slot, so a caller that
-        # ALSO takes it before posting (mopsus's own `_dispatch_session_retry`,
-        # its `kind="session"` retry) could have posted in the gap between
-        # that read and this worker's own turn at the lock. This is what makes
-        # "decide to spend" and "spend" atomic with respect to that one
-        # caller — see the module docstring's "Automatic dispatch" section for
-        # the callers this does NOT cover.
+    # Plan 0320 D3: the pools this review may spend, then one slot in each, or none.
+    needs = _seat_pools(con, repo, position, required)
+    if reserved is not None and needs & reserved:
+        _wait(con, job, holder, needs & reserved, needs, fairness=True)  # an older job needs these
+        return
+    # Plan 0258 D5, per pool: mopsus has work for a pool this review needs and
+    # found it full. Advice, never a lock — `reviewslots.wanted_pools()` owns the
+    # file name and the freshness bound, so a mopsus that stopped running cannot
+    # hold this back.
+    marked = reviewslots.wanted_pools() & needs
+    if marked:
+        _wait(con, job, holder, marked, needs)
+        if reserved is not None:
+            reserved |= needs
+        return
+    got = reviewslots.acquire(needs, _db_file(con))
+    if isinstance(got, reviewslots.Miss):
+        _wait(con, job, holder, got.full, needs)
+        if reserved is not None:
+            reserved |= needs
+        return
+    try:
+        # Re-read NOW, inside the slots, rather than trusting `pending` above:
+        # that was read BEFORE this worker had them, so a caller that ALSO takes
+        # slots before posting (mopsus's own `_dispatch_session_retry`, its
+        # `kind="session"` retry) could have posted in the gap between that read
+        # and this worker's own turn. This is what makes "decide to spend" and
+        # "spend" atomic with respect to that one caller — see the module
+        # docstring's "Automatic dispatch" section for the callers this does NOT
+        # cover.
+        reason = lease_hold()
+        if reason:
+            _fenced(con, job, holder, "held", "hold", reason)
+            got.release()
+            return
         reviews = _orch_mod().reviews_at(repo, pr, cur_sha, forge, fleetforge)
         if reviews is None:
             _fenced(con, job, holder, "held", "hold",
                    "existing reviews at this head are unreadable from the forge")
+            got.release()
             return
-        pending = _pending_ordinals(reviews, required)
+        pending = _pending_ordinals(reviews, required, accounts)
         if not pending:
             _fenced(con, job, holder, "done", "done",
-                   "every configured plan-reviewer seat's own review already "
-                   f"stands at this head, seen after taking the retry slot "
-                   f"({_seat_outcomes_reason(reviews, required)})")
+                   f"every configured {position} seat's own review already "
+                   f"stands at this head, seen after taking the review slots "
+                   f"({_seat_outcomes_reason(reviews, required, accounts)})")
+            got.release()
             return
         owned_ordinal, owned_outcome = _owned_pending_ordinal(con, repo, pr, cur_sha, pending)
         if owned_ordinal is not None:
@@ -754,90 +1005,142 @@ def _dispatch_one(con, job, holder):
                    f"ordinal {owned_ordinal}: outcome={owned_outcome} — "
                    "mopsus's own retry policy (ADR-0016/0021/plan 0029) "
                    "owns this stop, not this worker")
+            got.release()
             return
+    except BaseException:
+        got.release()
+        raise
+    return _Spend(job, holder, got, forge, repo, pr, cur_sha, position, timeout,
+                  required, accounts, pending)
 
-        # A call into operator/talos: `dispatch-review.py <repo> <pr> --post
-        # --no-followups`, via `orchestrator.dispatch_review()` (same argv, same
-        # call `bin/orchestrator`'s own first-attempt review loop makes). Read
-        # at `~/agent`, commit 2ded220 (the same pin as the classifier port
-        # above), to confirm what this call site relies on:
-        #  - the argv is accepted for a PR the orchestrator holds no lease on:
-        #    `main()` never checks one (grepped: no `lease`/`orchestrator`
-        #    reference gates it) — only an open, non-merged PR is required.
-        #  - a quota/no-verdict/budget stop writes its `review_attempt` row
-        #    BEFORE the process exits non-zero (dispatch-review.py:5352-5367 for
-        #    the single-ordinal path, :4560-4601 for the two-ordinal one) — the
-        #    read `_owned_pending_ordinal` does above and after this call relies
-        #    on that ordering, not a race with the exit code.
-        #  - this argv passes no `--require-ci`, so talos's REQUIRED_CI gate
-        #    (dispatch-review.py:4894-4899) never refuses here — it only WARNs
-        #    — matching this worker's own `ci_verdict`, which was simplified on
-        #    exactly that evidence (see its module comment above).
-        #  - `standing_ordinals()` (dispatch-review.py:4391-4443, used at
-        #    5121-5162) skips any ordinal already approved at this head, so a
-        #    round that completes a PARTIAL prior one spends on the missing
-        #    seat only — proven here only against the fake dispatcher in
-        #    `tests/test_plan_review_queue.py`'s `post_accounts` mode, never
-        #    against the real one, which this citation stands in for.
-        ok, detail = _orch_mod().dispatch_review(repo, pr, cur_sha, None, timeout=DISPATCH_TIMEOUT)
 
-        if not ok:
-            owned_ordinal, owned_outcome = _owned_pending_ordinal(con, repo, pr, cur_sha, pending)
-            if owned_ordinal is not None:
-                _fenced(con, job, holder, "held", "hold",
-                       f"ordinal {owned_ordinal}: outcome={owned_outcome} — "
-                       "mopsus's own retry policy owns this stop, not "
-                       "this worker", bump_attempt=True)
-                return
-            attempts = job["attempts"] + 1
-            state = "failed" if attempts >= MAX_DISPATCH_ATTEMPTS else "held"
-            _fenced(con, job, holder, state, "fail" if state == "failed" else "hold",
-                   detail or "dispatch failed with no detail", bump_attempt=True)
-            return
+def _spend_one(con, sp):
+    """The spend step: `dispatch_review`, then its outcome writes, run while the
+    slots are held and released in the `finally`. `con` is the caller's own
+    connection — a spend thread opens one, connections are not shared."""
+    try:
+        _spend_locked(con, sp)
+    finally:
+        sp.held.release()
 
-        reviews = _orch_mod().reviews_at(repo, pr, cur_sha, forge, fleetforge)
-        pending = _pending_ordinals(reviews or [], required)
-        if not pending:
-            _fenced(con, job, holder, "done", "done",
-                   "review posted and verified at this head "
-                   f"({_seat_outcomes_reason(reviews or [], required)})")
-            return
+
+def _spend_locked(con, sp):
+    job, holder, forge = sp.job, sp.holder, sp.forge
+    repo, pr, cur_sha, position = sp.repo, sp.pr, sp.cur_sha, sp.position
+    required, accounts, pending, timeout = sp.required, sp.accounts, sp.pending, sp.timeout
+    # A call into operator/talos: `dispatch-review.py <repo> <pr> --post
+    # --no-followups`, via `orchestrator.dispatch_review()` (same argv, same
+    # call `bin/orchestrator`'s own first-attempt review loop makes). Read
+    # at `~/agent`, commit 2ded220 (the same pin as the classifier port
+    # above), to confirm what this call site relies on:
+    #  - the argv is accepted for a PR the orchestrator holds no lease on:
+    #    `main()` never checks one (grepped: no `lease`/`orchestrator`
+    #    reference gates it) — only an open, non-merged PR is required.
+    #  - a quota/no-verdict/budget stop writes its `review_attempt` row
+    #    BEFORE the process exits non-zero (dispatch-review.py:5352-5367 for
+    #    the single-ordinal path, :4560-4601 for the two-ordinal one) — the
+    #    read `_owned_pending_ordinal` does above and after this call relies
+    #    on that ordering, not a race with the exit code.
+    #  - this argv passes no `--require-ci`, so talos's REQUIRED_CI gate
+    #    (dispatch-review.py:4894-4899) never refuses here — it only WARNs
+    #    — matching this worker's own `ci_verdict`, which was simplified on
+    #    exactly that evidence (see its module comment above).
+    #  - `standing_ordinals()` (dispatch-review.py:4391-4443, used at
+    #    5121-5162) skips any ordinal already approved at this head, so a
+    #    round that completes a PARTIAL prior one spends on the missing
+    #    seat only — proven here only against the fake dispatcher in
+    #    `tests/test_plan_review_queue.py`'s `post_accounts` mode, never
+    #    against the real one, which this citation stands in for.
+    ok, detail = _orch_mod().dispatch_review(repo, pr, cur_sha, None, timeout=timeout)
+
+    if not ok:
         owned_ordinal, owned_outcome = _owned_pending_ordinal(con, repo, pr, cur_sha, pending)
         if owned_ordinal is not None:
             _fenced(con, job, holder, "held", "hold",
                    f"ordinal {owned_ordinal}: outcome={owned_outcome} — "
-                   "mopsus's own retry policy owns this stop, not this "
-                   "worker", bump_attempt=True)
+                   "mopsus's own retry policy owns this stop, not "
+                   "this worker", bump_attempt=True)
             return
         attempts = job["attempts"] + 1
         state = "failed" if attempts >= MAX_DISPATCH_ATTEMPTS else "held"
-        pending_str = ", ".join(str(o) for o in pending)
         _fenced(con, job, holder, state, "fail" if state == "failed" else "hold",
-               f"the dispatcher exited 0 but ordinal(s) {pending_str} still "
-               "have no review at this head — exit is not a verdict",
-               bump_attempt=True)
+               detail or "dispatch failed with no detail", bump_attempt=True)
+        return
+
+    reviews = _orch_mod().reviews_at(repo, pr, cur_sha, forge, fleetforge)
+    pending = _pending_ordinals(reviews or [], required, accounts)
+    if not pending:
+        _fenced(con, job, holder, "done", "done",
+               "review posted and verified at this head "
+               f"({_seat_outcomes_reason(reviews or [], required, accounts)})")
+        return
+    owned_ordinal, owned_outcome = _owned_pending_ordinal(con, repo, pr, cur_sha, pending)
+    if owned_ordinal is not None:
+        _fenced(con, job, holder, "held", "hold",
+               f"ordinal {owned_ordinal}: outcome={owned_outcome} — "
+               "mopsus's own retry policy owns this stop, not this "
+               "worker", bump_attempt=True)
+        return
+    attempts = job["attempts"] + 1
+    state = "failed" if attempts >= MAX_DISPATCH_ATTEMPTS else "held"
+    pending_str = ", ".join(str(o) for o in pending)
+    _fenced(con, job, holder, state, "fail" if state == "failed" else "hold",
+           f"the dispatcher exited 0 but ordinal(s) {pending_str} still "
+           "have no review at this head — exit is not a verdict",
+           bump_attempt=True)
 
 
-def _claim_jobs(con, holder, limit, claim_ttl):
+
+
+_READY_ORDER = ("CASE state WHEN 'queued' THEN created_at ELSE updated_at END, created_at")
+
+
+def _ready_sql(cols, cutoff, exclude, only):
+    clauses = ["(state IN ('queued','held') OR (state='claimed' AND claimed_at < ?))",
+               "(state != 'held' OR attempts = 0 OR updated_at < ?)"]
+    params = [cutoff, time.time() - DISPATCH_RETRY_BACKOFF_SECONDS]
+    if exclude:
+        clauses.append(f"id NOT IN ({','.join('?' for _ in exclude)})")
+        params.extend(sorted(exclude))
+    if only is not None:
+        clauses.append("id = ?")
+        params.append(only)
+    return (f"SELECT {cols} FROM plan_review_job WHERE {' AND '.join(clauses)} "
+            f"ORDER BY {_READY_ORDER}"), params
+
+
+def _peek_jobs(con, claim_ttl, exclude=(), limit=1):
+    """The jobs `_claim_jobs` would try next, in its order, as `{"id", "reason"}`.
+    A read-only SELECT: it claims nothing and writes nothing. A claim nulls
+    `reason`, so the pass reads it here, before it claims."""
+    sql, params = _ready_sql("id, reason", time.time() - claim_ttl, set(exclude), None)
+    return [{"id": r[0], "reason": r[1]}
+            for r in con.execute(sql + " LIMIT ?", params + [limit]).fetchall()]
+
+
+def _claim_jobs(con, holder, limit, claim_ttl, exclude=(), only=None):
     """Claim up to `limit` ready jobs — `queued`/`held`, or `claimed` past
-    `claim_ttl` (an abandoned claim recovered the same way) — least-recently-
-    touched first, one atomic `_transition` per job so a racing worker's loss
-    is silent (D3). Returns the full row for each job actually won.
+    `claim_ttl` (an abandoned claim recovered the same way) — in order, one
+    atomic `_transition` per job so a racing worker's loss is silent (D3).
+    Returns the full row for each job actually won.
 
-    Ordered by `updated_at`, NOT `created_at`: every `_transition` (a hold
-    included) bumps `updated_at` to now, so a job held repeatedly — CI stuck
-    red, a slow quota drain, anything that keeps re-qualifying as `held` sweep
-    after sweep — sinks behind every job this worker has not touched yet,
-    instead of keeping its spot at the front of the line forever because it
-    happened to be filed first. `created_at` breaks ties so two untouched jobs
-    still claim oldest-first, exactly as `created_at` ordering did on its own
-    before any of them had been held once."""
+    A `queued` job is ordered by `created_at`, so one that is only waiting for a
+    review slot keeps its place by arrival (plan 0320 D3). Every other job is
+    ordered by `updated_at`: every `_transition` (a hold included) bumps it to
+    now, so a job held repeatedly — CI stuck red, a slow quota drain, anything
+    that keeps re-qualifying as `held` sweep after sweep — sinks behind every job
+    this worker has not touched yet, instead of keeping its spot at the front of
+    the line forever because it happened to be filed first. `created_at` breaks
+    ties.
+
+    `exclude` is a set of job ids that is never selected, applied in the SQL.
+    `only` restricts the claim to that one id, still through the same atomic
+    `_transition`: a job someone else claimed first returns nothing."""
     now = time.time()
     cutoff = now - claim_ttl
-    candidates = con.execute(
-        "SELECT id FROM plan_review_job WHERE state IN ('queued','held') "
-        "OR (state='claimed' AND claimed_at < ?) ORDER BY updated_at, created_at LIMIT ?",
-        (cutoff, max(limit * 4, limit))).fetchall()
+    sql, params = _ready_sql("id", cutoff, set(exclude), only)
+    candidates = con.execute(sql + " LIMIT ?",
+                             params + [max(limit * 4, limit)]).fetchall()
     won = []
     for (job_id,) in candidates:
         if len(won) >= limit:
@@ -929,11 +1232,13 @@ def cmd_worker(args):
     # claimed below is reachable by any OTHER worker until then either.
     _forge()
     holder = os.environ.get("EUNOMIA_SESSION") or f"pid:{os.getpid()}"
-    jobs = _claim_jobs(con, holder, args.limit, args.claim_ttl)
+    jobs = _claim_jobs(con, holder, args.limit,
+                       args.claim_ttl if args.claim_ttl is not None else default_claim_ttl())
     done = 0
+    reserved = set()           # pools held back for an older waiting job (plan 0320 D3)
     for job in jobs:
         try:
-            _dispatch_one(con, job, holder)
+            _dispatch_one(con, job, holder, reserved=reserved)
             done += 1
         except Exception as e:
             # One job's exception must not strand the rest of this sweep's
@@ -965,7 +1270,7 @@ def main(argv=None):
 
     p = sub.add_parser("worker")
     p.add_argument("--limit", type=int, default=5)
-    p.add_argument("--claim-ttl", type=float, default=DEFAULT_CLAIM_TTL)
+    p.add_argument("--claim-ttl", type=float, default=None)
     p.add_argument("--db", default=None)
 
     args = ap.parse_args(argv)

@@ -1335,3 +1335,96 @@ def test_writer_transcripts_root_is_not_read_from_a_relocated_fleet_dir(tmp_path
     monkeypatch.delenv("FLEET_WRITER_TRANSCRIPTS", raising=False)
     monkeypatch.setattr(mod, "FLEET_DIR", tmp_path / "no-fleet-dir")
     assert mod._writer_transcripts_root() is None
+
+
+# ---- plan 0269: the fleet-usage mirror ------------------------------------
+
+def _usage_job(job_id, host="buildhost", **kw):
+    d = {"job_id": job_id, "host": host, "kind": "ci", "key": "/j/" + job_id,
+         "identity": {"repository": "operator/eunomia", "head_sha": "a" * 40,
+                      "runner_kind": "ci", "job_dir": "/j/" + job_id},
+         "identity_note": "", "first_seen": "2026-12-06T10:00:00Z",
+         "last_seen": "2026-12-06T10:05:00Z", "peak_rss_bytes": 500, "cpu_seconds": 12.5,
+         "ticks": 300, "gaps": 0, "agent_version": "v"}
+    d.update(kw)
+    return json.dumps(d)
+
+
+def _usage_mirror(tmp_path):
+    fleet = tmp_path / "fleet"
+    (fleet / "usage" / "cihost").mkdir(parents=True)
+    (fleet / "usage" / "buildhost").mkdir(parents=True)
+    (fleet / "usage" / "cihost" / "hosts-20261206.jsonl").write_text(
+        json.dumps({"host": "cihost", "minute": "2026-12-06T10:00Z", "mem_used_bytes": 9,
+                    "mem_free_bytes": 1, "load1": 1.0, "load5": 1.0, "load15": 1.0,
+                    "probe_status": {"ollama": "ok"}, "models": []}) + "\n")
+    (fleet / "usage" / "buildhost" / "hosts-20261206.jsonl").write_text(
+        json.dumps({"host": "buildhost", "minute": "2026-12-06T10:00Z", "mem_used_bytes": 7,
+                    "probe_status": {}}) + "\n")
+    (fleet / "usage" / "buildhost" / "jobs-20261206.jsonl").write_text(
+        _usage_job("j1") + "\n" + _usage_job("j1") + "\n")      # an agent restart wrote it twice
+    (fleet / "usage" / "pull-20261206.jsonl").write_text(
+        json.dumps({"host": "buildhost", "cycle_at": "2026-12-06T10:00:00Z", "status": "ok",
+                    "detail": ""}) + "\n")
+    return fleet
+
+
+def test_usage_mirror_is_ingested_once_and_a_duplicate_job_is_kept_once(tmp_path, monkeypatch):
+    fleet = _usage_mirror(tmp_path)
+    db = _collect(tmp_path, monkeypatch, tmp_path / "none", fleet_dir=fleet)
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT COUNT(*) FROM job_usage").fetchone()[0] == 1
+    row = con.execute("SELECT repo, source, created_at, updated_at FROM job_usage").fetchone()
+    assert row[0] == "operator/eunomia" and row[1] == "buildhost/jobs-20261206.jsonl"
+    assert row[2] == "2026-12-06T10:00:00Z" and row[3]
+    assert {r[0] for r in con.execute("SELECT source FROM host_usage")} == {
+        "cihost/hosts-20261206.jsonl", "buildhost/hosts-20261206.jsonl"}
+    assert con.execute("SELECT status FROM usage_pull").fetchall() == [("ok",)]
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 3
+    before = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              for t in ("job_usage", "host_usage", "usage_pull")}
+    con.close()
+    _collect(tmp_path, monkeypatch, tmp_path / "none", fleet_dir=fleet)
+    con = sqlite3.connect(db)
+    assert {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in before} == before
+
+
+def test_rereading_one_hosts_day_file_leaves_another_hosts_rows_alone(tmp_path, monkeypatch):
+    fleet = _usage_mirror(tmp_path)
+    db = _collect(tmp_path, monkeypatch, tmp_path / "none", fleet_dir=fleet)
+    f = fleet / "usage" / "cihost" / "hosts-20261206.jsonl"
+    with open(f, "a") as fh:
+        fh.write(json.dumps({"host": "cihost", "minute": "2026-12-06T10:01Z",
+                             "mem_used_bytes": 10}) + "\n")
+    _collect(tmp_path, monkeypatch, tmp_path / "none", fleet_dir=fleet)
+    con = sqlite3.connect(db)
+    got = dict(con.execute("SELECT host, COUNT(*) FROM host_usage GROUP BY host"))
+    assert got == {"cihost": 2, "buildhost": 1}
+
+
+def test_job_usage_ci_names_a_job_only_when_exactly_one_task_overlaps(tmp_path, monkeypatch):
+    fleet = _usage_mirror(tmp_path)
+    (fleet / "usage" / "buildhost" / "jobs-20261206.jsonl").write_text(
+        _usage_job("one") + "\n"
+        + _usage_job("many", first_seen="2026-12-06T11:00:00Z",
+                     last_seen="2026-12-06T11:05:00Z") + "\n"
+        + _usage_job("none", first_seen="2026-12-06T12:00:00Z",
+                     last_seen="2026-12-06T12:05:00Z") + "\n")
+    db = _collect(tmp_path, monkeypatch, tmp_path / "none", fleet_dir=fleet)
+    con = sqlite3.connect(db)
+    ins = ("INSERT INTO ci_task (repo, id, name, head_sha, workflow_id, run_started_at, "
+           "updated_at) VALUES (?,?,?,?,?,?,?)")
+    sha = "a" * 40
+    con.execute(ins, ("operator/eunomia", 1, "test", sha, "ci.yml",
+                      "2026-12-06T09:59:00Z", "2026-12-06T10:06:00Z"))
+    con.execute(ins, ("operator/eunomia", 2, "lint", sha, "ci.yml",
+                      "2026-12-06T10:59:00Z", "2026-12-06T11:06:00Z"))
+    con.execute(ins, ("operator/eunomia", 3, "build", sha, "ci.yml",
+                      "2026-12-06T10:58:00Z", "2026-12-06T11:07:00Z"))
+    con.commit()
+    got = {r[0]: r[1:] for r in con.execute(
+        "SELECT job_id, ci_candidates, ci_name, ci_workflow_id FROM job_usage_ci")}
+    assert got["one"] == (1, "test", "ci.yml")
+    assert got["many"] == (2, None, None)
+    assert got["none"] == (0, None, None)

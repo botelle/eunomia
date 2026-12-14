@@ -554,15 +554,16 @@ _RECONCILE_PRS_PER_REPO = 10           # the forge's own page size for the listi
 _RECONCILE_MAX_PAGES_PER_REPO = 10
 _RECONCILE_CURSOR_ID = "default"
 
-# The worker wake's own claim size — independent of, and smaller than,
-# `fleet-plan-review worker`'s own `--limit` default (5): this runs
-# unattended, on a schedule, where that command's own module docstring
-# (plan 0188, "Automatic dispatch") only proved its coordination contracts
-# safe for an ON-DEMAND, human- or script-decided run. A smaller bound
-# here keeps any one pass's exposure to the uncovered races it documents
-# (a hand-run dispatch, the orchestrator's own first-attempt review loop,
-# a resumed `kind="plan"` retry) to a few jobs, never the whole queue.
-_REVIEW_WORKER_LIMIT = 3
+# How many jobs one worker pass may CLAIM. It bounds the forge reads a pass
+# makes (each claim runs a check step: the pull request, its files, CI, its
+# reviews), not concurrency: the review pools (`reviewslots.py`, plan 0320) bound
+# how many reviews spend at once, and the pass ends sooner when every pool is full.
+_REVIEW_WORKER_CLAIMS_PER_PASS = 24
+# Once every pool is full no job that needs one can spend, so the pass stops
+# claiming fresh jobs (each a forge check) after this many more. They are only
+# there to reach a job that needs no pool (an API-key seat), which a full pool
+# does not hold back.
+_REVIEW_WORKER_CLAIMS_WHEN_FULL = 4
 
 
 def _reconcile_cursor(con):
@@ -601,12 +602,10 @@ def _enqueue_or_revive(con, repo, pr_number, head_sha, actor, reason):
     (the PR taken out of draft, reopened, or its repo becoming enrolled)
     would make every later delivery or sweep pass for that identical head a
     silent no-op forever. BOTH callers re-check eligibility — draft/closed/
-    merged, enrollment, and (plan-only) the changed-file position — through
+    merged, and enrollment — through
     the forge immediately before reaching this function, so a row this
     function finds `skipped` here was always skipped for one of exactly
-    those flippable reasons, never a permanent one (the file set at a fixed
-    head cannot change without a new commit, which `_dispatch_one` answers
-    with `superseded`, not `skipped`) — reviving it unconditionally is
+    those flippable reasons, never a permanent one — reviving it unconditionally is
     therefore always correct, not merely convenient. `expect_states` makes
     the revival a no-op, not a double-write, if a concurrent pass has
     already moved the row off `skipped` by the time this one reaches it.
@@ -636,19 +635,15 @@ def _enqueue_plan_review(db_path, repo, pr_number, actor, reason):
     the payload's own head semantics to be correct, only its `action`
     filter.
 
-    Refuses to write a row at all when the PR is currently a draft, closed,
-    merged, or not a plan-only change — checked HERE, before any write,
-    rather than left for `_dispatch_one` to terminal-fence as `skipped` once
-    claimed. The changed-file check mirrors `_reconcile_plan_reviews`'s own
-    (`changed_paths_for_position`/`reviewer_position`): a webhook delivery
-    fires for EVERY pull request in an enrolled repository, code changes
-    included, and without this check this function would queue a job for
-    every one of them, spending one of the worker's bounded per-pass claims
-    (`_REVIEW_WORKER_LIMIT`) on a job `_dispatch_one` was always going to
-    terminal-fence `skipped` for "not a plan filing" the moment it was
-    claimed.
+    Refuses to write a row at all when the PR is currently a draft that is
+    not a test lane, closed, or merged — checked HERE, before any write, rather
+    than left for `_check_one` to terminal-fence as `skipped` once claimed. Since
+    plan 0258 EVERY other open pull request is enqueued — a code change, a
+    test lane or a plan filing — and its reviewer position is resolved at claim
+    time, never here: a webhook delivery fires for every pull request in an
+    enrolled repository, and each one gets its review.
 
-    Draft/open/closed/enrollment and the changed-file position are exactly
+    Draft/open/closed and enrollment are exactly
     the attributes that can flip at the SAME head sha with no new commit
     (`ready_for_review`, `reopened`, a repo added to `config/repos.conf`):
     `_enqueue` is idempotent on (repo, pr, head_sha) (plan 0188), so a
@@ -659,7 +654,7 @@ def _enqueue_plan_review(db_path, repo, pr_number, actor, reason):
     here, immediately before.
 
     Returns `_ENQUEUE_QUEUED` once the row is committed; `_ENQUEUE_INELIGIBLE`
-    when the PR is confirmed draft, closed, merged, or not a plan-only change
+    when the PR is confirmed a non-lane draft, closed, or merged
     (correctly nothing to queue, and nothing to retry either);
     `_ENQUEUE_UNAVAILABLE` if the forge or the database could not be reached,
     so the caller answers Forgejo with something other than a `202` for a
@@ -677,19 +672,14 @@ def _enqueue_plan_review(db_path, repo, pr_number, actor, reason):
     if st != 200 or not isinstance(pr_body, dict):
         warn(f"plan-review enqueue: {repo}#{pr_number} unreadable (status {st})")
         return _ENQUEUE_UNAVAILABLE
-    if pr_body.get("state") != "open" or pr_body.get("merged") or pr_body.get("draft"):
+    if pr_body.get("state") != "open" or pr_body.get("merged"):
         return _ENQUEUE_INELIGIBLE
+    if pr_body.get("draft") and not planreview.lane_plan(pr_body):
+        return _ENQUEUE_INELIGIBLE      # a draft that is not a test lane (plan 0258 D1)
     head_sha = ((pr_body.get("head") or {}).get("sha")) or None
     if not head_sha:
         warn(f"plan-review enqueue: {repo}#{pr_number} has no readable head sha")
         return _ENQUEUE_UNAVAILABLE
-    paths, complete, detail = planreview.changed_paths_for_position(forge, repo, pr_number)
-    if not complete:
-        warn(f"plan-review enqueue: {repo}#{pr_number} changed-file list "
-             f"unavailable ({detail})")
-        return _ENQUEUE_UNAVAILABLE
-    if planreview.reviewer_position(paths) != "plan_reviewer":
-        return _ENQUEUE_INELIGIBLE
     try:
         con = planreview._connect(db_path)
         try:
@@ -746,7 +736,7 @@ def _reconcile_plan_reviews(db_path, repos_per_pass=_RECONCILE_REPOS_PER_PASS,
     ANY row — `done`, `held`, `claimed`, or still `queued` — is a no-op
     write here, never a duplicate job. A row sitting `skipped` at that exact
     head is the one exception `_enqueue_or_revive` exists for — see its own
-    docstring. Only a PR whose eligible, plan-only change has no row at all
+    docstring. Only an open, non-draft (or lane) PR with no row at all
     for its current head gets a genuinely fresh one."""
     repos_listed, _errs, _kept = planreview.fleet_repo.read_conf()
     all_repos = sorted(repos_listed) if repos_listed else []
@@ -770,15 +760,13 @@ def _reconcile_plan_reviews(db_path, repos_per_pass=_RECONCILE_REPOS_PER_PASS,
         for repo in chosen:
             prs = _list_open_pulls(forge, repo, prs_per_repo, max_pages_per_repo)
             for pr in prs:
-                if not isinstance(pr, dict) or pr.get("draft"):
+                if not isinstance(pr, dict):
+                    continue
+                if pr.get("draft") and not planreview.lane_plan(pr):
                     continue
                 number = pr.get("number")
                 head_sha = ((pr.get("head") or {}).get("sha")) or None
                 if not number or not head_sha:
-                    continue
-                paths, complete, _reason = planreview.changed_paths_for_position(
-                    forge, repo, number)
-                if not complete or planreview.reviewer_position(paths) != "plan_reviewer":
                     continue
                 _enqueue_or_revive(
                     job_con, repo, number, head_sha, actor="fleet-depsd",
@@ -787,152 +775,174 @@ def _reconcile_plan_reviews(db_path, repos_per_pass=_RECONCILE_REPOS_PER_PASS,
         job_con.close()
 
 
-def _run_plan_review_worker(db_path, limit=_REVIEW_WORKER_LIMIT):
-    """Plan 0189 D2: the bounded worker wake. Calls straight into plan
-    0188's own `_claim_jobs()`/`_dispatch_one()` — the exact functions
-    `fleet-plan-review worker`'s own entry point calls — never a restated
-    claim or a second dispatch path. Exceptions are handled the same way
-    `cmd_worker` handles them: released back to `held`, fenced to this
-    holder, so one job's failure never strands the rest of the claimed
-    batch.
+def _spend_thread(db_path, job, holder, spend, ctx):
+    """One job's spend step, on its own thread and its own connection
+    (connections are not shared across threads). The slots it holds are released
+    by `_spend_one`; a raise sends the job back to `held`, fenced, as
+    `cmd_worker` does."""
+    con = None
+    try:
+        con = planreview._connect(db_path)
+        planreview._spend_one(con, spend)
+    except BaseException as e:                              # noqa: BLE001
+        spend.held.release()
+        reason = f"the worker raised {e.__class__.__name__}: {e}"
+        try:
+            planreview._fenced(con or planreview._connect(db_path), job, holder,
+                               "held", "hold", reason)
+        except BaseException:                               # noqa: BLE001
+            pass
+    finally:
+        if con is not None:
+            con.close()
+        ctx.spend_ended()
 
-    Claims ONE job at a time, immediately before dispatching it, rather
-    than claiming up to `limit` jobs in one batch and then dispatching
-    them in sequence. `DEFAULT_CLAIM_TTL` (`DISPATCH_TIMEOUT` + 600s) is
-    sized for exactly one in-flight dispatch's own headroom (its own
-    comment: "covers the forge reads `_dispatch_one` makes before it ever
-    reaches that call") — never for `limit` of them run back to back. A
-    batch claim of `limit=3` jobs, dispatched one after another, can run
-    up to 3 * `DISPATCH_TIMEOUT` (7200s) past the FIRST claim, while every
-    job's `claimed_at` is stamped at that same first moment: the second and
-    third jobs' claims go stale (past the 3000s TTL) while this worker is
-    still legitimately, sequentially working through them, and a
-    concurrent hand-run `fleet-plan-review worker` would then read them as
-    abandoned and reclaim them out from under this one. Claiming
-    immediately before each dispatch keeps every job's `claimed_at` fresh
-    relative to its own dispatch, so the TTL's one-dispatch margin holds
-    regardless of how many jobs this pass works through.
 
-    Never re-attempts the SAME job twice within one pass. `_claim_jobs`
-    orders by `updated_at` ascending, so a job this pass just held sinks
-    behind every job it has not touched yet — UNLESS it is the only
-    ready job there is, in which case the very next claim in this same
-    `while` loop would hand it straight back, immediately, with no real
-    time having passed. `MAX_DISPATCH_ATTEMPTS` (3) exists to give a
-    TRANSIENT dispatch failure more than one chance, spread across
-    separate passes with real time between them for whatever was
-    transient to clear; reclaiming the one outstanding job up to `limit`
-    times back to back in a single pass would instead burn every one of
-    those attempts in the same few seconds and mark it permanently
-    `failed` for a failure that may have cleared by the NEXT pass, which
-    this one never gave it the chance to reach. Tracked by job id, not by
-    count: two or more DISTINCT jobs may each be claimed once per pass
-    exactly as before (`test_the_worker_claims_one_job_at_a_time_not_a_batch`),
-    this only refuses to claim the one this very pass already attempted.
+def _run_plan_review_worker(db_path, limit=_REVIEW_WORKER_CLAIMS_PER_PASS, ctx=None):
+    """Plan 0189 D2, plan 0320 D3: the worker pass. Calls straight into plan
+    0188's own `_claim_jobs()`/`_check_one()`/`_spend_one()` — the functions
+    `fleet-plan-review worker`'s own entry point reaches through `_dispatch_one` —
+    never a restated claim or a second dispatch path.
+
+    A job is CHECKED on this thread and, once it holds a slot in every pool it
+    needs, SPENT on a thread of its own, so reviews run in parallel up to the
+    pools' sizes. Each spend thread opens its own connection and, when it ends,
+    sets `ctx.review_dirty` so the slot it frees is filled at once, not at the
+    next poll. `ctx=None` (a test, a one-off call) joins every thread before
+    returning.
+
+    Claims ONE job at a time, immediately before that job's own check step,
+    rather than claiming a batch and then working through it.
+    `default_claim_ttl()` (the longest review timeout + 600s) is sized for one
+    dispatch's own headroom; a batch claimed up front would go stale while the
+    pass was still legitimately working through it, and a concurrent hand-run
+    worker would reclaim it. Claiming immediately before each check keeps every
+    job's `claimed_at` fresh relative to its own dispatch.
+
+    Never selects the same job twice in one pass: `seen` holds every id the pass
+    has claimed or skipped and is applied in the SQL (`exclude`). `MAX_DISPATCH_ATTEMPTS`
+    exists to give a transient failure separate passes with real time between
+    them, not to be burned in a few seconds.
+
+    Which job is next, and whether to skip it WITHOUT claiming it (a claim
+    writes two rows): `_peek_jobs` reads the next candidate and its reason. A job
+    waiting for a slot whose blocked pools are all still full (or marked) is
+    skipped, and its `needs` join `reserved`; one that needs a pool an older
+    waiting job holds in `reserved` is skipped, adding nothing. `reserved` is
+    how an older two-pool job is not starved by younger one-pool jobs
+    (ADR-0038 §4); it is not held against mopsus, which only the marker steers.
+    The pass ends when nothing is left or `limit` jobs have
+    been claimed.
 
     Resolves `planreview._forge()` BEFORE claiming anything — exactly
     `cmd_worker`'s own ordering and its own stated reason (bin/fleet-plan-review:
     "a token failure here must not strand jobs this process already claimed,
-    unworked, for the full `--claim-ttl`"). Without this, a token-helper
-    failure surfaces as `_forge()`'s own `sys.exit()` raised from inside
-    `_dispatch_one()` — a `SystemExit`, a `BaseException`. Caught here, once,
-    before any claim: the jobs claimed below are jobs this worker can
-    actually attempt.
+    unworked, for the full `--claim-ttl`").
 
-    Takes `planreview._orch_mod().review_quota_hold(repo, "plan_reviewer")`
-    immediately after claiming, before `_dispatch_one` ever reaches the
-    forge: `_dispatch_one` itself never calls it (see this file's own
-    module-header comment on why that gate belongs HERE, not there), and an
-    unattended wake — a timer, a webhook, nobody watching — is exactly the
-    caller `review_quota_hold` exists to stop from spending while the
-    owner's session/weekly/model gates are closed, the same way
-    `bin/orchestrator`'s own first-attempt review loop already stops before
-    its OWN call to `dispatch_review()`. Fenced back to `held` with no
-    attempt bump — a closed gate is not a dispatch failure `_dispatch_one`
-    ever saw, so it must not spend one of `MAX_DISPATCH_ATTEMPTS`.
+    Passes `_check_one` a `quota_hold` that calls
+    `planreview._orch_mod().review_quota_hold(repo, position)`: it is asked once
+    the job's OWN position is resolved (plan 0258 D1), before the pools and any
+    spend. A hand-run `fleet-plan-review worker` passes none: an unattended wake
+    — a timer, a webhook, nobody watching — is what the gate exists to stop from
+    spending while the owner's session/weekly/model gates are closed. A free
+    slot is never permission to spend: a closed gate is a `held` job, with no
+    attempt bump, whatever the pools hold.
 
-    Every per-job dispatch is wrapped in `except BaseException`, not
-    `except Exception`: `_dispatch_one` is loaded from `bin/fleet-plan-review`
-    and calls through it into `bin/orchestrator`/`bin/mopsus`, and nothing
-    guarantees every `sys.exit()` reachable from there is the one already
-    guarded above (`_forge()`'s own). An uncaught `SystemExit` from ANY of
-    those calls is a `BaseException` no `except Exception` stops — it would
-    propagate out of this daemon thread (via `_review_loop`'s own call to
-    this function) and kill it silently, stopping every future
-    reconciliation and worker pass on this resident service while
-    `/healthz` keeps reporting healthy and the webhook route keeps
-    answering `202`. `_review_loop` itself catches `BaseException` around
-    this call too, so a `SystemExit` raised here — before a job is even
-    claimed, or after `_claim_jobs` itself raises — still cannot kill the
-    thread."""
+    Every per-job check is wrapped in `except BaseException`, not
+    `except Exception`: `_check_one` calls through `bin/fleet-plan-review` into
+    `bin/orchestrator`/`bin/mopsus`, and an uncaught `SystemExit` from any of
+    those would propagate out of this daemon thread and kill it silently while
+    `/healthz` keeps reporting healthy. `_review_loop` catches `BaseException`
+    around this call too."""
     try:
         planreview._forge()
     except SystemExit as e:
         warn(f"plan-review worker: forge unavailable ({e}) — "
              "claiming no jobs this pass")
         return
+    rs = planreview.reviewslots
     con = planreview._connect(db_path)
     holder = f"fleet-depsd:{os.getpid()}"
     claimed = 0
-    done = 0
-    attempted_ids = set()
-    # The reason text this worker itself last gave for holding a job,
-    # keyed by job id — the ONLY place that reason survives a same-pass
-    # reclaim: `_claim_jobs`'s own "claim" transition nulls `reason`
-    # unconditionally the instant it reclaims a `held` row, before this
-    # loop ever sees the row again, so there is nothing left in `fleet.db`
-    # to read it back from by the time the repeat is detected below.
-    held_reason = {}
+    started = 0
+    seen = set()
+    reserved = set()
+    threads = []
+    claim_ttl = planreview.default_claim_ttl()
+    standalone = ctx is None
+    if standalone:
+        ctx = _Ctx(db_path, "")
+    quota_hold = lambda repo, position: \
+        planreview._orch_mod().review_quota_hold(repo, position)         # noqa: E731
+    db_file = planreview._db_file(con) or db_path
+
+    def still_waiting(blocked):
+        marked = rs.wanted_pools()
+        return all(p in marked or rs.free(p, db_file) == 0 for p in blocked)
+
+    full_claims = 0
     while claimed < limit:
-        jobs = planreview._claim_jobs(con, holder, 1, planreview.DEFAULT_CLAIM_TTL)
+        if ctx.restart_pending:
+            break                          # a restart is admitted: start nothing new
+        if all(rs.free(p, db_file) == 0 for p in rs.POOLS):
+            if full_claims >= _REVIEW_WORKER_CLAIMS_WHEN_FULL:
+                break                      # every pool is full: nothing else can spend
+        peek = planreview._peek_jobs(con, claim_ttl, exclude=seen, limit=1)
+        if not peek:
+            break
+        cand = peek[0]
+        waiting = rs.parse_slot_wait(cand["reason"])
+        if waiting is not None:
+            blocked, needs = waiting
+            if rs.is_fairness_wait(cand["reason"]):
+                # It never missed on its own: an older job held these pools back.
+                # It reserves nothing, and is skipped only while that still holds.
+                if needs & reserved:
+                    seen.add(cand["id"])
+                    continue
+            elif still_waiting(blocked):
+                seen.add(cand["id"])
+                reserved |= needs
+                continue
+            elif needs & reserved:
+                seen.add(cand["id"])
+                continue
+        jobs = planreview._claim_jobs(con, holder, 1, claim_ttl,
+                                      exclude=seen, only=cand["id"])
+        seen.add(cand["id"])
         if not jobs:
-            break
-        job = jobs[0]
-        if job["id"] in attempted_ids:
-            # The only ready job left is one this very pass already
-            # attempted. `_claim_jobs` has ALREADY flipped it to `claimed`
-            # by the time this is seen — that transition commits on its
-            # own — so this must release it back to `held` before
-            # stopping, rather than leave it stranded `claimed` (and so
-            # unreachable by anyone else) for the rest of
-            # `DEFAULT_CLAIM_TTL`. Reclaiming it again right now would not
-            # be a later, separately-timed retry, so stop here and let a
-            # future pass (the next poll, or a fresh wake) give it one —
-            # with the reason this worker actually saw restored, not the
-            # blank `_claim_jobs`'s own reclaim just left it with.
-            planreview._fenced(con, job, holder, "held", "hold",
-                               held_reason.get(job["id"]) or
-                               "already attempted once this pass — leaving "
-                               "it for a later, separately-timed pass")
-            break
-        attempted_ids.add(job["id"])
-        claimed += 1
-        hold = planreview._orch_mod().review_quota_hold(job["repo"], "plan_reviewer")
-        if hold:
-            held_reason[job["id"]] = hold
-            planreview._fenced(con, job, holder, "held", "hold", hold)
             continue
+        job = jobs[0]
+        claimed += 1
+        if all(rs.free(p, db_file) == 0 for p in rs.POOLS):
+            full_claims += 1
         try:
-            planreview._dispatch_one(con, job, holder)
-            done += 1
+            spend = planreview._check_one(con, job, holder, quota_hold=quota_hold,
+                                         reserved=reserved)
         except BaseException as e:                          # noqa: BLE001
-            reason = f"the worker raised {e.__class__.__name__}: {e}"
-            held_reason[job["id"]] = reason
-            planreview._fenced(con, job, holder, "held", "hold", reason)
-        else:
-            # `_dispatch_one` holds for plenty of reasons of its own (CI
-            # pending, the mopsus slot held, an unreadable forge read) with
-            # no exception at all — read back whatever it just wrote so
-            # THAT reason, not a generic one, survives if this same job
-            # resurfaces as the only candidate later in this pass.
-            row = con.execute(
-                "SELECT reason FROM plan_review_job WHERE id=? AND state='held'",
-                (job["id"],)).fetchone()
-            if row:
-                held_reason[job["id"]] = row[0]
+            planreview._fenced(con, job, holder, "held", "hold",
+                               f"the worker raised {e.__class__.__name__}: {e}")
+            continue
+        if spend is None:
+            continue
+        ctx.spend_started()
+        t = threading.Thread(target=_spend_thread,
+                             args=(db_path, job, holder, spend, ctx), daemon=True)
+        try:
+            t.start()
+        except BaseException:                               # noqa: BLE001
+            spend.held.release()
+            ctx.spend_ended()
+            raise
+        started += 1
+        threads.append(t)
+    if standalone:
+        for t in threads:
+            t.join()
+    con.close()
     if claimed:
         print(f"fleet-depsd: plan-review worker claimed {claimed} job(s), "
-              f"{done} completed without raising")
+              f"started {started} review(s)")
 
 
 # ------------------------------------------------------------------- D2/D3
@@ -993,7 +1003,63 @@ class _Ctx:
         # `cmd_serve`, so a slow or waiting review can never delay the
         # dependency recompute a push triggers.
         self.review_dirty = threading.Event()
+        # Plan 0267: (repo, number) pairs whose mergebot statuses a delivery
+        # asked for, drained by `_deps_loop` on its own thread. A set, so a
+        # repeat while one is waiting collapses into one run.
+        self.deps_lock = threading.Lock()
+        self.deps_wanted = {}            # insertion-ordered set of pairs
+        self.deps_event = threading.Event()
         self.lease_id = None
+        # Plan 0282 D2: set while a worker thread is mid-pass, so the
+        # self-restart never ends the loop under a review or a `fleet-deps
+        # pr` run it would kill.
+        self.review_busy = threading.Event()
+        self.deps_busy = threading.Event()
+        # Plan 0320 D3: `review_busy` stays set while the pass OR any spend
+        # thread it started runs, so the self-restart never ends the loop under
+        # a review in flight. Cleared by whichever of the two ends last.
+        self.spend_lock = threading.Lock()
+        self.spend_count = 0
+        self.pass_running = False
+        # Set by `_SelfRestart` once a restart is admitted: the review pass then
+        # claims no job and starts no spend, so the running spends can end.
+        self.restart_pending = False
+
+    def pass_started(self):
+        with self.spend_lock:
+            self.pass_running = True
+            self.review_busy.set()
+
+    def pass_ended(self):
+        with self.spend_lock:
+            self.pass_running = False
+            if self.spend_count == 0:
+                self.review_busy.clear()
+
+    def spend_started(self):
+        with self.spend_lock:
+            self.spend_count += 1
+            self.review_busy.set()
+
+    def spend_ended(self):
+        with self.spend_lock:
+            self.spend_count -= 1
+            if self.spend_count == 0 and not self.pass_running:
+                self.review_busy.clear()
+        self.review_dirty.set()          # the slots it held are free: fill them now
+
+    def want_deps(self, repo, number):
+        with self.deps_lock:
+            self.deps_wanted[(repo, number)] = True
+        self.deps_event.set()
+
+    def take_deps(self):
+        with self.deps_lock:
+            for pair in self.deps_wanted:
+                del self.deps_wanted[pair]
+                return pair
+            self.deps_event.clear()
+        return None
 
 
 def _peer_allowed(ctx, addr):
@@ -1017,6 +1083,11 @@ def _send_json(handler, status, obj):
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
+    # A caller that set `close_connection` is about to drop the socket (a body
+    # it refused to read is still in the stream). Say so, as plan 0241 D5 asks
+    # for the 413: an HTTP/1.1 client told nothing would reuse the connection.
+    if getattr(handler, "close_connection", False) is True:
+        handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -1111,13 +1182,12 @@ def _handle_pull_request_webhook(handler, ctx, delivery, repo, payload):
     HTTP request"). `ctx.review_dirty` only wakes that thread; it never
     runs anything itself.
 
-    A delivery for a draft, closed, merged, or non-plan-only PR is 204, the
+    A delivery for a non-lane draft, closed, or merged PR is 204, the
     same "nothing to do" answer as an out-of-allowlist action —
     `_enqueue_plan_review` refuses to write a row for one (see its own
     docstring for how a LATER delivery at that same head, once the PR is
     confirmed eligible again, revives rather than finds that `skipped` row
-    unchanged — except when it was skipped for being non-plan-only, which
-    cannot change at a fixed head)."""
+    unchanged)."""
     action = payload.get("action") or ""
     raw_number = payload.get("number")
     if raw_number is None:
@@ -1130,6 +1200,9 @@ def _handle_pull_request_webhook(handler, ctx, delivery, repo, payload):
             or not planreview._enrolled(repo)):
         _log_webhook(delivery, repo, 204)
         return _send_json(handler, 204, {})
+    # Plan 0267: only the pair is recorded — the head and body in the
+    # delivery are never acted on; `fleet-deps pr` reads the PR from the forge.
+    ctx.want_deps(repo, number)
     outcome = _enqueue_plan_review(
         ctx.db_path, repo, number, actor="fleet-depsd",
         reason=f"webhook delivery: pull_request {action}")
@@ -1558,6 +1631,51 @@ def _print_once(result, dry_run):
         print(f"  WAKE {repo} {plan}")
 
 
+# Plan 0267: the program that posts mergebot's statuses. This daemon never holds
+# mergebot's token; it spawns the one program that is allowed to.
+DEPS_CMD = [str(BIN / "fleet-deps")]
+DEPS_RUN_TIMEOUT = 300
+
+
+def _run_deps_pair(repo, number):
+    """Run `fleet-deps pr <repo> <number>` once. A non-zero exit or a timeout
+    is logged and not retried: the sweep is the backstop."""
+    try:
+        r = subprocess.run(DEPS_CMD + ["pr", repo, str(number)],
+                           capture_output=True, text=True, timeout=DEPS_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        warn(f"fleet-deps pr {repo}#{number} timed out after {DEPS_RUN_TIMEOUT}s")
+        return
+    except OSError as e:
+        warn(f"fleet-deps pr {repo}#{number} could not start ({e.__class__.__name__})")
+        return
+    if r.returncode != 0:
+        warn(f"fleet-deps pr {repo}#{number} exited {r.returncode}")
+
+
+def _deps_loop(ctx, stop):
+    """Plan 0267: the resident service's third worker thread — runs the
+    recorded pairs one at a time, never on the HTTP thread or the recompute
+    loop's."""
+    while not stop["now"]:
+        if not ctx.deps_event.wait(1):
+            continue
+        # Plan 0282: busy BEFORE the pair leaves the queue, so there is no
+        # instant at which a pair is taken and the flag is still clear.
+        ctx.deps_busy.set()
+        try:
+            pair = ctx.take_deps()
+            if pair is None:
+                continue
+            try:
+                _run_deps_pair(*pair)
+            except BaseException as e:                          # noqa: BLE001
+                warn(f"fleet-deps worker raised {e.__class__.__name__}: "
+                     f"{str(e)[:160]} — continuing")
+        finally:
+            ctx.deps_busy.clear()
+
+
 def _review_loop(ctx, stop, db_path, poll):
     """Plan 0189 D2: the resident service's second worker loop — reconciles,
     then drains a bounded worker pass, on its OWN thread, never the
@@ -1584,18 +1702,106 @@ def _review_loop(ctx, stop, db_path, poll):
         now = time.time()
         if ctx.review_dirty.is_set() or now - last_pass >= poll:
             ctx.review_dirty.clear()
+            ctx.pass_started()                   # plan 0282 D2, plan 0320 D3
             try:
-                _reconcile_plan_reviews(db_path)
-            except BaseException as e:                          # noqa: BLE001
-                warn(f"plan-review reconcile raised {e.__class__.__name__}: "
-                     f"{str(e)[:160]} — continuing")
-            try:
-                _run_plan_review_worker(db_path)
-            except BaseException as e:                          # noqa: BLE001
-                warn(f"plan-review worker raised {e.__class__.__name__}: "
-                     f"{str(e)[:160]} — continuing")
+                try:
+                    _reconcile_plan_reviews(db_path)
+                except BaseException as e:                      # noqa: BLE001
+                    warn(f"plan-review reconcile raised {e.__class__.__name__}: "
+                         f"{str(e)[:160]} — continuing")
+                try:
+                    _run_plan_review_worker(db_path, ctx=ctx)
+                except BaseException as e:                      # noqa: BLE001
+                    warn(f"plan-review worker raised {e.__class__.__name__}: "
+                         f"{str(e)[:160]} — continuing")
+            finally:
+                ctx.pass_ended()
             last_pass = time.time()
         time.sleep(1)
+
+
+# Plan 0282 D3: `sysexits.h` EX_TEMPFAIL. Non-zero on purpose —
+# launchd/org.eunomia.fleet-depsd.plist relaunches only on a non-zero exit
+# (`KeepAlive {SuccessfulExit: false}`); 0 stays "a signal stop that stays
+# stopped", 1 stays "refused to start".
+RESTART_EXIT = 75
+_RESTART_BACKOFF_CAP = 8
+
+
+class _SelfRestart:
+    """Plan 0282: decides, once per loop tick, whether this process should end
+    its own loop because the worktree its code was loaded from has moved.
+    Holds no fact: a kill at any instant loses nothing (Principle 2)."""
+
+    def __init__(self, poll, now):
+        self.poll = poll
+        self.worktree, self.loaded = watch._watcher_worktree()
+        if self.worktree is None:
+            warn("could not resolve the git worktree this code was loaded "
+                 "from — self-restart on merge is disabled this run")
+        self.next_head_check = now + poll
+        self.moved = False
+        self.pending = False           # a restart was admitted and waits for the spends
+        self.backoff = 1               # polls between _restart_check calls
+        self.next_restart_check = 0.0
+
+    def _head(self):
+        ok, head = watch._git(self.worktree, "rev-parse", "HEAD")
+        return head if ok and head else None
+
+    def step(self, ctx, now, fp_changed):
+        """Returns True when the loop should end for a restart.
+
+        `watch._restart_check` runs even while a review is in flight, at its
+        existing backoff (plan 0320 D3). A `restart` decision sets
+        `ctx.restart_pending`, which stops the review pass claiming jobs or
+        starting spends so the running ones can end; a decline (`dirty`,
+        `attached`, `not-a-repo`, `missing`, `unfetchable`) clears it, and so does
+        the worktree moving back, so reviews run for as long as a restart stays
+        declined. The check runs again, with `_busy`, immediately before the
+        restart."""
+        if not self.worktree or not self.loaded:
+            ctx.restart_pending = False
+            return False
+        if not self.moved:
+            if not fp_changed and now < self.next_head_check:
+                return False
+            self.next_head_check = now + self.poll
+            head = self._head()
+            if not head or head == self.loaded:
+                return False
+            self.moved = True
+            self.backoff = 1
+            self.next_restart_check = now
+        if now < self.next_restart_check:
+            return False
+        head = self._head()
+        if not head or head == self.loaded:
+            self.moved = False             # moved back, or unreadable
+            self.pending = False
+            ctx.restart_pending = False
+            return False
+        if self.pending and self._busy(ctx):
+            return False                   # admitted already: wait for the spends to end
+        decision, message = watch._restart_check(self.worktree, head)
+        if decision != "restart":
+            warn(message)
+            self.pending = False
+            ctx.restart_pending = False
+            self.backoff = min(self.backoff * 2, _RESTART_BACKOFF_CAP)
+            self.next_restart_check = now + self.backoff * self.poll
+            return False
+        self.pending = True
+        ctx.restart_pending = True
+        if self._busy(ctx):                # also: the check above can take seconds
+            return False
+        print(f"fleet-depsd: restarting — {message}", flush=True)
+        return True
+
+    @staticmethod
+    def _busy(ctx):
+        return (ctx.review_busy.is_set() or ctx.deps_busy.is_set()
+                or watch._launched_still_running())
 
 
 def cmd_serve(args):
@@ -1628,9 +1834,13 @@ def cmd_serve(args):
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     stop = {"now": False}
+    restarter = _SelfRestart(poll, time.time())
+    restart = False
     review_thread = threading.Thread(
         target=_review_loop, args=(ctx, stop, db_path, poll), daemon=True)
     review_thread.start()
+    deps_thread = threading.Thread(target=_deps_loop, args=(ctx, stop), daemon=True)
+    deps_thread.start()
 
     def _stop(signum, _frame):
         stop["now"] = True
@@ -1678,7 +1888,13 @@ def cmd_serve(args):
                     ctx.attest_token = token
                 else:
                     next_token_try = now + poll
+            prev_fp = last_pin_advanced_fp
             last_pin_advanced_fp = _check_pin_advanced(ctx, last_pin_advanced_fp)
+            if not stop["now"] and restarter.step(
+                    ctx, now, last_pin_advanced_fp != prev_fp):
+                restart = True
+                stop["now"] = True
+                continue
             if ctx.dirty.is_set() or now - last_poll >= poll:
                 ctx.dirty.clear()
                 try:
@@ -1695,7 +1911,7 @@ def cmd_serve(args):
             warn(f"service lease {lease_id} would not release — a restart "
                  "will refuse until it expires or is released by hand")
         os.close(lockfd)
-    return 0
+    return RESTART_EXIT if restart else 0
 
 
 def main(argv=None):

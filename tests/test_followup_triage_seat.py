@@ -54,6 +54,69 @@ def _events(fdir):
     return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
 
 
+# A minimal stand-in for operator/talos's `dispatch-review.py` (plan 0256 D1):
+# just the names `bin/fleet-followups` reads from it. Defaults to "absent"
+# (no evidence filed); a test overrides `repo_access_state` on the loaded
+# module (`mod._talos_mod()`) for its own scenario. Never touches the real
+# `~/agent` install.
+FAKE_TALOS = '''
+class ReviewStopped(Exception):
+    def __init__(self, outcome, message, recordable=True):
+        super().__init__(message)
+        self.outcome = outcome
+        self.recordable = recordable
+
+
+SHARED_TREE = {shared!r}
+CALLS = []
+_USAGE = {{"usage": None}}
+
+
+def _usage_begin():
+    _USAGE["usage"] = None
+
+
+def _usage_take():
+    u = _USAGE["usage"]
+    _USAGE["usage"] = None
+    return u, 1
+
+
+def repo_access_state(harness):
+    return "absent", f"the evidence has no entry for {{harness}}: its probe " \\
+        "has not been filed"
+
+
+def review_subscription_ordinal(args, reviewer, prompt, repo=None, timeout=None):
+    # Mirrors the real dispatch-review.py (talos commit 30569db073): the
+    # wrapper `job` it would send carries `access: "repo"` and the checkout's
+    # own keys ONLY when `repo` is given — never set by the caller.
+    job = {{"prompt": prompt, "model": reviewer["model"], "effort": args.effort,
+           "timeout": timeout}}
+    if repo is not None:
+        job.update(access="repo", checkout=repo["checkout"],
+                   base_sha=repo["base_sha"], head_sha=repo["head_sha"])
+    CALLS.append({{"args": args, "reviewer": dict(reviewer), "prompt": prompt,
+                  "repo": dict(repo) if repo else repo, "timeout": timeout,
+                  "job": job}})
+    _USAGE["usage"] = {{"in": 5, "cached": "unknown", "cache_write": "unknown", "out": 7}}
+    return "STUB-VERDICT", "subscription", None
+'''
+
+
+@pytest.fixture
+def talos(fleet, monkeypatch):
+    """Writes the stand-in and points `FLEET_TALOS_DISPATCH_REVIEW` at it.
+    Reach the loaded module, after a call that needs it, through
+    `mod._talos_mod()`."""
+    shared = fleet / "talos-shared"
+    (shared / "checkouts").mkdir(parents=True)
+    path = fleet / "fake-dispatch-review.py"
+    path.write_text(FAKE_TALOS.format(shared=str(shared)))
+    monkeypatch.setenv("FLEET_TALOS_DISPATCH_REVIEW", str(path))
+    return path
+
+
 # -------------------------------------------- the seat itself (bin/fleet-models)
 
 
@@ -201,14 +264,42 @@ def test_a_configured_claude_seat_overrides_the_default(fleet):
     assert runner.name == "sub-opus"
 
 
-def test_a_non_claude_seat_is_refused_naming_the_missing_sandbox(fleet):
+def test_a_non_claude_seat_with_no_filed_probe_is_refused(fleet, talos):
+    """Plan 0256 D1: a codex/muse/antigravity seat no longer dies on "needs
+    its own confined-reader sandbox" — it runs through operator/talos's own
+    harness instead, and is refused only because no evidence has been
+    filed yet (the stub's default `repo_access_state`)."""
     fm = _fm(fleet)
     con = fm.connect()
     fm.set_runner(con, REPO, "followup_triage", "sub-codex")
     con.close()
     mod = _followups(fleet)
-    with pytest.raises(mod.Refused, match="confined-reader sandbox"):
+    with pytest.raises(mod.Refused, match="probe has not been filed"):
         mod.resolve_runner(repo=REPO)
+
+
+def test_a_refused_talos_state_carries_talos_own_reason(fleet, talos):
+    fm = _fm(fleet)
+    con = fm.connect()
+    fm.set_runner(con, REPO, "followup_triage", "sub-codex")
+    con.close()
+    mod = _followups(fleet)
+    mod._talos_mod().repo_access_state = lambda h: (
+        "refused", "the installed codex profile is not this repository's")
+    with pytest.raises(mod.Refused, match="the installed codex profile is not "
+                       "this repository's"):
+        mod.resolve_runner(repo=REPO)
+
+
+def test_an_ok_talos_state_allows_the_runner_unchanged(fleet, talos):
+    fm = _fm(fleet)
+    con = fm.connect()
+    fm.set_runner(con, REPO, "followup_triage", "sub-codex")
+    con.close()
+    mod = _followups(fleet)
+    mod._talos_mod().repo_access_state = lambda h: ("ok", "")
+    runner = mod.resolve_runner(repo=REPO)
+    assert runner is mod._orch_mod().RUNNERS["sub-codex"]
 
 
 def test_the_env_override_still_sits_above_the_seat(fleet, monkeypatch):

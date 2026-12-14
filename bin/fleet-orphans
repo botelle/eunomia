@@ -52,6 +52,8 @@ Config (env):
   FLEET_TOKEN_CMD     command printing a Forgejo token (default
                       ~/bin/fetch-forgejo-token.sh) — GET-only, see below.
   FLEET_NTFY_URL      push endpoint for first-sight orphans and exit-2 alerts
+  FLEET_ANGELIA_URL/APP/USER, FLEET_ANGELIA_TOKEN_CMD
+                      angelia, tried first; FLEET_NTFY_URL is the fallback
 
 A repository whose `config/repos.conf` row carries `no-orphan-scan` is left
 out of the scan, under `--all` too, and named on a `not scanned` line. An
@@ -893,21 +895,49 @@ def _notify(title, body):
     fallback below still returns True (an unconfigured watcher must keep
     consuming its one-shot the way it always has) but the RECORD reflects the
     truth, matching bin/orchestrator's own reading of a blank channel."""
+    try:
+        # Plan 0283: a digest or log page is recorded, not sent; True so the
+        # caller does not retry it.
+        if orch.hold_back(title, body, extra={"unit": UNIT}):
+            return True
+    except Exception:                                     # noqa: BLE001
+        pass
+    angelia = os.environ.get("FLEET_ANGELIA_URL", "").strip()
     url = os.environ.get("FLEET_NTFY_URL", "")
-    if not url:
+    if not angelia and not url:
         print(f"fleet-orphans: NOTIFY {title} — {body}", file=sys.stderr)
         _record_page(title, body, False, "no channel configured")
         return True
+    # angelia first, ntfy the fallback -- the order every other pager keeps,
+    # and the send is bin/orchestrator's own `send_angelia`, so "delivered"
+    # means a `sent` count of at least one here too. Until 2026-11 this pager
+    # spoke ntfy only, so the angelia keys on its unit would have done nothing.
+    detail = ""
+    if angelia:
+        try:
+            ok, why = orch.send_angelia(title, body)
+        except Exception as e:                            # noqa: BLE001
+            ok, why = False, e.__class__.__name__
+        if ok:
+            _record_page(title, body, True, f"angelia {why}".strip())
+            return True
+        detail = f"angelia: {why}"
+    if not url:
+        print(f"fleet-orphans: NOTIFY(failed) {title} — {body}", file=sys.stderr)
+        _record_page(title, body, False, detail)
+        return False
     try:
         req = urllib.request.Request(url, data=f"{title}: {body}".encode(), method="POST")
         urllib.request.urlopen(req, timeout=5).read()
-        _record_page(title, body, True)
+        _record_page(title, body, True, f"ntfy after {detail}" if detail else "")
         return True
     except Exception as e:
         print(f"fleet-orphans: NOTIFY(failed) {title} — {body}", file=sys.stderr)
         # exception CLASS NAME only (plan 0058) -- never str(e), which can
         # echo a host or a token-bearing query string into this durable file.
-        _record_page(title, body, False, e.__class__.__name__)
+        _record_page(title, body, False,
+                     f"{detail}; ntfy {e.__class__.__name__}" if detail
+                     else e.__class__.__name__)
         return False
 
 

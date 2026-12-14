@@ -232,6 +232,13 @@ class Scenario:
             "FLEET_WATCH_REPOS": REPO,
         })
         (self.root / "home").mkdir(exist_ok=True)
+        # Plan 0283 classes `Orchestrator stopped` as a log line, which is
+        # recorded and not pushed. These rows read the push to check the stop
+        # was announced, so they run under a table with no rules: every title
+        # falls through to `page`.
+        pages_conf = self.root / "pages.conf"
+        pages_conf.write_text("")
+        env["EUNOMIA_PAGES_CONF"] = str(pages_conf)
         # Loopback only. A row that reached anything else would spend real
         # quota or need a credential, which is the whole point of the fakes.
         # Only the forge/ntfy seams are checked: the CI runner ambiently sets

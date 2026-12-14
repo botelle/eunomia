@@ -38,11 +38,11 @@ def test_a_question_with_no_options_key_emits_an_empty_list(tmp_path):
 
 def test_a_question_carrying_a_secret_emits_no_plan_question_event(tmp_path):
     mod, calls, forge, rc = Q._go(
-        tmp_path, Q._block(dict(Q.GOOD, question=f"is {S.TOKEN} right?")),
+        tmp_path, Q._block(dict(Q.GOOD, question=f"is {Q.GHP} right?")),
         [S._pull(n=5)])
     assert [e[0] for e in calls["emit"]] == ["plan-failed"]
     assert "plan-question" not in [e[0] for e in calls["emit"]]
-    assert S.TOKEN not in json.dumps(calls["emit"])
+    assert Q.GHP not in json.dumps(calls["emit"])
 
 
 # ------------------------------------------------- bin/fleet-events pass-through

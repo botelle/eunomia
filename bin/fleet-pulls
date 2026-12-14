@@ -223,15 +223,23 @@ def _repo_digest(repos):
 
 _SYNC_COLUMNS = ("attempted_at", "succeeded_at", "error", "complete_through",
                   "backfill_page", "walk_started_at", "repos_digest",
-                  "window_since", "window_page")
+                  "window_since", "window_page", "window_started_at")
+
+
+def _select_sync(con):
+    """The `pull_request_sync` row as a dict, or None when there is no row. A
+    column the table does not have yet reads as NULL: a database written before
+    plan 0278 has no `window_started_at` until one fleet-collect sweep adds it,
+    and a read-only `status` must not exit 2 in the meantime."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(pull_request_sync)")}
+    cols = ", ".join(c if c in have else f"NULL AS {c}" for c in _SYNC_COLUMNS)
+    row = con.execute(f"SELECT {cols} FROM pull_request_sync WHERE id=1").fetchone()
+    return None if row is None else dict(zip(_SYNC_COLUMNS, row))
 
 
 def _read_sync(con):
-    row = con.execute(
-        f"SELECT {', '.join(_SYNC_COLUMNS)} FROM pull_request_sync WHERE id=1").fetchone()
-    if row is None:
-        return dict.fromkeys(_SYNC_COLUMNS)
-    return dict(zip(_SYNC_COLUMNS, row))
+    row = _select_sync(con)
+    return dict.fromkeys(_SYNC_COLUMNS) if row is None else row
 
 
 def _write_sync(con, now, fields):
@@ -370,6 +378,10 @@ def _run_window(con, forge, owner, conf_set, state, deadline, now, sweep_started
     if state["window_since"] is None:
         state["window_since"] = _iso_minus(state["complete_through"], OVERLAP_SECONDS)
         state["window_page"] = 1
+        # Plan 0278 D11: the window's own start. A window resumed three sweeps
+        # later must finish at THIS time, or a pull request updated after it
+        # began and before it finished falls between two windows.
+        state["window_started_at"] = sweep_started
     page = state["window_page"]
     since = state["window_since"]
     while True:
@@ -381,7 +393,13 @@ def _run_window(con, forge, owner, conf_set, state, deadline, now, sweep_started
         _ingest_page(con, body, conf_set, now, counts)
         con.commit()
         if len(body) < PAGE:
-            state["complete_through"] = sweep_started
+            # A window pending at the upgrade to plan 0278 has no recorded start.
+            # Its pages may have been read sweeps ago, so no later time is safe:
+            # the watermark stays where it was and the next window re-reads from
+            # it (a little re-reading, never a skipped update).
+            if state["window_started_at"]:
+                state["complete_through"] = state["window_started_at"]
+            state["window_started_at"] = None
             state["window_since"] = None
             state["window_page"] = None
             return state
@@ -516,9 +534,8 @@ def _connect(db):
 
 def cmd_status(args):
     con = _connect(args.db)
-    sync_row = con.execute(
-        f"SELECT {', '.join(_SYNC_COLUMNS)} FROM pull_request_sync WHERE id=1").fetchone()
-    sync_dict = dict(zip(_SYNC_COLUMNS, sync_row)) if sync_row else dict.fromkeys(_SYNC_COLUMNS)
+    sync_row = _select_sync(con)
+    sync_dict = sync_row if sync_row else dict.fromkeys(_SYNC_COLUMNS)
     by_state = dict(con.execute(
         "SELECT state, COUNT(*) FROM pull_request GROUP BY state").fetchall())
     marked = con.execute(

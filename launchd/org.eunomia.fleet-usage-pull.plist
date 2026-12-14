@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  fleet-usage pull — opshost takes every host's job-usage files once a minute (plan 0269).
+
+  Install (opshost only — the ledger host). The log directory must exist first:
+  launchd does not create it, and a missing StandardOutPath silently prevents the
+  job from starting.
+    mkdir -p ~/dev/.fleet/usage
+    cp launchd/org.eunomia.fleet-usage-pull.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.eunomia.fleet-usage-pull.plist
+  Then install the agent on every host, opshost included, with `fleet-usage install
+  <host>` (docs/operating.md). This unit is the pull side only.
+
+  One ssh per remote host per cycle, BatchMode, no master: three hosts at one
+  dial a minute is 4,320 dials a day. A cycle that overruns is not overlapped —
+  launchd does not start a second copy of a running job, and the program holds
+  its own lock besides.
+
+  RUNS FROM THE PINNED WORKTREE, not ~/dev/eunomia (see org.eunomia.fleet-collect.plist
+  for the incident). The pin is the source of the agent it pushes to the hosts.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.eunomia.fleet-usage-pull</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/operator/.local/share/pins/eunomia/bin/fleet-usage</string>
+    <string>pull</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>60</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/operator/dev/.fleet/usage/pull.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/operator/dev/.fleet/usage/pull.log</string>
+</dict>
+</plist>

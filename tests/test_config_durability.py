@@ -924,6 +924,19 @@ def test_the_rebuild_drop_tuple_is_derived_tables_and_never_a_durable_one(fleet)
     dropped = set(re.findall(r'"(\w+)"', m.group(1)))
     assert dropped <= collect.DERIVED_TABLES
     assert not dropped & collect.DURABLE_TABLES
-    # the five that outlive a bump are exactly the forge-derived ones
+    # the eight that outlive a bump are exactly the ones whose source is not the
+    # transcripts: the forge-derived ones, and the three fleet-usage tables
+    # (plan 0269), which `fleet-collect` rebuilds from the mirror of each
+    # host's usage files rather than from anything a rebuild drops.
     assert collect.DERIVED_TABLES - dropped == {
-        "ci_task", "ci_log", "ci_sync", "pull_request", "pull_request_sync"}
+        "ci_task", "ci_log", "ci_sync", "pull_request", "pull_request_sync",
+        "job_usage", "host_usage", "usage_pull"}
+
+
+def test_host_setting_tables_are_durable_and_user_version_is_unchanged(tmp_path, fleet):
+    """Plan 0286: additive tables, no SCHEMA_VERSION bump."""
+    collect, con = _full_schema(tmp_path)
+    assert {"host_setting", "host_setting_change"} <= collect.DURABLE_TABLES
+    assert not {"host_setting", "host_setting_change"} & collect.DERIVED_TABLES
+    assert {"host_setting", "host_setting_change"} <= _all_tables(con)
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 0   # SCHEMA does not set it

@@ -326,6 +326,9 @@ class _ForgeDouble:
     def get_branch_protections(self, repo):
         return self("GET", f"/repos/{repo}/branch_protections")
 
+    def get_branch(self, repo, name):
+        return self("GET", f"/repos/{repo}/branches/{name}")
+
     def list_contents(self, repo, dir, ref=None):
         q = f"?ref={ref}" if ref else ""
         return self("GET", f"/repos/{repo}/contents/{dir}{q}")
@@ -3559,9 +3562,9 @@ def _rd_world(tmp_path, pulls=None, comments=None, plan_text=PLAN, branches=(),
             reads.append(int(m.group(1)))
             if per_pr is not None:
                 return 200, list(per_pr.get(int(m.group(1)), []))
-        m = re.search(r"/contents/plans/[^?]*\?ref=(feat/[^&]+)", path)
-        if m:
-            return (200, _contents_file(plan_text)) if m.group(1) in branches \
+        m = re.search(r"/branches/(feat/[^?&]+)$", path)
+        if m:                      # `_branch_on_origin` asks for the branch itself
+            return (200, {"name": m.group(1)}) if m.group(1) in branches \
                 else (404, None)
         return base(method, path, body, token)
     _wire(mod, api, orch)
@@ -3768,10 +3771,10 @@ def test_an_unreadable_origin_means_no_redispatch(tmp_path):
     class Forge:
         def __init__(self, f): self.f = f
         def __getattr__(self, n): return getattr(self.f, n)
-        def get_contents(self, repo, path, ref=None):
-            if ref and ref.startswith("feat/"):
+        def get_branch(self, repo, name):
+            if name.startswith("feat/"):
                 return 500, None
-            return self.f.get_contents(repo, path, ref=ref)
+            return self.f.get_branch(repo, name)
     mod._forge = lambda token: Forge(inner(token))
     assert mod.cycle() == 0
     assert _spawns(log) == []
@@ -3916,3 +3919,50 @@ def test_plan_files_falls_back_to_the_contents_listing(tmp_path):
 
     mod._forge = lambda token: F()
     assert [p for p, _ in mod.plan_files("operator/sniff", "tok")] == ["plans/0009-thing.md"]
+
+
+def test_a_repo_without_plans_dir_has_no_plans_not_unreadable(tmp_path):
+    """2026-12-01: 19 dispatch-enrolled repos with no plans/ at all were
+    reported unreadable, which made attest-dependency.sh refuse every
+    attestation. A 404 for plans/ on a main the token can read is []."""
+    _stub_orchestrator(tmp_path)
+    mod = _load(tmp_path / "fleet", FLEET_WATCH_REPOS="operator/sniff")
+
+    def api(method, path, body=None, token=None):
+        if "/contents/plans" in path or "/git/trees" in path:
+            return 404, {"message": "Not Found"}
+        if path.endswith("/branches/main"):
+            return 200, {"name": "main", "commit": {"id": "a" * 40}}
+        return _api_factory()(method, path, body, token)
+    mod._forge = lambda token: _ForgeDouble(api, token=token)
+    assert mod.plan_files("operator/sniff", "tok") == []
+
+
+def test_plans_404_on_an_invisible_repo_stays_unreadable(tmp_path):
+    """Forgejo answers 404 for a repository the token cannot see, too. Without
+    a readable main, the 404 must not be taken for 'no plans'."""
+    _stub_orchestrator(tmp_path)
+    mod = _load(tmp_path / "fleet", FLEET_WATCH_REPOS="operator/sniff")
+
+    def api(method, path, body=None, token=None):
+        if "/contents/plans" in path or "/git/trees" in path \
+                or "/branches/" in path:
+            return 404, {"message": "Not Found"}
+        return _api_factory()(method, path, body, token)
+    mod._forge = lambda token: _ForgeDouble(api, token=token)
+    assert mod.plan_files("operator/sniff", "tok") is None
+
+
+def test_plans_500_stays_unreadable_even_with_main_readable(tmp_path):
+    """Only a 404 is read as a missing directory; a server error is not."""
+    _stub_orchestrator(tmp_path)
+    mod = _load(tmp_path / "fleet", FLEET_WATCH_REPOS="operator/sniff")
+
+    def api(method, path, body=None, token=None):
+        if "/contents/plans" in path or "/git/trees" in path:
+            return 500, None
+        if path.endswith("/branches/main"):
+            return 200, {"name": "main", "commit": {"id": "a" * 40}}
+        return _api_factory()(method, path, body, token)
+    mod._forge = lambda token: _ForgeDouble(api, token=token)
+    assert mod.plan_files("operator/sniff", "tok") is None

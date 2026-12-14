@@ -42,8 +42,13 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: cihost
-    timeout-minutes: 5
+    # Asks for the `ci` kind (ADR-0035, plan 0288); it needs only python3,
+    # git and the forge API.
+    runs-on: ci
+    # 15, not 5: when `scope` finds the change leaves the fast lane this job
+    # runs the full suite (7.5 minutes on opshost with -n 8, not timed on buildhost)
+    # plus install and the fast lane, which five minutes cannot hold.
+    timeout-minutes: 15
     # Same four identity vars as ci.yml's `tests` job, for the same reason
     # (git operations outside the tests suite need ambient identity the
     # cihost-linux image doesn't supply). CI_LABEL is a literal here, not a
@@ -54,31 +59,46 @@ jobs:
       GIT_AUTHOR_EMAIL: runner@cihost.example
       GIT_COMMITTER_NAME: forgejo-runner
       GIT_COMMITTER_EMAIL: runner@cihost.example
+      # Stays `cihost-first-push` though the job runs on `ci`: it names this
+      # job's timing lines and nothing reads the host from it.
       CI_LABEL: cihost-first-push
     steps:
       # fetch-depth: 0 so `scope` below can diff against the real merge base.
       # It costs this lane its shallow clone, which is the price of asking the
-      # right question — see that step. The `cihost` runner's workspace is a
-      # persistent per-repository checkout, so the history is fetched once and
-      # reused, not re-cloned per run.
+      # right question — see that step. On a runner whose workspace persists
+      # between runs the history is fetched once and reused; on a fresh one it
+      # is cloned each run, which is the cost of not being tied to a host.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       # Plan 0113 D2: this job runs the full suite too, when `scope` below
-      # finds the change leaves the fast lane, so it shares `tests`' (and
-      # talos-contract's) pip cache and pytest base temp. Same per-run+per-job
-      # key as the other two jobs' own scratch steps.
+      # finds the change leaves the fast lane, so it needs the same host setup
+      # as ci.yml's `tests` job, and the same per-run+per-job scratch key for
+      # its pip cache and pytest base temp. Both jobs now run on the `ci` kind,
+      # and test_the_two_ci_jobs_share_host_setup checks both create and export
+      # the same per-run fleet dir (it does not compare the rest of the step).
       - name: per-run scratch (plan 0113)
         shell: bash
         run: |
-          scratch="${RUNNER_TEMP:-/tmp}/0113-r${GITHUB_RUN_ID:-0}-${CI_LABEL:-lint}"
+          # `lint`, not $CI_LABEL (`cihost-first-push`): the suite binds AF_UNIX
+          # sockets under $TMPDIR, and macOS caps their path at 104 bytes. On
+          # the `ci` account's runner work dir the 17-character label pushed
+          # tests/test_codex_confinement.py's and test_muse_tester.py's lane
+          # socket to 108 (eunomia#1894's merge-commit run, task 16228).
+          # test_scratch_dir_suffixes_stay_short guards it.
+          scratch="${RUNNER_TEMP:-/tmp}/0113-r${GITHUB_RUN_ID:-0}-lint"
           rm -rf "$scratch"
           mkdir -p "$scratch/tmp" "$scratch/pip"
+          # Same as ci.yml's `tests` job (plan 0288): bin/fleet-models refuses
+          # without a fleet dir, which a fresh `ci` account does not have, so
+          # EUNOMIA_FLEET_DIR points at an empty one in this run's scratch.
+          mkdir -p "$scratch/fleet"
           {
             echo "TMPDIR=$scratch/tmp"
             echo "PIP_CACHE_DIR=$scratch/pip"
             echo "EUNOMIA_0113_SCRATCH=$scratch"
+            echo "EUNOMIA_FLEET_DIR=$scratch/fleet"
           } >> "$GITHUB_ENV"
 
       # A code branch can land in THIS workflow and skip the suite entirely,
@@ -250,6 +270,10 @@ jobs:
           # Eight and not `auto`: cihost has 16 cores and also serves models.
           # Runs on different branches overlap (plan 0113), so two of them
           # are sixteen workers. That figure has not been measured on cihost.
+          # The opshost figures above are the only timing on record: the suite
+          # has not been timed on buildhost, so -n 8 and the job's 10-minute
+          # timeout are carried over, not sized for it. Read the TIMING line
+          # of a buildhost run before trusting either.
           #
           # One seed, one shuffled order, divided between the workers:
           # pytest-randomly hands every worker the controller's seed. So one
@@ -268,13 +292,15 @@ jobs:
           #      Passing there is two tests sharing something on the host (a
           #      port, a fixed path, a launchd label); fix the test, and if
           #      it cannot be fixed the same day, drop `-n 8` until it is.
-          #   2. If it passes locally with `-n 8` AND with `-n 0`, it is not
-          #      this change. That is D5's case: two runs overlapping.
-          #   3. A test that "ran longer than 300s" is neither. The slowest
+          #   2. A test that "ran longer than 300s" is neither. The slowest
           #      test takes about three minutes alone and fails its limit
           #      (tests/conftest.py) when the host is busy; seen on opshost on
           #      2026-11-13 at a load average above 80. Re-run before
           #      reverting anything.
+          #   3. If it passes locally with `-n 8` AND with `-n 0`, it is not
+          #      this change. That is D5's case: two runs overlapping. One
+          #      passing re-run does not rule out a cross-worker race in the
+          #      change itself, so a failure that comes back is not D5's case.
           .venv/bin/python -m pytest -q -rs -n 8
           end=$(date +%s)
           echo "TIMING label=$CI_LABEL step=tests seconds=$((end - start))"

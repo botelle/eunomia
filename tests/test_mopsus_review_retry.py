@@ -832,3 +832,333 @@ def test_resume_request_already_consumed_does_nothing(tmp_path):
     mod.notify = lambda t, b: None
     assert mod.cycle() == 0
     assert len(_wait_spawns(log, 1)) == 1
+
+
+# ------------------------------------------------- plan 0259: the slot is a hold
+#
+# The fixtures for a stopped dispatch are test_review_path_gate's and
+# test_mopsus_resume_interrupted's, imported rather than restated. The second
+# is imported inside the helpers: it imports this file at its own top level.
+
+import contextlib
+import datetime
+import fcntl
+import os
+
+from test_review_path_gate import fq, pin, fc  # noqa: F401
+
+
+@contextlib.contextmanager
+def _slot_taken(mp, pools=None):
+    """Every slot of `pools` (default: every pool) held, as a full fleet would."""
+    rs = mp.reviewslots
+    held = []
+    for pool in (pools or rs.POOLS):
+        while True:
+            got = rs.acquire({pool})
+            if not got:
+                break
+            held.append(got)
+    try:
+        yield
+    finally:
+        for got in held:
+            got.release()
+
+
+def _rp_held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch):
+    from test_review_path_gate import _held_then_open
+    return _held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch)
+
+
+def test_a_taken_slot_holds_a_review_path_resume_and_pages_nobody(
+        mp, fc, fq, pin, tmp_path, monkeypatch, _wire):
+    from test_review_path_gate import _requests
+    lease, db, conf, _ = _rp_held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch)
+    n = len(_wire)
+    row = mp.failed_dispatches(db)[0]
+    entry = mp._load_state()["leases"][lease]
+    with _slot_taken(mp):
+        assert mp._resume_review_path(row, entry, db) == ("held", None)
+        assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+    assert len(_wire) == n and _requests(db) == []
+    assert mp._load_state()["leases"][lease]["held"] == entry["held"], "no brief, no handle"
+    assert mp._review_requeue_count("operator/mech", 7, "deadbeef", db) == 0
+    # a later sweep with the slot free resumes the same row
+    assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+    assert _requests(db) == [("0009-x", "dead-lease", 7, "deadbeef")]
+    assert mp._review_requeue_count("operator/mech", 7, "deadbeef", db) == 1
+
+
+@pytest.mark.parametrize("why", ["head moved", "lease", "limit"])
+def test_the_other_review_path_failures_still_page(
+        why, mp, fc, fq, pin, tmp_path, monkeypatch, _wire):
+    lease, db, conf, forge = _rp_held_then_open(mp, fc, fq, pin, tmp_path, monkeypatch)
+    if why == "head moved":
+        forge.pulls[("operator/mech", 7)] = _open_pr(head="cafef00d")
+        want = "head moved"
+    elif why == "lease":
+        monkeypatch.setattr(mp.fwatch.lib, "is_orphaned", lambda r: False)
+        want = "not orphaned"
+    else:
+        monkeypatch.setattr(mp, "review_retry_limit", lambda db=None: 1)
+        monkeypatch.setattr(mp, "_review_requeue_count", lambda *a, **k: 1)
+        want = "limit reached"
+    n = len(_wire)
+    assert mp.sweep(conf_path=conf, db=db) == (1, 0)
+    assert len(_wire) == n + 1
+    assert want in mp._read_brief(mp._load_state()["leases"][lease]["handle"])
+
+
+def _interrupted(mp, fc, tmp_path, monkeypatch):
+    from test_mopsus_resume_interrupted import _stopped, FIX_DIED
+    return _stopped(mp, fc, tmp_path, monkeypatch, FIX_DIED)
+
+
+def _stamp_back(minutes):
+    return mp_ts(datetime.timedelta(minutes=minutes))
+
+
+def mp_ts(delta):
+    return (datetime.datetime.now(datetime.timezone.utc) - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_pending_interrupted_resume_on_a_taken_slot_is_not_paged_after_an_hour(
+        mp, fc, fq, pin, tmp_path, monkeypatch, _wire):
+    from test_mopsus_resume_interrupted import _entry, _resumed
+    from test_review_path_gate import _requests
+    lease, db, conf, _, _ = _interrupted(mp, fc, tmp_path, monkeypatch)
+    with _slot_taken(mp):
+        mp.sweep(conf_path=conf, db=db)
+        assert _entry(mp, lease)["pending"] == "fix-session-killed"
+        paged_before = len(_wire)
+        # _recheck_interrupted: the entry's own stamp, 61 minutes back
+        mp._load_state()
+        state = mp._load_state()
+        state["leases"][lease]["since"] = _stamp_back(61)
+        mp._save_state(state)
+        assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+        e = _entry(mp, lease)
+        assert "handle" not in e and mp._minutes_since(e["since"]) < 1
+    assert len(_wire) == paged_before and _requests(db) == []
+    assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+    _resumed(mp, tmp_path, db, lease, "fix-session-killed")
+
+
+def test_a_held_row_whose_resume_finds_the_slot_taken_restarts_its_clock(
+        mp, fc, fq, pin, tmp_path, monkeypatch, _wire):
+    from test_mopsus_resume_interrupted import _entry, _resumed, FIX_LIMIT
+    lease, db, conf, _, _ = _stopped_limit(mp, fc, fq, tmp_path, monkeypatch)
+    n = len(_wire)
+    state = mp._load_state()
+    state["leases"][lease]["resume_since"] = _stamp_back(61)
+    mp._save_state(state)
+    with _slot_taken(mp):
+        assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+    e = _entry(mp, lease)
+    assert e["held"] == "session" and mp._minutes_since(e["resume_since"]) < 1
+    assert len(_wire) == n
+    assert mp.sweep(conf_path=conf, db=db) == (0, 0)
+    _resumed(mp, tmp_path, db, lease, _entry(mp, lease)["cause"])
+
+
+def _stopped_limit(mp, fc, fq, tmp_path, monkeypatch):
+    from test_mopsus_resume_interrupted import _stopped, FIX_LIMIT
+    out = _stopped(mp, fc, tmp_path, monkeypatch, FIX_LIMIT)
+    mp.sweep(conf_path=out[2], db=out[1])           # closes the gate, pages once
+    fq.open_gate("session", "owner", db=out[1])
+    return out
+
+
+@pytest.mark.parametrize("why", ["lease", "review path"])
+def test_another_pending_reason_still_pages_after_an_hour(
+        why, mp, fc, fq, pin, tmp_path, monkeypatch, _wire):
+    from test_mopsus_resume_interrupted import _entry
+    lease, db, conf, _, alive = _interrupted(mp, fc, tmp_path, monkeypatch)
+    if why == "lease":
+        alive["orphaned"] = False
+    else:
+        monkeypatch.setattr(mp.fquota, "review_path_held", lambda repo, db=None: True)
+    mp.sweep(conf_path=conf, db=db)
+    state = mp._load_state()
+    state["leases"][lease]["since"] = _stamp_back(61)
+    mp._save_state(state)
+    assert mp.sweep(conf_path=conf, db=db) == (1, 0)
+    brief = mp._read_brief(_entry(mp, lease)["handle"])
+    assert "for over 60 minutes" in brief and "slot_taken" not in brief
+
+
+def test_no_brief_text_carries_the_slot_marker(mp, fc, fq, pin, tmp_path, monkeypatch):
+    from test_mopsus_resume_interrupted import _entry
+    lease, db, conf, _, alive = _interrupted(mp, fc, tmp_path, monkeypatch)
+    alive["orphaned"] = False
+    mp.sweep(conf_path=conf, db=db)
+    monkeypatch.setattr(mp, "_minutes_since", lambda stamp: 61)
+    mp.sweep(conf_path=conf, db=db)
+    assert "slot_taken" not in mp._read_brief(_entry(mp, lease)["handle"])
+
+
+# --- D3: the marker
+
+
+def _due_probe(mp, monkeypatch):
+    monkeypatch.setattr(mp.fquota, "closed_gates",
+                        lambda db=None: [{"scope": "session"}])
+    monkeypatch.setattr(mp, "_gate_probe_model", lambda g, db=None: "m")
+    monkeypatch.setattr(mp, "_gate_probe_due", lambda *a, **k: True)
+    monkeypatch.setattr(mp, "review_probe_minutes", lambda db=None: 1)
+
+
+def _sweep_once(mp, tmp_path):
+    mp._slot_begin_sweep()
+    mp.quota_probe_sweep(_dbpath(tmp_path))
+    mp._slot_end_sweep()
+
+
+def test_the_marker_is_written_while_full_and_removed_once_the_child_holds_a_slot(
+        mp, tmp_path, monkeypatch):
+    _due_probe(mp, monkeypatch)
+    marker = mp.reviewslots.slot_wanted_path()
+    with _slot_taken(mp):
+        _sweep_once(mp, tmp_path)
+        assert marker.exists() and mp.reviewslots.review_slot_wanted()
+        assert "a gate probe" in json.loads(marker.read_text())["waiting"]
+    held = []
+    monkeypatch.setattr(mp.subprocess, "Popen",
+                        lambda argv, pass_fds=(), **k: held.extend(os.dup(fd) for fd in pass_fds))
+    _sweep_once(mp, tmp_path)                      # a slot is free: the child starts
+    try:
+        assert len(held) == 1 and not marker.exists() and not mp.reviewslots.review_slot_wanted()
+        assert mp.reviewslots.free("claude") == mp.reviewslots.REVIEW_SLOTS_DEFAULT - 1, \
+            "the child holds the slot the marker no longer guards"
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def test_a_sweep_with_nothing_due_removes_the_marker(mp, tmp_path, monkeypatch):
+    _due_probe(mp, monkeypatch)
+    with _slot_taken(mp):
+        _sweep_once(mp, tmp_path)
+    assert mp.reviewslots.slot_wanted_path().exists()
+    monkeypatch.setattr(mp.fquota, "closed_gates", lambda db=None: [])
+    _sweep_once(mp, tmp_path)
+    assert not mp.reviewslots.slot_wanted_path().exists()
+
+
+def test_a_taken_slot_on_a_resume_writes_the_marker(mp, fc, fq, pin, tmp_path, monkeypatch):
+    lease, db, conf, _, _ = _interrupted(mp, fc, tmp_path, monkeypatch)
+    mp._slot_begin_sweep()
+    with _slot_taken(mp):
+        mp.sweep(conf_path=conf, db=db)
+    mp._slot_end_sweep()
+    assert mp.reviewslots.review_slot_wanted()
+    assert "an interrupted resume" in json.loads(
+        mp.reviewslots.slot_wanted_path().read_text())["waiting"]
+
+
+def test_the_marker_is_stale_after_660_seconds(mp, tmp_path):
+    marker = mp.reviewslots.slot_wanted_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{}")
+    for age, want in ((659, True), (661, False)):
+        t = time.time() - age
+        os.utime(marker, (t, t))
+        assert mp.reviewslots.review_slot_wanted() is want
+
+
+# --- D4: a seat's account is found by its order
+
+
+def _seed_repo_model(db, rows):
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE IF NOT EXISTS repo_model (repo TEXT, position TEXT, "
+                "ordinal INTEGER, runner TEXT, disabled INTEGER DEFAULT 0)")
+    con.executemany("INSERT INTO repo_model (repo, position, ordinal, runner, disabled) "
+                    "VALUES (?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+
+
+def test_a_re_added_second_reviewer_maps_to_the_second_account(mp, tmp_path):
+    db = _dbpath(tmp_path)
+    _seed_repo_model(db, [("default", "code_reviewer", 1, "r", 0),
+                          ("default", "code_reviewer", 2, "r", 1),
+                          ("default", "code_reviewer", 3, "r", 0)])
+    roles = mp.lib.agent_roles()
+    assert mp.account_for_ordinal("operator/sniff", "code_reviewer", 3, db) == \
+        roles["second_reviewer"].account
+    assert mp.account_for_ordinal("operator/sniff", "code_reviewer", 1, db) == \
+        roles["reviewer"].account
+
+
+def test_held_queue_keeps_a_quota_row_at_ordinal_three_when_only_the_first_approved(
+        mp, tmp_path):
+    db = _dbpath(tmp_path)
+    _seed_repo_model(db, [("default", "code_reviewer", 1, "r", 0),
+                          ("default", "code_reviewer", 3, "r", 0)])
+    _seed_attempt(db, ordinal=3)
+    _seed_review(db, reviewer=mp.lib.agent_roles()["reviewer"].account)
+    forge = _StubForge(pulls={("operator/sniff", 7): _open_pr()},
+                       reviews={("operator/sniff", 7): [
+                           {"commit_id": "deadbeef", "stale": False, "dismissed": False,
+                            "user": {"login": mp.lib.agent_roles()["reviewer"].account}}]})
+    mp.fwatch._forge = lambda token: forge
+    assert len(mp.held_review_queue("tok", db=db)) == 1
+
+
+def test_a_row_with_no_position_maps_as_before(mp, tmp_path):
+    db = _dbpath(tmp_path)
+    roles = mp.lib.agent_roles()
+    assert mp.account_for_ordinal("operator/sniff", None, 2, db) == roles["second_reviewer"].account
+    assert mp.account_for_ordinal("operator/sniff", None, 3, db) == roles["reviewer"].account
+
+
+def test_an_unreadable_list_settles_nothing(mp, tmp_path, monkeypatch):
+    db = _dbpath(tmp_path)
+    _seed_attempt(db, ordinal=1)
+    _seed_review(db, reviewer=mp.lib.agent_roles()["reviewer"].account)
+    forge = _StubForge(pulls={("operator/sniff", 7): _open_pr()})
+    mp.fwatch._forge = lambda token: forge
+
+    def boom(con, repo, position):
+        raise sqlite3.OperationalError("locked")
+    _seed_repo_model(db, [("default", "code_reviewer", 1, "r", 0)])
+    monkeypatch.setattr(mp.fmodels, "active_ordinals", boom)
+    assert mp._not_superseded_review_attempts(db) == []          # neither settled nor retried
+    assert mp.held_review_queue("tok", db=db) == []
+    row = {"repo": "operator/sniff", "pr": 7, "head_sha": "deadbeef", "ordinal": 1,
+           "position": "code_reviewer"}
+    assert mp._pr_liveness(forge, row, mp.lib.agent_roles(), db)[0] == "unreadable"
+    assert mp._landed_since([row], mp.lib.now_utc() - datetime.timedelta(days=1), db) is False
+
+
+# --- D5: a lane draft is live
+
+
+def _lane_pull(mp, plan="0259-x", ref=None, tests_for=None):
+    author = sorted(mp.lib.agent_roles()["author"].logins)[0]
+    return {"state": "open", "draft": True, "user": {"login": author},
+            "title": "WIP: lane",
+            "body": f"Tests-for: {tests_for or plan}\n",
+            "head": {"sha": "deadbeef", "ref": ref or f"agent/tests/{plan}/sub-codex",
+                     "label": ref or f"agent/tests/{plan}/sub-codex"}}
+
+
+def test_a_stopped_review_on_a_lane_draft_is_kept(mp, tmp_path):
+    db = _dbpath(tmp_path)
+    _seed_attempt(db)
+    forge = _StubForge(pulls={("operator/sniff", 7): _lane_pull(mp)})
+    mp.fwatch._forge = lambda token: forge
+    assert len(mp.held_review_queue("tok", db=db)) == 1
+
+
+@pytest.mark.parametrize("pull_kw", [{"ref": "feat/x"}, {"tests_for": "other-plan"}])
+def test_a_draft_that_is_not_a_lane_is_still_left_out(mp, tmp_path, pull_kw):
+    db = _dbpath(tmp_path)
+    _seed_attempt(db)
+    forge = _StubForge(pulls={("operator/sniff", 7): _lane_pull(mp, **pull_kw)})
+    mp.fwatch._forge = lambda token: forge
+    report = []
+    assert mp.held_review_queue("tok", db=db, report=report) == []
+    assert [r for _, r in report] == ["draft"]

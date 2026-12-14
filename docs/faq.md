@@ -52,6 +52,44 @@ that lacks the reasoning behind a local pattern has only the pattern to go on
 ([feature-plans.md](feature-plans.md)). It is one task and one run per arm, so treat the
 mechanism as shown and the magnitudes as indicative.
 
+## How is this different from LangGraph, or other agent frameworks?
+
+[LangGraph](https://docs.langchain.com/oss/python/langgraph/overview) is a runtime for
+agents whose code and state it owns: a graph of steps, checkpointed per thread, resumable,
+interruptible for human approval, traced in LangSmith and served by Agent Server. The
+comparison below is against its docs as of 2026-12-03 (`langgraph` 1.2.25); the full
+capability-by-capability table, with pros and cons per row, is in
+[vs-langgraph.md](vs-langgraph.md).
+
+**LangGraph coordinates the runs and state of graphs it executes. eunomia coordinates
+external resources (branches, paths, merges, credentials, model quotas) that agents it does
+not execute act on.** LangGraph is not single-process: Agent Server is a distributed queue
+with a lease on each run and at most one run per thread. But every exclusion mechanism it
+documents is scoped to its own threads, and for side effects outside the graph its guidance
+is idempotency, not locking. The two compose: a LangGraph graph could be the implementer
+inside an eunomia lane, with eunomia still owning the lease, the review seats, the merge and
+the record.
+
+| | LangGraph | eunomia |
+|---|---|---|
+| **What it runs** | The graph: its nodes, state and model calls. | Nothing inside a session. It schedules whole coding sessions (any vendor's CLI) and governs what they touch. |
+| **Exclusion** | One run per thread and a lease per run, in Agent Server. Nothing outside its own threads. | Leases on branches, file paths, simulators and services, with heartbeats and explicit takeover ([takeover.md](takeover.md)). One serial writer each for `main`, the vault and deploys. |
+| **State and recovery** | Typed state checkpointed every step; replay, fork, and generic resume after a crash. Side effects are at-least-once. | Flat files, an event log and a SQLite mirror. Recovery is bounded and recorded, one ADR per class of stop ([ADR-0033](adr/0033-an-interrupted-dispatch-with-an-open-pull-request-is-resumed.md)); anything else waits for a person. |
+| **Approval** | `interrupt()` pauses any step for a person and resumes with state intact. | Merging the plan is the approval ([ADR-0019](adr/0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md)). A question mid-run is asked on the PR ([ADR-0027](adr/0027-an-implementer-may-stop-on-a-question-and-an-answer-resumes-it.md)). |
+| **Review and merge** | No forge, review or merge workflow. | Review routed by kind of change, independent reviewers on separate accounts, a merge program that re-checks forge state, and an immutable record of every merge ([fleet-merge.md](fleet-merge.md), [fleet-record.md](fleet-record.md)). |
+| **Model policy and spend** | Router and fallback middleware; the LLM Gateway (beta) sets model-access and spend policy per workspace or key. | Any runner at any seat; a reviewed deny-only policy scoped by repo and path ([model-policy.md](model-policy.md)); usage-limit gates per account ([quota-gate.md](quota-gate.md)). |
+| **Observability** | Streaming, LangSmith tracing, datasets, online evals and annotation queues. | Transcripts ingested after the fact ([fleet-history.md](fleet-history.md)); no streaming and no evaluation of whether a reviewer was right. |
+| **Cost to adopt** | A Python library, plus a hosted or self-hosted server. Documented and supported. | Real setup: a forge, scheduled services, a secrets vault, reviewer accounts. See "Can I run it?" below. |
+
+**Where LangGraph is ahead:** durable execution, streaming, tracing and evals, and the
+ergonomics of pausing for a person. Several eunomia recovery ADRs rebuild, one case at a time,
+the resume a checkpointer gives a graph for free. That is the price of governing processes
+eunomia does not own.
+
+**What does not depend on the framework:** nothing in eunomia assumes one vendor's agent.
+Any runner may hold any position, and a model's provenance is recorded, not used as a gate
+([ADR-0026](adr/0026-any-runner-may-hold-any-position.md)).
+
 ## Isn't this just CI and a merge queue?
 
 CI and a merge queue judge a change after it exists. eunomia acts earlier and wider: it
@@ -59,14 +97,6 @@ decides which work may be *attempted*, by which models, without colliding with o
 work in flight. Then it carries the attempt through review and merge. CI is one of the
 inputs it reads. A red build holds a merge, and the merge program re-checks every
 condition from forge state each time it runs ([fleet-merge.md](fleet-merge.md)).
-
-## Isn't this an agent framework, like the ones that chain model calls?
-
-Those frameworks orchestrate model calls inside one program. eunomia orchestrates whole
-coding sessions against a git forge. Its units are plans, branches, pull requests, reviews
-and merges, and its state is files plus the forge. Nothing in it assumes one vendor's
-agent: any runner may hold any position, and a model's provenance is recorded, not used as
-a gate ([ADR-0026](adr/0026-any-runner-may-hold-any-position.md)).
 
 ## What stops two agents from colliding?
 

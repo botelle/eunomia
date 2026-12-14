@@ -99,6 +99,12 @@ class FakeForge:
     def get_contents(self, repo, path, ref=None):
         return 404, None
 
+    def get_git_tree(self, repo, sha):
+        return 404, None
+
+    def get_git_blob(self, repo, sha):
+        return 404, None
+
     def list_statuses(self, repo, sha, page=1, limit=50):
         return 200, (self.statuses.get(sha, []) if page == 1 else [])
 

@@ -42,6 +42,17 @@ key is chosen by the `git-recordbot` host alias in `~/.ssh/config` (the code
 never names a key file). Override the alias with `FLEET_RECORD_SSH_HOST`, or the
 whole URL with `FLEET_RECORD_REMOTE`.
 
+The greeting check runs against the host in the remote URL itself (user, host
+and `-p` port, from either `ssh://[user@]host[:port]/path` or `[user@]host:path`),
+so what is checked is what is pushed to. `FLEET_RECORD_SSH_HOST` only builds the
+default URL. A remote that is not ssh (a local path, `file://`, `http(s)://`) is
+refused as an identity failure, since there is no key-chosen account to certify.
+On every pass, before any fetch, the clone's `origin` is re-pointed at that URL.
+If a `url.*.insteadOf` or `pushInsteadOf` rewrite still sends the push elsewhere,
+the pass refuses, pages and writes nothing. Git runs with `GIT_SSH` and
+`GIT_SSH_COMMAND` removed and `core.sshCommand=ssh`, so the push uses the same
+`ssh` from `PATH` that the check ran.
+
 A catch-all block must exclude the alias, or its `IdentityFile` wins and the
 push authenticates as the owner (seen 2026-10-07):
 
@@ -89,7 +100,8 @@ is retried by the next backfill.
 of each pass. Only `reports/**` and `protection/**` are accepted; any other
 path (or a symlink) is refused and pages. A path already upstream is refused and
 never overwritten. Either kind of refused file is moved to `<spool>/rejected/`,
-keeping its path, and pages once; files under `rejected/` are never re-read. Files leave the spool only
+keeping its path (with `.<n>` added when that path is already taken, so an
+earlier refused file is never replaced), and pages once; files under `rejected/` are never re-read. Files leave the spool only
 after the push succeeds. The checker never holds this key: it can only write to
 a local spool, and the recorder is the only account that can push to
 `recordstore` (ADR-0020 §3).
@@ -99,6 +111,35 @@ a local spool, and the recorder is the only account that can push to
 Through `fleet-watch notify`, only for an identity failure, a repository the
 recorder cannot read, a record failing validation, or a push still rejected
 after its retry. A normal pass logs one line per record written.
+
+## Heartbeat
+
+Paging covers a pass that runs and fails. It cannot cover a pass that never
+runs: an unloaded unit, a host that is down, a process that hangs. So `once`
+also reports every pass to an outage monitor, an Uptime Kuma **push** monitor
+on vaulthost, which alerts when no heartbeat arrives within its window.
+
+`FLEET_RECORD_HEARTBEAT_URL_FILE` names a file holding the monitor's push URL
+(`http://<kuma>/api/push/<token>`). The URL lives in a file because it carries
+the push token: it is never in the unit, the environment, argv or a log line.
+At the end of each `once` the recorder sends one GET to that URL:
+
+- `status=up` only when the pass exited 0 **and** recorded every enrolled
+  repository;
+- `status=down`, with the reason in `msg`, otherwise: an identity failure, an
+  unreadable repository or pinned list, a record failing validation, a push
+  still rejected after its retry, a refused spool file, a crash (`crashed:
+  <exception>`, sent before the exception propagates), or a repository skipped
+  for having no backfill file (a newly enrolled repository is not being
+  recorded until `backfill` has run for it).
+
+Only the URL's scheme, host and path are used, so a URL pasted from Kuma's UI
+with `?status=up&msg=OK&ping=` still sends one status. The request never goes
+through a proxy, because the URL carries the token.
+
+A failed heartbeat (monitor unreachable, file missing) prints
+`HEARTBEAT(failed)` to stderr and never changes the exit status. With the
+variable unset no heartbeat is sent. `backfill` and `publish` send none.
 
 ## Owner steps before this is run
 
@@ -123,4 +164,4 @@ to the checkout's own file (plan 0136).
 Configuration: the repository list is `config/repos.conf`; `FLEET_FORGEJO_URL`, `FLEET_RECORD_TOKEN_CMD`,
 `FLEET_RECORDER_ACCOUNT`, `FLEET_RECORD_CLONE` (default
 `~/dev/.fleet/recordstore`), `FLEET_RECORD_SSH_HOST` (default `git-recordbot`), `FLEET_RECORD_REMOTE` (full ssh URL override),
-`FLEET_RECORD_WINDOW`, `FLEET_ATTEST_SPOOL`.
+`FLEET_RECORD_WINDOW`, `FLEET_ATTEST_SPOOL`, `FLEET_RECORD_HEARTBEAT_URL_FILE`.

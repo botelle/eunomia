@@ -331,3 +331,17 @@ def test_the_intakebot_config_keys_validate(fc):
     with pytest.raises(ValueError):
         fc.fconfig._validate_credits_intakebot_job_usd("201")
     assert fc.fconfig._validate_credits_intakebot_monthly_usd("201") == 201
+
+
+def test_intakebot_caps_ignore_the_callers_environment(env):
+    """plan 0270 D2: the intakebot worker's own environment cannot raise its caps."""
+    env = dict(env, FLEET_CREDITS_INTAKEBOT_MONTHLY_USD="200", FLEET_CREDITS_INTAKEBOT_JOB_USD="200")
+    grant(env, 25)                       # 25 is the default monthly ceiling
+    a = djob(env)
+    assert a["bill"] == "credits" and a["budget_usd"] == 5       # not 200
+    st = json.loads(run(env, "status", "--json").stdout)["intakebot"]
+    assert st["credits_intakebot_monthly_usd"] == 25 and st["credits_intakebot_job_usd"] == 5
+    for key in ("credits_intakebot_job_usd", "credits_intakebot_monthly_usd"):
+        r = subprocess.run([sys.executable, str(BIN / "fleet-config"), "get", key],
+                           env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0 and "[default]" in r.stdout, r.stdout

@@ -22,6 +22,7 @@ Subcommands: `once`, `backfill --since DATE`, `publish`.
 - `backfill/<owner>/<repo>.json` once a backfill of that repository finishes.
 - Under `publish`: files from the attestation spool under `reports/**` and
   `protection/**`, never overwriting an existing path.
+- The evidence clone's `origin` URL, set to the configured remote on every pass.
 - One git commit per pass, pushed to `origin/main` of the evidence clone.
 - Stdout: one line per record written.
 

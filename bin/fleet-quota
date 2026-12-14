@@ -684,7 +684,15 @@ def observe(now=None, path=None, db=None):
 
 # --- the review-path probe (plan 0095) ------------------------------------------
 
-_RULES = ("json-list-first-ordinal-1", "json-object-value-in")
+_RULES = ("json-list-first-ordinal-1", "json-object-value-in",
+          "json-list-first-ordinal-1-or-held")
+
+# A call whose argv carries `--launch` (plan 0237's `fleet-models reviewers
+# ... --launch`) is never run by this probe, whatever its accept rule: the
+# probe runs the dispatcher's contract argv as written, and a launch call
+# would write, page and close the review-path gate every cycle it ran. Its
+# program's exec bit is still checked, exactly like a call with no rule here.
+_NEVER_RUN_FLAG = "--launch"
 
 # The contract read below is operator/talos's `contracts/eunomia-calls.json`
 # (v1, talos plan 0016, commit d045409; v2 adds fleet-credits calls, talos plan
@@ -747,7 +755,13 @@ def _load_contract(path):
             return None, f"contract entry {c['id']} has positions but no {{position}} in argv"
         if _rule(c) == "json-object-value-in" and not isinstance(c["accept"].get("values"), list):
             return None, f"contract entry {c['id']} has no values"
-    if not any(_rule(c) in _RULES for c in calls):
+    # plan 0264 D7: a `--launch` call is never run (it would write, page and
+    # close the gate), so it does not count as "a call this probe has a
+    # rule for" even when its own rule is one of `_RULES` — a contract whose
+    # only ruled call carries `--launch` has nothing for the probe to
+    # actually run, and must read as "cannot judge", not "ok".
+    if not any(_rule(c) in _RULES and _NEVER_RUN_FLAG not in c["argv"]
+              for c in calls):
         return None, "contract has no call this probe has a rule for"
     return calls, None
 
@@ -756,6 +770,12 @@ def _rule(call):
     """The call's accept rule, or None when `accept` is absent or not a dict."""
     accept = call.get("accept")
     return accept.get("rule") if isinstance(accept, dict) else None
+
+
+def _held_entry_ok(entry):
+    return (isinstance(entry, dict)
+            and all(k in entry for k in ("position", "ordinal", "tier", "reasons",
+                                         "next_check")))
 
 
 def _accepts(call, stdout):
@@ -767,6 +787,12 @@ def _accepts(call, stdout):
     if accept["rule"] == "json-list-first-ordinal-1":
         return (isinstance(data, list) and bool(data) and isinstance(data[0], dict)
                 and data[0].get("ordinal") == 1)
+    if accept["rule"] == "json-list-first-ordinal-1-or-held":
+        if isinstance(data, list):
+            return bool(data) and isinstance(data[0], dict) and data[0].get("ordinal") == 1
+        if isinstance(data, dict) and isinstance(data.get("held"), list):
+            return bool(data["held"]) and all(_held_entry_ok(e) for e in data["held"])
+        return False
     return isinstance(data, dict) and data.get("value") in accept["values"]
 
 
@@ -790,8 +816,10 @@ def probe_review_path(repo, contract=None, pins=None):
     if calls is None:
         return EX_CANNOT_JUDGE, f"review-path probe cannot judge: {reason}", None
     bindir = Path(pins) if pins else pin_bin()
-    skipped = [c for c in calls if _rule(c) not in _RULES]
-    calls = [c for c in calls if _rule(c) in _RULES]
+    skipped = [c for c in calls
+               if _rule(c) not in _RULES or _NEVER_RUN_FLAG in c["argv"]]
+    calls = [c for c in calls
+             if _rule(c) in _RULES and _NEVER_RUN_FLAG not in c["argv"]]
     # Render every call first: a template the probe cannot render is a probe
     # defect (exit 1), and must not be reported as a broken review path by a
     # call that happens to fail earlier.
@@ -810,11 +838,14 @@ def probe_review_path(repo, contract=None, pins=None):
     # commit 2ddb17e, plan 0029): the program is exec'd from the pin with the
     # contract's argv, as talos does. A skipped call's program is not run, but a
     # lost exec bit on it still closes the gate.
+    def _why_skipped(call):
+        return "--launch" if _NEVER_RUN_FLAG in call["argv"] else "no rule"
+
     for call in skipped:
         prog = bindir / call["program"]
         if not (prog.is_file() and os.access(prog, os.X_OK)):
             return (EX_CLOSED, f"{repo} {call['id']}: {call['program']} missing or not "
-                    "executable (not run: no rule)", call["id"])
+                    f"executable (not run: {_why_skipped(call)})", call["id"])
     for call, position, argv in plan:
         try:
             r = subprocess.run([str(bindir / call["program"]), *argv],
@@ -830,7 +861,11 @@ def probe_review_path(repo, contract=None, pins=None):
             return (EX_CLOSED, f"{repo} {call['id']}: exit 0 but {call['accept']['rule']} "
                     f"not met{what} {' '.join((r.stderr or '').split())[:200]}".rstrip(),
                     call["id"])
-    tail = f" (not run, no rule: {', '.join(c['id'] for c in skipped)})" if skipped else ""
+    tail = ""
+    for why in ("no rule", "--launch"):
+        ids = [c["id"] for c in skipped if _why_skipped(c) == why]
+        if ids:
+            tail += f" (not run, {why}: {', '.join(ids)})"
     return 0, f"review path ok: {repo}{tail}", None
 
 

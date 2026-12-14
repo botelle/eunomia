@@ -548,12 +548,14 @@ def test_d6_10_the_739_shape_with_one_configured_reviewer(tmp_path):
     assert f"- {HIGH2}" in prompts[0]
 
 
-def test_d6_11_a_readded_second_reviewer_is_still_rev2bot(tmp_path):
+def test_d6_11_a_second_reviewer_at_ordinal_3_is_a_stop(tmp_path):
+    """Plan 0278 D7: talos's dispatch-review refuses a two-reviewer round whose
+    second ordinal is 3 or higher, so this is a Stop, not a `rev2bot` who never posts."""
     mod = _load(tmp_path)
-    d = _fake_bin(tmp_path, reviewers=(1, 3))
-    mod.CONFIG_BIN = d
-    assert mod.expected_reviewers("operator/x", "code_reviewer") == [
-        "revbot", "rev2bot"]
+    mod.CONFIG_BIN = _fake_bin(tmp_path, reviewers=(1, 3))
+    with pytest.raises(mod.Stop) as e:
+        mod.expected_reviewers("operator/x", "code_reviewer")
+    assert "ordinal 3" in e.value.reason and "talos" in e.value.reason
 
 
 def test_d6_12_fleet_models_failing_stops_the_round(tmp_path):
@@ -586,8 +588,132 @@ def test_a_plans_only_lane_asks_for_the_plan_reviewer(tmp_path):
 def test_a_docs_lane_is_not_plans_kind_and_the_plans_own_path_is_dropped(tmp_path):
     mod = _load(tmp_path)
     head = "---\nid: 0118-x\npaths:\n  - plans/0118-x.md\n  - %s\n---\n"
-    assert mod.review_position(head % "docs/y.md") == "code_reviewer"
+    assert mod.review_position(head % "docs/y.md") == "plan_reviewer"   # plan 0278 D7
+    assert mod.review_position(head % "docs/CLAUDE.md") == "code_reviewer"
+    assert mod.review_position(head % "docs/screenshots/a.png") == "plan_reviewer"
+    assert mod.review_position(head % "docs/.claude/y.md") == "code_reviewer"
     assert mod.review_position(head % "bin/orchestrator") == "code_reviewer"
     assert mod.review_position(head % "plans/0119-z.md") == "plan_reviewer"
     only = "---\nid: 0118-x\npaths:\n  - plans/0118-x.md\n---\n"
     assert mod.review_position(only) == "plan_reviewer"
+
+
+def test_d1_the_deferred_comment_lists_every_review_at_the_head(tmp_path):
+    """Plan 0278 D1: the newer APPROVED review has no findings and the older
+    COMMENT carries a MEDIUM and a LOW; both reach the deferred comment."""
+    mod = _load(tmp_path)
+    older = "```findings\nMEDIUM: the first account's medium\nLOW: the first account's low\n```\n"
+    newer = "```findings\nLOW: the first account's low\n```\n\nVERDICT: APPROVE\n"
+    rows = [{"round": 1, "sha": SHA1, "verdict": "APPROVED", "blocking": 0,
+             "body": newer, "bodies": [older, newer]}]
+    text = mod.deferred_comment(rows, rows[-1]["bodies"])
+    assert "MEDIUM: the first account's medium" in text
+    assert text.count("LOW: the first account's low") == 1     # de-duplicated
+    # the single-body form still works
+    assert "MEDIUM" not in mod.deferred_comment(rows, rows[-1]["body"])
+
+
+# ------------------------------------------------------------ plan 0278 D7
+def _seat_bin(tmp_path, code, out="", err=""):
+    d = tmp_path / "seatbin"
+    d.mkdir(exist_ok=True)
+    f = d / "fleet-models"
+    f.write_text(f"#!/bin/sh\ncat <<'EOF'\n{out}\nEOF\ncat >&2 <<'EOF'\n{err}\nEOF\nexit {code}\n")
+    f.chmod(0o755)
+    return d
+
+
+@pytest.mark.parametrize("code,out,err", [(0, "[]", ""), (1, "", "unknown position: lane_reviewer"),
+                                          (2, "", ""), (3, "", "")])
+def test_d7_the_seat_falls_back_where_talos_falls_back(tmp_path, code, out, err):
+    mod = _load(tmp_path)
+    mod.CONFIG_BIN = _seat_bin(tmp_path, code, out, err)
+    assert mod._lane_review_seat("operator/x") == "code_reviewer"
+
+
+def test_d7_the_seat_is_the_lane_reviewer_when_one_is_listed_and_other_failures_stop(tmp_path):
+    mod = _load(tmp_path)
+    mod.CONFIG_BIN = _seat_bin(tmp_path, 0, '[{"ordinal": 1}]')
+    assert mod._lane_review_seat("operator/x") == "lane_reviewer"
+    mod.CONFIG_BIN = _seat_bin(tmp_path, 1, "", "disk on fire")
+    with pytest.raises(mod.Stop):
+        mod._lane_review_seat("operator/x")
+
+
+# ---------------------- plan 0278 round 2: the position comes from the PR's files
+class _Files:
+    def __init__(self, files):
+        self.files = files
+
+    def list_pull_files(self, repo, n, page_cap=20, limit=50):
+        return 200, self.files
+
+
+def test_a_declared_glob_is_never_prose(tmp_path):
+    mod = _load(tmp_path)
+    for glob in ("docs/**", "docs/*.md", "plans/[0-9]*.md", "docs/{a,b}.md"):
+        text = f"---\npaths:\n  - {glob}\n---\n"
+        assert mod.review_position(text) == "code_reviewer", glob
+
+
+def test_the_position_is_judged_over_the_prs_own_files(tmp_path):
+    mod = _load(tmp_path)
+    globbed = "---\npaths:\n  - docs/*.md\n---\n"
+    # a lane glob that reaches prompt files, a PR that touches only prose
+    assert mod.pr_review_position(
+        "r/x", 1, globbed, _Files([{"filename": "docs/a.md"}])) == "plan_reviewer"
+    # the same lane, a PR that touches a prompt file talos calls code
+    assert mod.pr_review_position(
+        "r/x", 1, globbed,
+        _Files([{"filename": "docs/a.md"}, {"filename": "docs/CLAUDE.md"}])) == "code_reviewer"
+    # a lane that names code, a PR that stayed in prose
+    code = "---\npaths:\n  - bin/orchestrator\n---\n"
+    assert mod.pr_review_position(
+        "r/x", 1, code, _Files([{"filename": "plans/0001-a.md"}])) == "plan_reviewer"
+    # a move out of code is judged by what the file was
+    assert mod.pr_review_position(
+        "r/x", 1, code, _Files([{"filename": "docs/a.md",
+                                 "previous_filename": "bin/x.py"}])) == "code_reviewer"
+    # no readable list: the lane decides, as before
+    class Bad:
+        def list_pull_files(self, *a, **k):
+            return 0, None
+    assert mod.pr_review_position("r/x", 1, code, Bad()) == "code_reviewer"
+
+
+# ------------------------------------------------ plan 0278 round 5
+def test_the_deferred_bodies_come_only_from_the_expected_reviewers(tmp_path):
+    """Any account that can post a review must not add to the follow-up tracker."""
+    mod = _load(tmp_path)
+    stray = "```findings\nMEDIUM: a stranger's medium\n```\n"
+    mine = "```findings\nLOW: the reviewer's low\n```\n"
+    forge = Forge([_rev(1, "revbot", "APPROVED", mine),
+                   _rev(2, "rev2bot", "APPROVED", CLEAN),
+                   _rev(3, "stranger", "COMMENT", stray)])
+    ok, _, rows = _loop(mod, tmp_path, forge, lambda *a, **k: pytest.fail("fix ran"))
+    assert ok
+    text = mod.deferred_comment(rows, rows[-1]["bodies"])
+    assert "the reviewer's low" in text and "stranger" not in text
+
+
+def test_an_unreadable_file_list_never_guesses_the_one_reviewer_seat(tmp_path):
+    mod = _load(tmp_path)
+
+    class Bad:
+        def list_pull_files(self, *a, **k):
+            return 500, None
+    prose = "---\npaths:\n  - plans/0001-a.md\n---\n"
+    with pytest.raises(mod.Stop):
+        mod.pr_review_position("r/x", 1, prose, Bad())
+    # the stricter, two-reviewer seat is a safe guess
+    assert mod.pr_review_position(
+        "r/x", 1, "---\npaths:\n  - bin/orchestrator\n---\n", Bad()) == "code_reviewer"
+    # and the loop stops with the reason instead of raising
+    forge = Forge([_rev(1, "revbot", "APPROVED", CLEAN)])
+    forge.list_pull_files = lambda *a, **k: (500, None)
+    mod.review_bound = lambda repo, path=None: 3
+    mod._forge = lambda: (_fleetforge(), forge)
+    mod.dispatch_review = lambda *a, **k: pytest.fail("dispatched")
+    ok, why, _ = mod.review_loop("operator/x", "0001-a", "plans/p.md", prose, 7,
+                                 "br", tmp_path, None, None, "lease-1")
+    assert not ok and "could not be read" in why

@@ -35,6 +35,8 @@ class LaneForge(_ForgeDouble):
 
     def get_branch(self, repo, name):
         self.reads.append(("branch", name))
+        if name.startswith("feat/"):         # the plan's own branch is not on origin
+            return 404, None
         return 200, {"commit": {"id": self.tip}}
 
 

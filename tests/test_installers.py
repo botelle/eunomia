@@ -232,10 +232,30 @@ esac
     return str(stub)
 
 
-def _sim(tmp_path, args, booted, session="simsess"):
+def _local_host():
+    import socket
+    return socket.gethostname().split(".")[0].lower()
+
+
+def _hosts_conf(tmp_path, rows, name="hosts.conf"):
+    """A config/hosts.conf for FLEET_HOSTS_CONF (plan 0257) — `rows` is a
+    list of already-formatted `host: ...` lines, written verbatim so a test
+    can hand it a deliberately faulty row."""
+    p = tmp_path / name
+    p.write_text("\n".join(rows) + "\n")
+    return str(p)
+
+
+def _sim(tmp_path, args, booted, session="simsess", sims=3, hosts_conf=None):
+    """`sims` is this test's cap for the LOCAL host — none of these tests
+    relies on a row the suite's own machine happens to carry in the real
+    config/hosts.conf (plan 0257 DoD #7). Pass `hosts_conf` directly for a
+    no-row, no-sims-key, or deliberately faulty file."""
     env = dict(os.environ, EUNOMIA_FLEET_DIR=str(tmp_path / "fleet"),
                EUNOMIA_SESSION=session,
-               FLEET_SIMCTL=_stub_simctl(tmp_path, booted))
+               FLEET_SIMCTL=_stub_simctl(tmp_path, booted),
+               FLEET_HOSTS_CONF=hosts_conf or _hosts_conf(
+                   tmp_path, [f"host: {_local_host()} sims={sims}"]))
     env.pop("EUNOMIA_LEDGER_HOST", None)
     return subprocess.run([sys.executable, str(BIN / "fleet-sim")] + args,
                           env=env, capture_output=True, text=True)
@@ -275,6 +295,44 @@ def test_sim_refuses_fourth_and_is_idempotent_on_booted(tmp_path):
     assert r2.returncode == 0
     r3 = _sim(tmp_path, ["boot", "not a udid"], booted=[])
     assert r3.returncode != 0 and "not a simulator UDID" in r3.stderr
+
+
+def test_sim_cap_comes_from_hosts_conf_not_a_constant(tmp_path):
+    """plan 0257 DoD #4 — the test that fails if MAX_BOOTED is still read:
+    a cap of 1 refuses a second boot naming it, and a cap of 2 admits it."""
+    _sim_lease(tmp_path)
+    r = _sim(tmp_path, ["boot", UD[1]], booted=UD[:1], sims=1)
+    assert r.returncode != 0 and "cap 1" in r.stderr
+    r2 = _sim(tmp_path, ["boot", UD[1]], booted=UD[:1], sims=2)
+    assert r2.returncode == 0, r2.stderr
+
+
+def test_sim_no_row_or_no_sims_key_refuses_naming_host_and_file(tmp_path):
+    """plan 0257 DoD #5 — no fallback to 3 for an unlisted host, or a row
+    missing the `sims` key."""
+    _sim_lease(tmp_path)
+    host = _local_host()
+    no_row = _hosts_conf(tmp_path, [f"host: not-{host} xcode=1"], name="no-row.conf")
+    r = _sim(tmp_path, ["boot", UD[0]], booted=[], hosts_conf=no_row)
+    assert r.returncode != 0
+    assert host in r.stderr and "config/hosts.conf" in r.stderr
+    no_sims_key = _hosts_conf(tmp_path, [f"host: {host} xcode=1"], name="no-sims.conf")
+    r2 = _sim(tmp_path, ["boot", UD[0]], booted=[], hosts_conf=no_sims_key)
+    assert r2.returncode != 0
+    assert host in r2.stderr and "config/hosts.conf" in r2.stderr
+
+
+def test_sim_hosts_conf_fault_blocks_boot_not_shutdown(tmp_path):
+    """plan 0257 DoD #6 — a file bin/fleet-hosts refuses makes `boot` refuse,
+    quoting the parser's fault, while `shutdown` (which never reads the
+    file) still works."""
+    _sim_lease(tmp_path)
+    host = _local_host()
+    bad = _hosts_conf(tmp_path, [f"host: {host} bogus-key=1"], name="bad.conf")
+    r = _sim(tmp_path, ["boot", UD[0]], booted=[], hosts_conf=bad)
+    assert r.returncode != 0 and "unknown key" in r.stderr
+    r2 = _sim(tmp_path, ["shutdown", UD[0]], booted=[UD[0]], hosts_conf=bad)
+    assert r2.returncode == 0, r2.stderr
 
 
 # ---------------------------------------------------------------- fleet-pkill

@@ -32,6 +32,15 @@ filed it and any that amended it. Before the merge it is simply the open plan
 pull request. A hint is a comment on one of these whose first line starts
 with `Hint:` and whose author is the owner, bound by the numeric Forgejo user
 id `FLEET_OPERATOR_UID`, never a login. No other account can post a hint.
+A closed, unmerged pull request that a plan pull request names as
+`re-land of #N`, in its title or its body, counts as a plan pull request too,
+when #N changed the same plan file. It is followed at most three steps back.
+A re-land is a new branch carrying the same work, and a hint the owner posted
+on the dead pull request is still the owner's instruction.
+
+*Amendment, 2026-12-06 (plan 0278 D10):* the `re-land of #N` sentence above
+was added. Fix rounds and CI-fix rounds also get every hint, as §2 already said
+of every implementer session; they were the one session kind that did not.
 
 **2. Every implementer session gets every hint, verbatim.** That includes a
 session started to resume a stopped run, because a resumed run is a new

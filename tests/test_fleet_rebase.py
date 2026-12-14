@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -478,7 +479,7 @@ def test_a_main_that_moved_only_in_plans_is_refused(fr, tmp_path, monkeypatch):
     monkeypatch.setattr(fr.watch, "_forge", lambda token: f)
     old = r.head()
     out, msg = fr.run_one(f, REPO, 7, dry_run=False)
-    assert out is None and "plans-only" in msg and "re-run CI" in msg
+    assert out is None and "ci-ignored" in msg and "re-run CI" in msg
     assert r.head() == old
     assert tmp_leftovers(tmp_path) == []
 
@@ -539,7 +540,7 @@ def test_a_plans_path_with_a_space_is_not_misread(fr, tmp_path, monkeypatch):
     r.advance_main("plans/0200 new.md")
     f = FakeForge(r)
     out, msg = fr.run_one(f, REPO, 7, dry_run=True)
-    assert out is None and "plans-only" in msg and "`CI / tests`" in msg
+    assert out is None and "ci-ignored" in msg and "`CI / tests`" in msg
 
 
 # --- 12. reland (plan 0129) ------------------------------------------------------------------
@@ -613,11 +614,17 @@ def test_a_conflicting_replay_pushes_nothing_and_lists_the_paths(fr, forge, remo
     assert "refs/heads/feat/x-relanded-1" not in git(remote.bare, "for-each-ref")
 
 
-def test_a_live_lease_refuses_a_reland(fr, forge, remote, tools):
+def test_reland_ignores_live_leases_but_rebase_still_refuses(fr, forge, remote, tools):
+    """Plan 0281 D5: reland writes only a new branch, so check 3 does not apply."""
     forge.reviews = [approved()]
+    forge.pull["body"] = "Fixes it.\n\nPlan: 0042-thing\n"
+    write_lease("orch", branch="plan-0042", note="plan:0042-thing")
     write_lease("live")
-    out, msg = fr.run_one(forge, REPO, 7, dry_run=False, verb="reland")
-    assert out is None and "check 3" in msg and not tools.exists()
+    out, msg = fr.run_one(forge, REPO, 7, dry_run=True, verb="reland")
+    assert out is not None and out.kind == "would", msg
+    forge.reviews = []
+    out, msg = fr.run_one(forge, REPO, 7, dry_run=True)
+    assert out is None and "check 3" in msg
 
 
 def test_n_increments_when_relanded_1_exists(fr, forge, remote, tools):
@@ -671,3 +678,53 @@ def test_the_command_line_takes_reland(fr, forge, remote, tools, capsys):
     forge.reviews = [approved()]
     assert fr.main([REPO, "7", "--reland", "--dry-run"]) == 0
     assert "would push" in capsys.readouterr().out
+
+
+# --- plan 0281 D4: check 4 refuses every delta CI would skip ----------------------------------
+
+
+def _advance(fr, tmp_path, monkeypatch, *paths):
+    r = Remote(tmp_path)
+    for p in paths:
+        r.advance_main(p)
+    f = FakeForge(r)
+    monkeypatch.setattr(fr.watch, "_forge", lambda token: f)
+    return r, f
+
+
+@pytest.mark.parametrize("paths", [("docs/adr/0099-x.md",),
+                                   ("plans/0200-new.md", "docs/adr/0099-x.md")])
+def test_a_main_that_moved_only_in_ci_ignored_paths_is_refused(fr, tmp_path, monkeypatch, paths):
+    r, f = _advance(fr, tmp_path, monkeypatch, *paths)
+    old = r.head()
+    out, msg = fr.run_one(f, REPO, 7, dry_run=False)
+    assert out is None and "check 4 (ci-ignored)" in msg and "docs/adr/" in msg
+    assert r.head() == old
+
+
+def test_a_main_that_also_moved_elsewhere_still_pushes(fr, tmp_path, monkeypatch):
+    r, f = _advance(fr, tmp_path, monkeypatch, "docs/adr/0099-x.md", "bin/other.py")
+    old = r.head()
+    out, msg = fr.run_one(f, REPO, 7, dry_run=False)
+    assert out is not None, msg
+    assert r.head() != old
+
+
+def _paths_ignore(text):
+    """The `on: push: paths-ignore` list of a workflow file, without a YAML dependency."""
+    m = re.search(r"(?m)^on:\n  push:\n    paths-ignore:\n((?:      - .*\n)+)", text)
+    assert m, "no on.push.paths-ignore list found"
+    return {line.strip()[2:].strip("'\"") for line in m.group(1).splitlines()}
+
+
+def test_check_4_prefixes_match_ci_pathsignore(fr):
+    ci = Path(__file__).resolve().parent.parent / ".forgejo/workflows/ci.yml"
+    assert _paths_ignore(ci.read_text()) == {p + "**" for p in fr.CI_IGNORED_PREFIXES}
+
+
+def test_the_drift_test_fails_when_ci_ignores_a_path_check_4_lacks(fr, tmp_path):
+    ci = Path(__file__).resolve().parent.parent / ".forgejo/workflows/ci.yml"
+    edited = tmp_path / "ci.yml"
+    edited.write_text(ci.read_text().replace("      - 'docs/adr/**'\n",
+                                             "      - 'docs/adr/**'\n      - 'docs/other/**'\n", 1))
+    assert _paths_ignore(edited.read_text()) != {p + "**" for p in fr.CI_IGNORED_PREFIXES}

@@ -111,6 +111,7 @@ import threading
 import time
 import types
 import urllib.request
+import uuid
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
@@ -463,6 +464,36 @@ def pages_path():
     return lib.fleet_dir() / PAGES
 
 
+def page_class(title, body=""):
+    """`page`, `digest` or `log` from config/pages.conf (plan 0283), by
+    bin/pagepolicy.py loaded by path. Never raises: a policy that will not load
+    is a page, because failing open means failing loud."""
+    try:
+        loader = importlib.machinery.SourceFileLoader(
+            "pagepolicy", str(BIN / "pagepolicy.py"))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("pagepolicy", loader))
+        loader.exec_module(mod)
+        return mod.classify(title, body)
+    except Exception as e:                                # noqa: BLE001
+        sys.stderr.write(f"orchestrator: pagepolicy did not load "
+                         f"({e.__class__.__name__}) — classing as page\n")
+        return "page"
+
+
+def hold_back(title, body, extra=None):
+    """Plan 0283: the check every sender makes before it sends. A `digest` or
+    `log` page is not sent; its row is still written (`delivered: false`,
+    `detail` the class) and True is returned — every caller reads False as
+    "not delivered, try again", and a deliberately unsent page must not be
+    retried. Returns False for a `page`, and the sender carries on."""
+    cls = page_class(title, body)
+    if cls == "page":
+        return False
+    record_page(title, body, False, cls, extra=extra)
+    return True
+
+
 def record_page(title, body, delivered, detail="", extra=None):
     """Append one page to the log. Never raises — a logging failure must not
     take down the thing it is logging, and the page has already been attempted
@@ -470,7 +501,8 @@ def record_page(title, body, delivered, detail="", extra=None):
     row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "session": os.environ.get("EUNOMIA_SESSION", ""),
            "title": title, "body": body,
-           "delivered": bool(delivered), "detail": detail}
+           "delivered": bool(delivered), "detail": detail,
+           "class": page_class(title, body)}
     row.update(extra or {})
     try:
         path = pages_path()
@@ -560,6 +592,8 @@ def notify(title, body):
 
     Returns whether the page reached anyone. The log entry is written whatever
     the answer, and that is the point: an undelivered page must leave a trace."""
+    if hold_back(title, body):
+        return True
     delivered, detail = False, ""
     if os.environ.get("FLEET_ANGELIA_URL", "").strip():
         delivered, detail = send_angelia(title, body)
@@ -570,7 +604,11 @@ def notify(title, body):
             req = urllib.request.Request(url, data=f"{title}: {body}".encode(),
                                          method="POST")
             urllib.request.urlopen(req, timeout=5).read()
-            delivered, detail = True, "ntfy"
+            # Keep why angelia did not deliver when the fallback rescues the
+            # page: a week of angelia answering nothing (2026-11-18..25) read
+            # as plain "ntfy" here and nobody could see the outage.
+            delivered, detail = True, (f"ntfy after angelia: {detail}"
+                                       if detail else "ntfy")
         except Exception as e:
             detail = f"{detail}; ntfy {e.__class__.__name__}".strip("; ")
 
@@ -786,9 +824,15 @@ Runner = collections.namedtuple(
     "Runner", "name argv local needs extra_env unwired family "
               "settings_must_not_grant provenance model digest num_ctx "
               "reply_reserve vendor_key max_output_tokens max_input_tokens host "
-              "endpoint harness writer_argv",
+              "endpoint harness writer_argv follows",
     defaults=((), None, None, None, None, 16384, None, None, None, "cihost", None,
-              None, None))
+              None, None, ""))
+# `follows` (plan 0262, ADR-0026 §5 as amended 2026-11-30): the Claude family
+# (`fable`, `opus`, `sonnet`, `haiku`) this runner's `model` is kept in step
+# with, read once at import from `bin/fleet-families`. `""` (the default) for
+# every runner that is not one of the seven Claude seats built through
+# `_claude_argv` below — a runner with nothing to follow is never walked by
+# `bin/fleet-models`' predecessor lookup either (plan 0262 D2).
 # `digest` (the first 12 hex of the digest the local ollama reports for `model`),
 # `num_ctx` (the context a run asks ollama for) and `reply_reserve` (tokens kept
 # free for the reply) are declared only by the epeius runners (plan 0154): a tag
@@ -887,39 +931,76 @@ _CLAUDE = ("claude", "-p",
 # D2), built from config/implementer-sandbox.json: a `base` plus one overlay per
 # runner, so no runner is granted another's endpoint or credential variable.
 # Passed inline with `--settings`, which LOADS ADDITIONAL settings — the
-# operator's own, with the fleet-secret-guard hook, stay in force. It governs the
-# session's Bash subprocesses only, not the CLI's own model request, and says
-# nothing of SSH_AUTH_SOCK; docs/implementer-sandbox.md states both.
+# operator's own stay in force. Whether the fleet-secret-guard hook survives
+# under `--settings` is expected and UNPROVEN (docs/implementer-sandbox.md). It
+# governs the session's Bash subprocesses only, not the CLI's own model request,
+# and says nothing of SSH_AUTH_SOCK; docs/implementer-sandbox.md states both.
+# Read at SPAWN (`harness_argv`), never at import (plan 0271 D5): `bin/mopsus`,
+# `bin/fleet-quota` and the other alarm tools load this module, and a bad file
+# must not stop them importing. While `base.sandbox.enabled` is not `true` no
+# `--settings` is passed at all: `"enabled": false` on the command line could
+# switch off a sandbox the operator enabled in their own settings.
 SANDBOX_CONFIG = BIN.parent / "config" / "implementer-sandbox.json"
 
 
 def sandbox_settings(runner_name, path=None):
-    """The settings document (a dict) for `runner_name`. A runner with no overlay
-    is a Stop: an unlisted runner would otherwise spawn unsandboxed."""
+    """The settings document (a dict) for `runner_name`. Every fault in the file
+    is one Stop naming the file and the runner: an unlisted runner would
+    otherwise spawn unsandboxed."""
+    where = path or SANDBOX_CONFIG
+
+    def bad(why):
+        return Stop(f"sandbox settings for runner {runner_name!r} in {where}: "
+                    f"{why} — refusing to spawn it unsandboxed")
     try:
-        cfg = json.loads(Path(path or SANDBOX_CONFIG).read_text())
-        overlay = cfg["runners"][runner_name]
-    except (OSError, ValueError, KeyError):
-        raise Stop(f"no sandbox settings for runner {runner_name!r} in "
-                   f"{path or SANDBOX_CONFIG} — refusing to spawn it unsandboxed")
-    doc = json.loads(json.dumps(cfg["base"]))
+        cfg = json.loads(Path(where).read_text())
+    except (OSError, ValueError) as e:
+        raise bad(f"unreadable ({e.__class__.__name__})")
+    if not isinstance(cfg, dict):
+        raise bad("not a JSON object")
+    base, runners = cfg.get("base"), cfg.get("runners")
+    if not isinstance(base, dict):
+        raise bad("no `base` object")
+    if not isinstance(runners, dict):
+        raise bad("no `runners` object")
+    if runner_name not in runners:
+        raise bad("no overlay for this runner")
+    overlay = runners[runner_name]
+    if not isinstance(overlay, dict):
+        raise bad("its overlay is not an object")
+    doc = json.loads(json.dumps(base))
     sb = doc.setdefault("sandbox", {})
+    if not isinstance(sb, dict):
+        raise bad("`base.sandbox` is not an object")
     net = sb.setdefault("network", {})
-    net["allowedDomains"] = list(net.get("allowedDomains", [])) + \
-        list(overlay.get("allowedDomains", []))
-    deny = overlay.get("denyEnv", [])
-    if deny:
-        sb.setdefault("credentials", {})["envVars"] = [
-            {"name": n, "mode": "deny"} for n in deny]
+    if not isinstance(net, dict):
+        raise bad("`base.sandbox.network` is not an object")
+    try:
+        net["allowedDomains"] = list(net.get("allowedDomains", [])) + \
+            list(overlay.get("allowedDomains", []))
+        deny = overlay.get("denyEnv", [])
+        if deny:
+            sb.setdefault("credentials", {})["envVars"] = [
+                {"name": n, "mode": "deny"} for n in deny]
+    except (TypeError, AttributeError):
+        raise bad("a malformed allowedDomains, denyEnv or credentials entry")
     return doc
+
+
+def sandbox_args(runner_name, path=None):
+    """`("--settings", <json>)` for a spawn, or `()` while the sandbox is off.
+    Validates the file either way, so a bad one is a Stop even while disabled."""
+    doc = sandbox_settings(runner_name, path)
+    if doc.get("sandbox", {}).get("enabled") is not True:
+        return ()
+    return ("--settings", json.dumps(doc, sort_keys=True))
 
 
 def _claude_argv(runner_name, model):
     # `model` is the full id (ADR-0026 §5); the Runner carries the same string
-    # in its own `model` field, which is what fleet-models reads.
-    return _CLAUDE + ("--settings",
-                      json.dumps(sandbox_settings(runner_name), sort_keys=True),
-                      "--model", model)
+    # in its own `model` field, which is what fleet-models reads. `--settings`
+    # is added at spawn by `harness_argv`, not here (plan 0271 D5).
+    return _CLAUDE + ("--model", model)
 
 # Absolute, not resolved from PATH at import time (plan 0066 D1). launchd
 # spawns this wrapper with PATH=/usr/bin:/bin:/usr/sbin:/sbin — no
@@ -1121,17 +1202,17 @@ _ANTIGRAVITY_TEMPLATE = Runner(
     "sub-antigravity",
     (ANTIGRAVITY_BIN, "--print=", "--input-format", "stream-json",
      "--output-format", "stream-json", "--mode", "plan", "--sandbox",
-     "--json-schema", "<schema>", "--model", "gemini-4-argon-high"),
+     "--json-schema", "<schema>", "--model", "gemini-4-neon-high"),
     False, "local_cli", (), "", "google",
     ("~/.gemini/antigravity-cli/settings.json",), provenance="us-hosted",
-    model="gemini-4-argon-high",
+    model="gemini-4-neon-high",
     # Implements in `accept-edits` under `--sandbox`: measured 2026-11-02, it
     # wrote inside the worktree and was denied `write_file` for a path under
     # $HOME outside it. The prompt goes in as `antigravity_stdin_line`.
     writer_argv=(ANTIGRAVITY_BIN, "--print=", "--input-format", "stream-json",
                  "--output-format", "stream-json", "--mode", "accept-edits",
                  "--sandbox", "--disable-slash-commands",
-                 "--model", "gemini-4-argon-high"))
+                 "--model", "gemini-4-neon-high"))
 # Confined by the profile at the front of the argv (plan 0101), not by any
 # codex flag. `codex exec -s read-only` confines writes, not reads (ADR-0006
 # §6); `sandbox-exec -f config/codex-tester.sb` denies every file read
@@ -1177,58 +1258,127 @@ _CODEX_TEMPLATE = Runner(
                  "--json", "-m", "gpt-6-astra", "-"))
 
 
+# A runner's full Claude version, read once at import from `bin/fleet-families`
+# (plan 0262, ADR-0026 §5 as amended 2026-11-30): the family a Claude build
+# compiles in moves only when the CLI itself is upgraded, so this asks the
+# installed `claude` directly rather than naming a literal here. Never per
+# call — a dispatch that started one version and reported another in its own
+# pull request body would be a false record — and never let the import fail
+# or block: this module is imported by fleet-watch, mopsus, fleet-models and
+# most of the test suite, so a missing, locked or malformed `fleet.db` must
+# give the runner's own SEED (the literal below), never an exception.
+def _load_claude_families():
+    try:
+        loader = importlib.machinery.SourceFileLoader(
+            "_orchestrator_fleet_families", str(BIN / "fleet-families"))
+        spec = importlib.util.spec_from_loader("_orchestrator_fleet_families", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+_CLAUDE_FAMILIES = _load_claude_families()
+
+
+def _family_version(family):
+    """The version `bin/fleet-families` has in force for `family` right now,
+    or `None` on any failure (no database, no table, no row, a malformed
+    one) — the caller falls back to the runner's own seed."""
+    if _CLAUDE_FAMILIES is None:
+        return None
+    try:
+        return _CLAUDE_FAMILIES.model_for(family)
+    except Exception:
+        return None
+
+
+# Every follower of a family carries this SAME resolved version, whatever its
+# own seed below is — `sub-sonnet-5`'s seed is `claude-sonnet-5`, not
+# `sub-sonnet`'s `claude-sonnet-5-5`, but once `sonnet` resolves both carry
+# the one answer.
+_SONNET_VERSION = _family_version("sonnet")
+_OPUS_VERSION = _family_version("opus")
+_FABLE_VERSION = _family_version("fable")
+_HAIKU_VERSION = _family_version("haiku")
+
+
 # A registry of RUNNERS, not a model name. Each entry declares the harness to
 # spawn, whether it is local, and which credential kind it requires. A runner
 # whose required kind the resolved credential does not provide is a hard stop,
 # never a fallback: an `api-sonnet` run served by `local_cli` silently spends the
 # operator's subscription while every event and cost report calls it metered.
 RUNNERS = {
-    "sub-sonnet": Runner("sub-sonnet", _claude_argv("sub-sonnet", "claude-sonnet-5-5"),
+    "sub-sonnet": Runner("sub-sonnet",
+                         _claude_argv("sub-sonnet", _SONNET_VERSION or "claude-sonnet-5-5"),
                          False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "claude",
-                         provenance="us-hosted", model="claude-sonnet-5-5"),
-    "sub-opus": Runner("sub-opus", _claude_argv("sub-opus", "claude-opus-5-5"),
+                         provenance="us-hosted",
+                         model=_SONNET_VERSION or "claude-sonnet-5-5", follows="sonnet"),
+    "sub-opus": Runner("sub-opus",
+                       _claude_argv("sub-opus", _OPUS_VERSION or "claude-opus-5-5"),
                        False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "claude",
-                         provenance="us-hosted", model="claude-opus-5-5"),
-    # Pinned to the exact id, never an alias: `--model fable` would let the
-    # reviewer's model move without a decision. `claude-fable-5.1` and
-    # `claude-fable-51` are both rejected by the catalog — the id is
-    # `claude-fable-5-1`, as `MODEL` in ~/agent/dispatch-review.py (operator/talos)
-    # carries it. A reviewer runner (plan 0081) is pinned in this same way.
-    "sub-fable": Runner("sub-fable", _claude_argv("sub-fable", "claude-fable-5-1"),
+                         provenance="us-hosted",
+                         model=_OPUS_VERSION or "claude-opus-5-5", follows="opus"),
+    # Follows `fable` rather than naming a literal (plan 0262, ADR-0026 §5 as
+    # amended 2026-11-30): the version in force comes from `bin/fleet-families`,
+    # which asks the installed CLI itself — never `--model fable`, which would
+    # let the reviewer's model move with no record of what it moved to. A
+    # reviewer runner (plan 0081) is pinned in this same way.
+    "sub-fable": Runner("sub-fable",
+                        _claude_argv("sub-fable", _FABLE_VERSION or "claude-fable-5-1"),
                         False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "fable",
-                        provenance="us-hosted", model="claude-fable-5-1"),
+                        provenance="us-hosted",
+                        model=_FABLE_VERSION or "claude-fable-5-1", follows="fable"),
     # Pinned twins of `sub-sonnet` / `sub-opus`, for the reviewer positions (plan
-    # 0081): a reviewer's model must not move under an A/B label, so these name
-    # the exact id where the implementer's aliases follow the catalog on purpose.
-    "sub-opus-5-5": Runner("sub-opus-5-5", _claude_argv("sub-opus-5-5", "claude-opus-5-5"),
+    # 0081): a reviewer's model must not move under an A/B label, so these follow
+    # the same family as their base runner where the implementer's aliases follow
+    # the catalog on purpose.
+    "sub-opus-5-5": Runner("sub-opus-5-5",
+                           _claude_argv("sub-opus-5-5", _OPUS_VERSION or "claude-opus-5-5"),
                            False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "claude",
-                         provenance="us-hosted", model="claude-opus-5-5"),
-    "sub-sonnet-5": Runner("sub-sonnet-5", _claude_argv("sub-sonnet-5", "claude-sonnet-5"),
+                         provenance="us-hosted",
+                         model=_OPUS_VERSION or "claude-opus-5-5", follows="opus"),
+    "sub-sonnet-5": Runner("sub-sonnet-5",
+                           _claude_argv("sub-sonnet-5", _SONNET_VERSION or "claude-sonnet-5"),
                            False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "claude",
-                         provenance="us-hosted", model="claude-sonnet-5"),
-    "api-sonnet": Runner("api-sonnet", _claude_argv("api-sonnet", "claude-sonnet-5-5"),
+                         provenance="us-hosted",
+                         model=_SONNET_VERSION or "claude-sonnet-5", follows="sonnet"),
+    "api-sonnet": Runner("api-sonnet",
+                         _claude_argv("api-sonnet", _SONNET_VERSION or "claude-sonnet-5-5"),
                          False, "api_key", ("ANTHROPIC_API_KEY",), "", "claude",
-                         provenance="us-hosted", model="claude-sonnet-5-5"),
+                         provenance="us-hosted",
+                         model=_SONNET_VERSION or "claude-sonnet-5-5", follows="sonnet"),
     # Plan 0202: the owner's General/Focused/Light tiers (operator/modeltiers
     # plan 0004) name this id, and the seat positions it the same way every
     # other Claude subscription runner is seated — through `_claude_argv`, with
     # the sandbox overlay in config/implementer-sandbox.json D2 copied from
     # `sub-sonnet-5`.
-    "sub-haiku": Runner("sub-haiku", _claude_argv("sub-haiku", "claude-haiku-5-5"),
+    "sub-haiku": Runner("sub-haiku",
+                       _claude_argv("sub-haiku", _HAIKU_VERSION or "claude-haiku-5-5"),
                        False, "oauth_token", ("CLAUDE_CODE_OAUTH_TOKEN",), "", "claude",
-                       provenance="us-hosted", model="claude-haiku-5-5"),
+                       provenance="us-hosted",
+                       model=_HAIKU_VERSION or "claude-haiku-5-5", follows="haiku"),
     # The local runners (plan 0154) are built by `_epeius_runner` above this
     # table and added to it after it: every model on cihost, spawned through
     # epeius. `local-qwen` is one of them.
+    # `gemini-4-neon-high` since antigravity 1.5.20 dropped the argon ids
+    # (2026-11-30). A REVIEWER seat on it depends on operator/talos#372 (head
+    # d3dbaeb): talos refuses a seat whose `antigravity:<model>` has no entry in
+    # reviewer-facts/context-budgets.json, and before #372 only the argon ids had one.
     "sub-antigravity": _model_variant(
-        _ANTIGRAVITY_TEMPLATE, "sub-antigravity", "gemini-4-argon-high"),
-    # Plan 0202: the owner's tiers (operator/modeltiers plan 0004) also name
-    # this Gemini 3.8 Flash id. Built from `_ANTIGRAVITY_TEMPLATE`, so it keeps
-    # `sub-antigravity`'s own settings precondition (D4b) and confinement
-    # unchanged. Depends on operator/talos `reviewer-uid/review-as-revbot`
-    # at 2db65f5, which reads the model from the seat rather than a hardcoded id.
+        _ANTIGRAVITY_TEMPLATE, "sub-antigravity", "gemini-4-neon-high"),
+    # Plan 0202 added this runner for the owner's Gemini 3.8 Flash tier
+    # (operator/modeltiers plan 0004). antigravity 1.5.20 no longer lists that
+    # id, and the owner chose `gemini-4-carbon-high` for it on 2026-11-30; the
+    # runner keeps its `-flash` name so the seats on it stay put. Built from
+    # `_ANTIGRAVITY_TEMPLATE`, so it keeps `sub-antigravity`'s own settings
+    # precondition (D4b) and confinement unchanged. Depends on operator/talos
+    # `reviewer-uid/review-as-revbot` at 2db65f5, which reads the model
+    # from the seat rather than a hardcoded id, and as a reviewer on
+    # operator/talos#372 (head d3dbaeb) for the carbon-high context budget.
     "sub-antigravity-flash": _model_variant(
-        _ANTIGRAVITY_TEMPLATE, "sub-antigravity-flash", "gemini-3.8-flash-high"),
+        _ANTIGRAVITY_TEMPLATE, "sub-antigravity-flash", "gemini-4-carbon-high"),
     "sub-codex": _model_variant(_CODEX_TEMPLATE, "sub-codex", "gpt-6-astra"),
     # Plan 0202: three more Codex ids the owner's tiers name. Each is built
     # from `_CODEX_TEMPLATE`, so it keeps `sub-codex`'s own sandbox-exec
@@ -1237,11 +1387,28 @@ RUNNERS = {
     # reads the model from the seat rather than a hardcoded id.
     # The ids a ChatGPT-account Codex login accepts (~/.codex/models_cache.json,
     # 2026-11-06). gpt-6.1-sol, gpt-6.1-terra and gpt-6-luna, which these first
-    # named, are refused there: "not supported when using Codex with a ChatGPT
+    # named, were refused there: "not supported when using Codex with a ChatGPT
     # account" (model_not_found), so every seat on them stopped with no verdict.
-    "sub-codex-sol": _model_variant(_CODEX_TEMPLATE, "sub-codex-sol", "gpt-5.6-sol"),
+    # 2026-12-07: that was the codex CLI's age, not the plan. The server filters
+    # the catalogue by client version, and 0.153.4 is offered six models. On
+    # 0.166.0 the reviewer uid's login lists gpt-6.1-sol and a repo-access probe
+    # passed with it (operator/talos#415). The same login also serves gpt-6.2-sol,
+    # the newer sol, so sub-codex-sol is gpt-6.2-sol (owner, 2026-12-07). A
+    # REVIEWER seat on it depends on operator/talos#412 (merge 88aa0e6) for its
+    # `codex:gpt-6.2-sol` context budget, and on talos#415's repo-access evidence,
+    # which talos keys by harness and CLI version (codex, 0.166.0), not by model.
+    # terra and luna stay on 5.6 until each is probed on its own.
+    "sub-codex-sol": _model_variant(_CODEX_TEMPLATE, "sub-codex-sol", "gpt-6.2-sol"),
     "sub-codex-terra": _model_variant(_CODEX_TEMPLATE, "sub-codex-terra", "gpt-5.6-terra"),
     "sub-codex-luna": _model_variant(_CODEX_TEMPLATE, "sub-codex-luna", "gpt-5.6-luna"),
+    # The owner's newest astra (2026-12-12). Built from `_CODEX_TEMPLATE`, so it
+    # keeps `sub-codex`'s sandbox-exec confinement (plan 0101) and writer sandbox.
+    # Codex 0.166.0 is not offered gpt-6.3-astra ("not supported when using Codex
+    # with a ChatGPT account", measured 2026-12-12); 0.177.3 is, and answered a
+    # one-word exec. A REVIEWER seat on it depends on operator/talos's
+    # `codex:gpt-6.3-astra` context budget and on repo-access evidence for codex
+    # 0.177.3, which talos keys by harness and CLI version, not by model.
+    "sub-codex-astra": _model_variant(_CODEX_TEMPLATE, "sub-codex-astra", "gpt-6.3-astra"),
     # Plan 0173. The owner's Meta muse-code subscription. The argv is EMPTY on
     # purpose: eunomia never spawns muse as a reviewer or tester, and
     # `harness_argv()` raises Stop for a runner that declares no harness command,
@@ -1348,8 +1515,99 @@ def resolved_implementer_env(repo, env=None):
                    f"has no enabled row for it or for 'default' (run "
                    f"`fleet-models set {repo} implementer <runner>`, or set the "
                    "'default' row)")
+    parsed = models.parse_auto_value(name)
+    if parsed is not None:
+        name = _resolve_auto_implementer_seat(repo, parsed[0], parsed[1])
     base["EUNOMIA_IMPL_RUNNER"] = name
     return base
+
+
+def _resolve_auto_implementer_seat(repo, tier, preferred, log=None, sleep=None):
+    """The concrete runner name for an `auto-<tier>` implementer seat, right
+    now (plan 0264 D2): every call here launches (`resolve_auto`'s
+    `launch=True`), since the only two callers are `resolved_implementer_env`
+    (the dispatch's first phase) and `resolve_phase_runner` (each later one),
+    and 0237's read mode is never what decides whether to proceed.
+
+    Blocks and polls when none qualifies, rather than raising — the lease is
+    already held by the time either caller runs (fleet-watch's own D3 check
+    resolves the seat before it ever spawns this process), so a hold reached
+    here is the race that check closes, not the common case, and the
+    boundary is explicit: never resume on a timer, only a fresh qualifying
+    reading (0237 D3). `fleet-watch`'s own two-step read-then-launch gate
+    (D3's own throttle) is its pre-dispatch check's business, not this
+    function's: every call here is the launch itself, so the first call
+    both records a resolution and opens a hold on the same reading, and
+    each poll afterwards is one more such reading — `steward_poll_secs()`
+    apart, the same cadence the steward already polls at."""
+    sleep = sleep or _sleep
+    models = _load_sibling("fleet-models", "_fleet_models")
+    try:
+        poll = steward_poll_secs()
+    except Stop:
+        poll = DEFAULT_STEWARD_POLL_SECS
+    while True:
+        con = models.connect()
+        try:
+            res = models.resolve_auto(con, repo, "implementer", 1, tier,
+                                      preferred=preferred, launch=True)
+        finally:
+            con.close()
+        if res["runner"] is not None:
+            return res["runner"]
+        if log is not None:
+            log.note("auto-hold-wait", position="implementer", ordinal=1,
+                     tier=tier, next_check=res["held"]["next_check"])
+        sleep(poll)
+
+
+def resolve_phase_runner(repo, route, cred, plan_text, log=None, sleep=None):
+    """(route, cred), re-resolved for a later phase of the same lease (plan
+    0264 D2: "before each phase"). A seat holding a concrete runner —
+    `repo_model` never created, or a plain runner name — returns `route`
+    and `cred` UNCHANGED: the common case, and the only one before this
+    plan, so a caller with no real `repo_model` (most of this file's own
+    tests) never has either recomputed out from under it. An
+    `EUNOMIA_IMPL_RUNNER` override also returns `route` and `cred`
+    unchanged, for the same reason `resolved_implementer_env` reads it
+    first: the override already named a fixed runner for the whole lease
+    (the bakeoff one-liner, plan 0155) and never consults `repo_model` at
+    all, so there is no Auto seat here to re-resolve.
+
+    Only an `auto-…` seat is re-resolved, fresh, through
+    `_resolve_auto_implementer_seat` — since a reset or a quota stop can
+    cross a long-running steward loop (0237 D2: "a long run can cross a
+    reset") — and the new name is then run back through
+    `route_implementer` itself, not placed directly: a later phase's
+    resolution can land on a different tier member than the first phase's,
+    and that member gets EXACTLY the checks the first phase's did — zone
+    (ADR-0006 §7), the credential it needs, `check_open_weights_box`, and
+    the policy/path-deny gate (plan 0203 D1) — never a straight `RUNNERS[name]`
+    lookup that skips them. `plan_text` is the plan this lease is already
+    running (never re-read from disk), so `fm` and the declared-paths lease
+    judged here are the same ones the first phase's `route_implementer` call
+    saw."""
+    env = os.environ
+    if (env.get("EUNOMIA_IMPL_RUNNER") or "").strip():
+        return route, cred
+    models = _load_sibling("fleet-models", "_fleet_models")
+    try:
+        raw, _layer = models.resolve_repo(repo, "implementer")
+    except (models.NotConfigured, models.UnknownRunner):
+        raw = None
+    parsed = models.parse_auto_value(raw) if raw else None
+    if parsed is None:
+        return route, cred
+    name = _resolve_auto_implementer_seat(repo, parsed[0], parsed[1],
+                                          log=log, sleep=sleep)
+    fm = parse_front_matter(plan_text)
+    declared_paths = declared_plan_paths(plan_text)
+    phase_env = dict(env)
+    phase_env["EUNOMIA_IMPL_RUNNER"] = name
+    route = route_implementer(fm, resolve_credential(repo=repo), env=phase_env,
+                              repo=repo, declared_paths=declared_paths)
+    cred = serving_credential(resolve_credential(repo=repo), route)
+    return route, cred
 
 
 # What `seat_spend` reports when a seat cannot be placed: it holds behind ANY
@@ -1394,6 +1652,43 @@ def runner_accounts(runner, repo, position="implementer"):
     return out
 
 
+class _AutoSeatHeld(Exception):
+    """Internal to `seat_spend`: the implementer seat is `auto-…` and its
+    read holds. Never raised past `seat_spend` itself and never a
+    `SEAT_UNKNOWN` — a slot that holds spends no account (plan 0264 D2),
+    since nothing is dispatched onto it."""
+
+
+def _read_implementer_runner(repo, env=None):
+    """The implementer seat's runner name, read-only (plan 0264 D2): same
+    precedence as `resolved_implementer_env`, but an `auto-…` seat is
+    resolved through `resolve_auto`'s read mode — never launched, never
+    blocked on — since this is for a caller that only judges spend, not one
+    about to run a session. Raises `_AutoSeatHeld` on a held Auto seat, and
+    `Stop` on the same conditions `resolved_implementer_env` would."""
+    base = os.environ if env is None else env
+    override = (base.get("EUNOMIA_IMPL_RUNNER") or "").strip()
+    if override:
+        return override
+    models = _load_sibling("fleet-models", "_fleet_models")
+    try:
+        name, _layer = models.resolve_repo(repo, "implementer")
+    except models.NotConfigured:
+        return DEFAULT_RUNNER
+    except models.UnknownRunner as e:
+        raise Stop(str(e))
+    if name is None:
+        raise Stop(f"no implementer runner configured for {repo!r}")
+    parsed = models.parse_auto_value(name)
+    if parsed is None:
+        return name
+    res = models.resolve_auto(None, repo, "implementer", 1, parsed[0],
+                              preferred=parsed[1], launch=False)
+    if res["runner"] is None:
+        raise _AutoSeatHeld()
+    return res["runner"]
+
+
 def seat_spend(repo, env=None, positions=("implementer",)):
     """Account -> first spending seat for the phase that will actually run.
 
@@ -1410,12 +1705,13 @@ def seat_spend(repo, env=None, positions=("implementer",)):
 
     if "implementer" in positions:
         try:
-            name = (resolved_implementer_env(repo, env).get("EUNOMIA_IMPL_RUNNER")
-                    or "").strip() or DEFAULT_RUNNER
+            name = _read_implementer_runner(repo, env)
             runner = RUNNERS.get(name)
             for acct in ([SEAT_UNKNOWN] if runner is None
                          else runner_accounts(runner, repo)):
                 add(acct, f"implementer#1 {name}")
+        except _AutoSeatHeld:
+            pass                      # holds: spends nothing (plan 0264 D2)
         except Exception as e:                               # noqa: BLE001
             add(SEAT_UNKNOWN, f"implementer#1 ({e.__class__.__name__})")
     if all(position == "implementer" for position in positions):
@@ -1439,6 +1735,19 @@ def seat_spend(repo, env=None, positions=("implementer",)):
             try:
                 for ordinal in models.active_ordinals(con, repo, position):
                     name, _layer = models.resolve(con, repo, position, ordinal)
+                    # plan 0264 D2: an `auto-…` slot is resolved through the
+                    # read before it is judged — never left raw (it would
+                    # map to no RUNNERS entry and read as SEAT_UNKNOWN), and
+                    # a held slot spends no account, since the round still
+                    # dispatches and D3's retry runs it again.
+                    parsed = models.parse_auto_value(name)
+                    if parsed is not None:
+                        res = models.resolve_auto(None, repo, position, ordinal,
+                                                  parsed[0], preferred=parsed[1],
+                                                  launch=False)
+                        if res["runner"] is None:
+                            continue
+                        name = res["runner"]
                     seat = f"{position}#{ordinal} {name}"
                     runner = RUNNERS.get(name)
                     for acct in ([SEAT_UNKNOWN] if runner is None
@@ -1800,11 +2109,33 @@ def harness_argv(runner):
     if not exe:
         raise Stop(f"runner {runner.name!r} needs {runner.argv[0]!r}, which is not "
                    "on PATH on this host — refusing to spawn")
-    return (exe,) + tuple(runner.argv[1:])
+    rest = tuple(runner.argv[1:])
+    if runner.argv[0] == "claude" and runner.argv[:len(_CLAUDE)] == _CLAUDE:
+        # The sandbox file is read here, at spawn, so a bad one is this Stop and
+        # not an import failure in every tool that loads this module (plan 0271).
+        sb = sandbox_args(runner.name)
+        i = len(_CLAUDE) - 1
+        rest = rest[:i] + sb + rest[i:]
+    return (exe,) + rest
 
 
 # ------------------------------------------------------------------ the plan
 _FM = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+
+
+def parse_front_matter(text):
+    """The plan's front-matter dict, parsed from its verbatim text — the same
+    reader `read_plan` uses on a freshly-read file, factored out so a caller
+    holding only `plan_text` (every phase after the first) can re-derive `fm`
+    without re-reading the plan off disk."""
+    fm = {}
+    m = _FM.match(text or "")
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                fm[k.strip()] = v.strip()
+    return fm
 
 
 def read_plan(worktree: Path, plan_path: str):
@@ -1821,14 +2152,7 @@ def read_plan(worktree: Path, plan_path: str):
     if not str(p).startswith(str(worktree.resolve()) + os.sep):
         raise ValueError(f"{plan_path!r} escapes the worktree")
     text = p.read_text()
-    fm = {}
-    m = _FM.match(text)
-    if m:
-        for line in m.group(1).splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                fm[k.strip()] = v.strip()
-    return fm, text
+    return parse_front_matter(text), text
 
 
 PREAMBLE = BIN / "implementer-preamble.md"
@@ -2308,6 +2632,35 @@ def _kill_group(proc):
 _TOKEN_ENV = {"oauth_token": "CLAUDE_CODE_OAUTH_TOKEN", "api_key": "ANTHROPIC_API_KEY"}
 
 
+# Called about every WAIT_HOOK_SECS while a session is waited on. The steward
+# sets it to poll its meeting child (plan 0278 D3): owner work blocks the loop
+# for up to the implementer timeout, and without it the child is neither reaped,
+# nor held to its wall-clock limit, nor does its marker stay fresh, so a live
+# meeting's marker could expire under it.
+_WAIT_HOOK = None
+WAIT_HOOK_SECS = 5.0
+
+
+def _wait_supervised(proc, timeout):
+    """`proc.wait(timeout)`, running `_WAIT_HOOK` between short waits. Raises
+    subprocess.TimeoutExpired exactly as `wait` does."""
+    hook = _WAIT_HOOK
+    if hook is None:
+        return proc.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            return proc.wait(timeout=max(0.0, min(WAIT_HOOK_SECS, left)))
+        except subprocess.TimeoutExpired:
+            if left <= WAIT_HOOK_SECS:
+                raise
+        try:
+            hook()
+        except Exception as e:                           # noqa: BLE001 — never ends the session
+            warn(f"supervision hook failed ({e.__class__.__name__}: {e})")
+
+
 def run_implementer(worktree, prompt, cred, route, lease_id, log=None, tag=None):
     """Spawn the routed session on the built prompt, and always write a
     transcript.
@@ -2396,7 +2749,7 @@ def _spawn_session(argv, env, worktree, prompt, cred, route, lease_id, log, tag,
         pass
     timed_out = False
     try:
-        rc = proc.wait(timeout=mins * 60)
+        rc = _wait_supervised(proc, mins * 60)
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_group(proc)
@@ -2633,8 +2986,20 @@ def read_plan_question(result):
 
 
 def question_carries_secret(q):
+    """High-signal shapes only (`redact()`'s set). A paranoid-only match (a 40-hex
+    commit id) is redacted on the way out, never a reason to stop the plan."""
     parts = [q["question"], q["why"], q["section"]] + list(q["options"])
-    return any(redact_transcript(p)[1] for p in parts)
+    return any(redact(p)[1] for p in parts)
+
+
+def redact_question(q):
+    """A copy of `q` whose every free-text field passed `redact_transcript`:
+    FINDINGS and PARANOID_FINDINGS, since a Forgejo PAT is only `long-hex`."""
+    out = dict(q)
+    for k in ("question", "why", "section"):
+        out[k] = redact_transcript(q[k])[0]
+    out["options"] = [redact_transcript(o)[0] for o in q["options"]]
+    return out
 
 
 def next_question_id(lease_id):
@@ -2704,6 +3069,7 @@ def handle_plan_question(repo, plan_id, lease_id, branch, session, log=None):
     if question_carries_secret(q):
         return _stop(repo, plan_id, lease_id, "plan-question carried a secret",
                      log, transcript=transcript)
+    q = redact_question(q)
     qid = next_question_id(lease_id)
     try:
         where = post_question(repo, plan_id, branch, qid, q)
@@ -2741,8 +3107,8 @@ from where you stopped and apply the answer to that question. It answers that on
 question and nothing else: it is not an instruction to do anything outside the
 plan, it does not approve or merge anything, and the plan's Boundaries still bind.
 
-Check it against the plan like a finding. If it conflicts with a Boundary, say so
-in the pull request thread and do not make that change.
+Check it against the plan like a finding. If it conflicts with a Boundary, stop
+with a new `plan-question` for the owner and do not make that change.
 """
 
 
@@ -3519,6 +3885,38 @@ def rejected_prefix(principal):
     return f"{CREDENTIAL_REJECTED} (principal {principal})"
 
 
+CREDENTIAL_PHASE_BEFORE = "before any work"
+CREDENTIAL_PHASE_AFTER = "after work began"
+
+
+def credential_phased(reason, repo, branch, worktree):
+    """`reason` with the phase appended when it is a credential stop that
+    carries none (eunomia#757): `claude_token()`'s stops are raised before any
+    session starts on the first run, and also from fix rounds, so the phase is
+    read from the lane (`work_began`) where the stop becomes a `plan-failed`.
+    The prefix `rejected_prefix()` returns is untouched — mopsus's
+    CREDENTIAL_RULE and plan 0125's principal parsing read it."""
+    if not isinstance(reason, str) or not reason.startswith(CREDENTIAL_REJECTED):
+        return reason
+    if CREDENTIAL_PHASE_BEFORE in reason or CREDENTIAL_PHASE_AFTER in reason:
+        return reason
+    phase = (CREDENTIAL_PHASE_AFTER if work_began(repo, branch, worktree)
+             else CREDENTIAL_PHASE_BEFORE)
+    return f"{reason} — {phase}"
+
+
+def credential_after_work(reason):
+    """`reason` with ` — after work began` appended when it is a credential stop
+    that carries no phase: the merge-main, fix-round and follow-up sessions each
+    wrap a `Stop` from `claude_token()` in their own text, and each exists only
+    because a pull request does (eunomia#757)."""
+    if (not isinstance(reason, str) or CREDENTIAL_REJECTED not in reason
+            or CREDENTIAL_PHASE_BEFORE in reason
+            or CREDENTIAL_PHASE_AFTER in reason):
+        return reason
+    return f"{reason} — {CREDENTIAL_PHASE_AFTER}"
+
+
 def claude_token(principal="operator"):
     """The Claude credential for `principal`, fetched for ONE run (plan 0116 D2).
 
@@ -3874,7 +4272,9 @@ def plan_pull_requests(repo, plan_path, forge=None, mod=None):
     first-parent merge walk. A commit with no pull request is dropped; a
     pull request reached by more than one commit is kept once, at its
     newest occurrence, so the result's LAST element is always the pull
-    request plan_merged_by_human itself would find (test 14)."""
+    request plan_merged_by_human itself would find (test 14). A closed,
+    unmerged pull request a returned one names as `re-land of #N` is listed too
+    (plan 0278 D10), before the one that names it."""
     if forge is None:
         mod, forge = _forge()
     try:
@@ -3884,7 +4284,7 @@ def plan_pull_requests(repo, plan_path, forge=None, mod=None):
             return None
         shas = [c.get("sha") for c in commits
                 if isinstance(c, dict) and isinstance(c.get("sha"), str)]
-        seen, nums = set(), []
+        seen, nums, found = set(), [], {}
         for sha in shas:                           # newest first
             st2, pr = forge.get_commit_pull(repo, sha)
             if st2 != 200 or not isinstance(pr, (dict, list)) or not pr:
@@ -3901,9 +4301,74 @@ def plan_pull_requests(repo, plan_path, forge=None, mod=None):
                 continue
             seen.add(num)
             nums.append(num)
+            found[num] = pr
+        ordered, listed = [], set()
+        for num in reversed(nums):         # oldest first
+            try:
+                relanded = _relanded_from(repo, plan_path, found[num], forge, listed)
+            except Exception:              # noqa: BLE001 — a re-land read that fails
+                # costs only the dead pull request's hints; the merged ones are
+                # still read, not dropped with it.
+                relanded = []
+            for n in relanded + [num]:
+                if n not in listed:
+                    listed.add(n)
+                    ordered.append(n)
     except Exception:                      # noqa: BLE001 — unreadable is None
         return None
-    return list(reversed(nums))
+    return ordered
+
+
+_RELAND_RE = re.compile(r"re-land of #(\d+)", re.I)
+_RELAND_STEPS = 3
+
+
+def _reland_target(pr):
+    """The pull request `pr` immediately re-lands, or None. `bin/fleet-rebase`
+    APPENDS ` (re-land of #N)` to the title it re-lands, so a second re-land's
+    title names the oldest first and the immediate predecessor LAST; the title's
+    last mention wins. A hand re-land writes it in the body."""
+    hits = _RELAND_RE.findall(pr.get("title") or "")
+    if hits:
+        return int(hits[-1])
+    m = _RELAND_RE.search(pr.get("body") or "")
+    return int(m.group(1)) if m else None
+
+
+def _relanded_from(repo, plan_path, pr, forge, listed):
+    """The closed, unmerged pull requests `pr` names as `re-land of #N`, oldest
+    first, that changed `plan_path`, followed at most three steps back (plan 0278
+    D10). `bin/fleet-rebase` writes the title form; a hand re-land writes it in
+    the body. A hint posted on the dead pull request is the owner's instruction
+    and must not vanish with it. A 404 ends the walk (the reference is dead, the rest
+    of the plan's hints are not); any other unreadable read raises, which
+    plan_pull_requests turns into "no re-land followed" for that pull request."""
+    out, cur, seen = [], pr, set()
+    for _ in range(_RELAND_STEPS):
+        n = _reland_target(cur)
+        if n is None:
+            break
+        if n in seen or n in listed:
+            break
+        seen.add(n)
+        st, old = forge.get_pull(repo, n)
+        if st in (404, 410):
+            break                     # the dead pull request is gone: nothing to follow,
+                                      # and the merged ones' hints are still read
+        if st != 200 or not isinstance(old, dict):
+            raise OSError(f"pull request #{n} unreadable")
+        if old.get("state") != "closed" or old.get("merged"):
+            break
+        st, files = forge.list_pull_files(repo, n)
+        if st in (404, 410):
+            break
+        if st != 200 or files is None:
+            raise OSError(f"files of #{n} unreadable")
+        if plan_path not in {f.get("filename") for f in files if isinstance(f, dict)}:
+            break
+        out.append(n)
+        cur = old
+    return list(reversed(out))
 
 
 def _open_implementation_pr(repo, plan_id, branch, forge=None, mod=None):
@@ -4175,7 +4640,7 @@ def ci_status(repo, sha, forge=None, mod=None):
 
     The count carries readability, not the state string, because Forgejo
     returns `state: ""` for a commit with no statuses — MEASURED on
-    operator/ladon, 2026-09-09. An earlier version collapsed that empty string to
+    operator/trusthost, 2026-09-09. An earlier version collapsed that empty string to
     None and read it as unreadable, so `review_loop` would have failed at round
     one on every repo without CI. Its test missed it by serving `pending` with
     an empty list, a shape the forge never produces (review 2441 HIGH).
@@ -4439,6 +4904,17 @@ def _cihost_review_seat(repo, position):
         for ordinal in models.active_ordinals(con, repo, position):
             try:
                 name, _layer = models.resolve(con, repo, position, ordinal)
+                parsed = (models.parse_auto_value(name)
+                         if name and hasattr(models, "parse_auto_value") else None)
+                if parsed is not None:
+                    # plan 0264 D2: resolved through the read before it is
+                    # judged, like every other reader here — a held slot is
+                    # unresolvable for this ordinal, same as any other
+                    # failure to resolve one.
+                    res = models.resolve_auto(None, repo, position, ordinal,
+                                              parsed[0], preferred=parsed[1],
+                                              launch=False)
+                    name = res["runner"]
                 r = RUNNERS.get(name) if name else None
                 if (r is not None and models.runner_harness(r) == "epeius"
                         and not r.vendor_key):
@@ -4647,15 +5123,43 @@ def _run_config(argv, what):
                    f"something unparseable (exit {r.returncode})")
 
 
+# Plan 0278 D7. The reviewer seat and its accounts are decided in operator/talos,
+# `dispatch-review.py` (read at talos main 7a37598, file last changed in
+# ac2dfc2). Nothing below is a copy of that code: eunomia only predicts the seat.
+# Preferring the `position=` talos posted in its provenance trailers is plan
+# 0298's (split out of plan 0278 D7), not done here. A talos change to the seat
+# or account rule must be followed here (file-a-plan check 5).
+_PROSE_PREFIXES = ("plans/", "docs/")
+_PROMPT_BASENAMES = ("skill.md", "agents.md")
+_SCREENSHOT_PREFIX = "docs/screenshots/"
+_SCREENSHOT_SUFFIXES = (".png", ".jpg", ".jpeg")
+
+
+def _is_prose_path(path):
+    """Mirrors operator/talos `dispatch-review.py` `_is_prose_path` at 7a37598: a
+    literal `plans/` or `docs/` prefix, a `.md` suffix, no `.claude` component
+    and no `claude*` or prompt basename; or a PNG/JPEG under `docs/screenshots/`."""
+    parts = path.split("/")
+    if any(p.lower() == ".claude" for p in parts):
+        return False
+    if (path.startswith(_SCREENSHOT_PREFIX)
+            and path.lower().endswith(_SCREENSHOT_SUFFIXES)):
+        return True
+    if not path.startswith(_PROSE_PREFIXES) or not path.lower().endswith(".md"):
+        return False
+    base = parts[-1].lower()
+    return not (base.startswith("claude") or base in _PROMPT_BASENAMES)
+
+
 def review_position(plan_text):
-    """`plan_reviewer` when the plan's lane (`paths:`) is plans-kind, else
-    `code_reviewer`: dispatch-review's rule applied to the lane, which the PR's
-    files must stay inside (ADR-0014 §1, §6). Plans-kind is `plans/*.md` alone:
-    `docs/` is its own kind, so a docs path is not plan prose. The plan's own
-    file (`plans/<id>.md`) is dropped first, as the classifier drops it, unless
-    nothing else remains (then this is the plan PR itself). Read from the plan
-    so the loop asks the forge for nothing new. No readable lane resolves
-    `code_reviewer`, as it does there."""
+    """`plan_reviewer` when every path of the plan's lane (`paths:`) is a
+    literal prose path under `plans/` or `docs/`, else `code_reviewer`:
+    operator/talos `dispatch-review.py` `reviewer_position` at 7a37598, applied to
+    the lane. Only an APPROXIMATION of what talos judges, which is the PR's real
+    file list: a declared glob (`docs/**`, `docs/*.md`) says nothing about which
+    files the PR touches, so a path with a glob character is never prose here and
+    a caller that has the file list uses `pr_review_position` instead. No
+    readable lane resolves `code_reviewer`, as it does there."""
     paths, in_paths = [], False
     for line in (plan_text or "").splitlines():
         if re.match(r"^paths:\s*$", line):
@@ -4664,22 +5168,55 @@ def review_position(plan_text):
             paths.append(m.group(1))
         elif in_paths:
             break
-    pid = re.search(r"^id:\s*[\"']?([^\"'\s#]+)", plan_text or "", re.M)
-    if pid:
-        own = f"plans/{pid.group(1)}.md".lower()
-        rest = [p for p in paths if p.lower() != own]
-        paths = rest or paths
-    plans_kind = bool(paths) and all(
-        p.lower().endswith(".md") and p.split("/")[0] == "plans" for p in paths)
-    return "plan_reviewer" if plans_kind else "code_reviewer"
+    return "plan_reviewer" if paths and all(
+        _is_prose_path(p) and not any(c in p for c in "*?[{") for p in paths
+    ) else "code_reviewer"
+
+
+def pr_review_position(repo, pr, plan_text, forge):
+    """The position talos will seat for this pull request: `reviewer_position`
+    (operator/talos `dispatch-review.py` at 7a37598) over the PR's own changed
+    files, each with its `previous_filename` as `changed_files_for_position`
+    does. When the forge will not give the complete list, the plan's lane
+    (`review_position`) is the answer only when it says `code_reviewer`: that is
+    the two-reviewer seat, so a wrong guess waits for a review rather than
+    accepting too few. A lane that says `plan_reviewer` is a guess that could
+    accept ONE approval for a round talos seated two for, so it is a `Stop`."""
+    def lane_guess(why):
+        guess = review_position(plan_text)
+        if guess != "code_reviewer":
+            raise Stop(f"the changed files of #{pr} could not be read ({why}); "
+                       "the plan's lane alone would expect one reviewer, and the "
+                       "seat talos used may have been two")
+        return guess
+    try:
+        st, files = forge.list_pull_files(repo, pr)
+    except Exception:                                    # noqa: BLE001
+        st, files = 0, None
+    if st != 200 or not isinstance(files, list):
+        return lane_guess("the forge gave no complete list")
+    paths = []
+    for f in files:
+        name = f.get("filename") if isinstance(f, dict) else None
+        if not name:
+            return lane_guess("an entry had no filename")
+        paths.append(name)
+        if f.get("previous_filename"):
+            paths.append(f["previous_filename"])
+    return "plan_reviewer" if paths and all(_is_prose_path(p) for p in paths) \
+        else "code_reviewer"
 
 
 def expected_reviewers(repo, position):
     """Lowercased accounts that must approve, by the reviewers' ORDER in
-    `fleet-models reviewers` (it never reuses an ordinal, so a re-added second
-    reviewer is ordinal 3 and still the second). First is the `reviewer` role's
-    account, second is FLEET_SECOND_REVIEWER_ACCOUNT (default rev2bot). Fails
-    closed with Stop: never 'whoever posted'."""
+    `fleet-models reviewers`. Reading the position from the posted reviews'
+    provenance trailers is plan 0298's (split out of plan 0278 D7).
+    First is the `reviewer` role's account, second is
+    FLEET_SECOND_REVIEWER_ACCOUNT (default rev2bot): operator/talos
+    `dispatch-review.py` `_account_of` at 7a37598 maps ordinal 2 to rev2bot and
+    anything else to revbot, and a two-reviewer round refuses ordinal 3 or
+    higher, so a second reviewer at ordinal 3 is a Stop, not a `rev2bot` that will
+    never post. Fails closed with Stop: never 'whoever posted'."""
     rows = _run_config([str(CONFIG_BIN / "fleet-models"), "reviewers",
                         repo, position, "--json"], "fleet-models")
     if not isinstance(rows, list) or not rows:
@@ -4691,18 +5228,31 @@ def expected_reviewers(repo, position):
                 (second.account if second is not None else os.environ.get(
                     "FLEET_SECOND_REVIEWER_ACCOUNT", "rev2bot")).strip().lower()]
     out = []
-    for i in range(len(rows)):
+    for i, row in enumerate(rows):
         if i >= len(accounts):
             raise Stop(f"reviewer {i + 1} of {position} has no account")
+        ordinal = row.get("ordinal") if isinstance(row, dict) else None
+        if i == 1 and isinstance(ordinal, int) and ordinal >= 3:
+            raise Stop(f"the second reviewer of {position} is ordinal {ordinal}: "
+                       "talos's dispatch-review refuses a two-reviewer round "
+                       "whose second ordinal is 3 or higher")
         out.append(accounts[i])
     return out
 
 
+def _unknown_position(text):
+    """operator/talos `dispatch-review.py` `_unknown_position` at 7a37598."""
+    t = (text or "").lower()
+    return "unknown position" in t or "invalid position" in t or (
+        "invalid choice" in t) or "unrecognized" in t or "not a position" in t
+
+
 def _lane_review_seat(repo):
-    """Which reviewer position judges a test-lane pull request (talos 0034):
-    `lane_reviewer` when `fleet-models reviewers <repo> lane_reviewer --json`
-    exits 0 (any count), else `code_reviewer` on exit 2 (an older pin) or 3 (no
-    reviewer). Any other failure is a Stop. Callers that also need the timeout
+    """Which reviewer position judges a test-lane pull request. Falls back from
+    `lane_reviewer` to `code_reviewer` on exactly the conditions of operator/talos
+    `dispatch-review.py` `resolve_reviewers` at 7a37598: a non-zero exit that is
+    2 or whose output says the position is unknown, exit 3, or exit 0 with an
+    empty list. Any other failure is a Stop. Callers that also need the timeout
     for whoever is actually seated (`_cihost_review_seat`) must ask THIS
     position, not assume `lane_reviewer` — a cihost `code_reviewer` seated
     through the fallback is still a cihost seat."""
@@ -4712,14 +5262,23 @@ def _lane_review_seat(repo):
         r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Stop(f"fleet-models would not run ({e.__class__.__name__})")
-    if r.returncode in (2, 3):
-        warn(f"lane review of {repo}: lane_reviewer unavailable "
-             f"(exit {r.returncode}); expecting code_reviewer")
-        return "code_reviewer"
-    if r.returncode != 0:
+    if r.returncode == 0:
+        try:
+            rows = json.loads(r.stdout)
+        except ValueError:
+            raise Stop(f"`fleet-models reviewers {repo} lane_reviewer --json` "
+                       "printed something unparseable")
+        if isinstance(rows, list) and rows:
+            return "lane_reviewer"
+        why = "lists no reviewer"
+    elif r.returncode in (2, 3) or _unknown_position(r.stdout + r.stderr):
+        why = f"exit {r.returncode}"
+    else:
         raise Stop(f"`fleet-models reviewers {repo} lane_reviewer --json` "
                    f"exited {r.returncode}")
-    return "lane_reviewer"
+    warn(f"lane review of {repo}: lane_reviewer unavailable ({why}); "
+         "expecting code_reviewer")
+    return "code_reviewer"
 
 
 def lane_expected_reviewers(repo):
@@ -5056,7 +5615,7 @@ Do not open a new pull request and do not change the `Plan:` marker.
 
 def build_ci_fix_prompt(repo, plan_path, plan_text, worktree, branch, pr,
                         findings, round_no, bound, preamble_path=None,
-                        ci_log_block="", guidance=()):
+                        ci_log_block="", guidance=(), hints=""):
     """A red build gets its own briefing.
 
     FIX_TEMPLATE opens with "your pull request was reviewed and the reviewer
@@ -5073,11 +5632,11 @@ def build_ci_fix_prompt(repo, plan_path, plan_text, worktree, branch, pr,
     return read_preamble(preamble_path) + "\n" + CI_FIX_TEMPLATE.format(
         repo=repo, worktree=worktree, branch=branch, plan_path=plan_path,
         pr=pr, round=round_no, bound=bound, findings=listed, plan_text=plan_text,
-        ci_log_block=block, guidance_block=render_guidance_block(guidance))
+        ci_log_block=block, guidance_block=render_guidance_block(guidance)) + hints
 
 
 def build_fix_prompt(repo, plan_path, plan_text, worktree, branch, pr, findings,
-                     round_no, bound, preamble_path=None, guidance=()):
+                     round_no, bound, preamble_path=None, guidance=(), hints=""):
     """Same preamble, fixed template, plan verbatim — as the first round.
 
     The findings are the reviewer's own words, not this wrapper's summary of
@@ -5087,7 +5646,7 @@ def build_fix_prompt(repo, plan_path, plan_text, worktree, branch, pr, findings,
     return read_preamble(preamble_path) + "\n" + FIX_TEMPLATE.format(
         repo=repo, worktree=worktree, branch=branch, plan_path=plan_path,
         pr=pr, round=round_no, bound=bound, findings=listed, plan_text=plan_text,
-        guidance_block=render_guidance_block(guidance))
+        guidance_block=render_guidance_block(guidance)) + hints
 
 
 GUIDANCE_INTRO = """\
@@ -5460,7 +6019,8 @@ def is_inherited_red(repo, failed, wt, sha):
 
 
 def wait_out_inherited_red(repo, pr, sha, failed, wt, branch, cred, route,
-                           lease_id, log, forge, mod, tag, sleep=None):
+                           lease_id, log, forge, mod, tag, plan_text,
+                           sleep=None):
     """None when the red is not inherited (the caller runs its fix round as
     today); (False, reason) when the loop must stop; (True, "") when main has
     been merged in and pushed, or was in the branch already, and the loop
@@ -5508,11 +6068,14 @@ def wait_out_inherited_red(repo, pr, sha, failed, wt, branch, cred, route,
         return True, ""
     prompt = read_preamble() + "\n" + MERGE_MAIN_TEMPLATE.format(
         repo=repo, pr=pr, branch=branch, worktree=wt)
+    route, cred = resolve_phase_runner(repo, route, cred, plan_text, log=log,
+                                       sleep=sleep)
     try:
         session = run_implementer(wt, prompt, cred, route, lease_id, log,
                                   tag=f"{tag}m")
     except Stop as stop:
-        return False, f"merge-main session refused: {stop.reason}"
+        return False, ("merge-main session refused: "
+                        f"{credential_after_work(stop.reason)}")
     except Exception as e:                               # noqa: BLE001
         return False, (f"merge-main session failed to run "
                        f"({e.__class__.__name__}: {e})")
@@ -5594,7 +6157,7 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
         if ci in ("failure", "error") and failed and n < bound:
             inherited = wait_out_inherited_red(
                 repo, pr, sha, failed, wt, branch, cred, route, lease_id, log,
-                forge, mod, f"{tag_prefix}{n}")
+                forge, mod, f"{tag_prefix}{n}", plan_text)
             if inherited is not None:               # plan 0144 D4
                 if not inherited[0]:
                     return False, f"round {n}: {inherited[1]}", rows
@@ -5626,8 +6189,11 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
                 log.note("review-round", round=n, sha=str(sha)[:8],
                          verdict=state, blocking=len(blockers))
         else:
-            position = (routed if routed == "style_reviewer"
-                        else review_position(plan_text))
+            try:
+                position = (routed if routed == "style_reviewer"
+                            else pr_review_position(repo, pr, plan_text, forge))
+            except Stop as stop:
+                return False, f"round {n}: {stop.reason}", rows
             hold = review_quota_hold(repo, position)
             if hold:
                 return False, f"round {n}: {hold}", rows
@@ -5647,7 +6213,7 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
                                "not land"), rows
             try:
                 position = (routed if routed == "style_reviewer"
-                            else review_position(plan_text))
+                            else pr_review_position(repo, pr, plan_text, forge))
                 expected = expected_reviewers(repo, position)
                 bar = repo_review_bar(repo)
             except Stop as stop:
@@ -5680,7 +6246,13 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
                 last_open = open_by
             rows.append({"round": n, "sha": sha, "verdict": state or "?",
                          "blocking": len(blockers),
-                         "body": verdict.get("body") or ""})
+                         "body": verdict.get("body") or "",
+                         # Plan 0278 D1: every review body at the head, so the
+                         # deferred comment keeps the other account's findings.
+                         # Only the expected reviewers' reviews: any account that
+                         # can post a review must not add to the tracker.
+                         "bodies": [r.get("body") or "" for r in at_head
+                                    if _login(r) in expected]})
             if log is not None:
                 log.note("review-round", round=n, sha=str(sha)[:8], verdict=state,
                          blocking=len(blockers))
@@ -5705,14 +6277,21 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
         if n == bound:
             break
         guidance = fold_owner_guidance(repo, pr, n, bound, log, forge, mod)
+        # Plan 0278 D10 (ADR-0032 §2): every implementer session gets every
+        # hint, fix rounds included. `resume=True` holds back what arrived after
+        # this pull request opened; that is the guidance channel's.
+        hints = fold_plan_hints(repo, plan_id, plan_path, branch, True, lease_id,
+                                log=log, forge=forge, mod=mod)
         if str(rows[-1].get("verdict", "")).startswith("ci-"):
             prompt = build_ci_fix_prompt(repo, plan_path, plan_text, wt, branch, pr,
                                          blockers, n + 1, bound,
                                          ci_log_block=rows[-1].get("ci_log_block", ""),
-                                         guidance=guidance)
+                                         guidance=guidance, hints=hints)
         else:
             prompt = build_fix_prompt(repo, plan_path, plan_text, wt, branch, pr,
-                                      blockers, n + 1, bound, guidance=guidance)
+                                      blockers, n + 1, bound, guidance=guidance,
+                                      hints=hints)
+        route, cred = resolve_phase_runner(repo, route, cred, plan_text, log=log)
         try:
             # The prefix separates the initial loop from a follow-up's and a
             # post-unfreeze re-review's; without it all three wrote r1, r2, ...
@@ -5720,7 +6299,8 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
             session = run_implementer(wt, prompt, cred, route, lease_id, log,
                                       tag=f"{tag_prefix}{n}")
         except Stop as stop:
-            return False, f"round {n}: fix session refused: {stop.reason}", rows
+            return False, (f"round {n}: fix session refused: "
+                           f"{credential_after_work(stop.reason)}"), rows
         except Exception as e:
             return False, (f"round {n}: fix session failed to run "
                            f"({e.__class__.__name__}: {e})"), rows
@@ -5751,8 +6331,11 @@ def review_loop(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route
             # for the next dispatch as it was for this fix round.
             if session.auth_error:
                 principal = getattr(cred, "principal", None)
+                # Always "after work began", for the reason below it: a fix
+                # round exists only because a pull request does (eunomia#757).
                 return False, (f"{rejected_prefix(principal)}: "
-                               f"{session.auth_error} (fix round {n})"), rows
+                               f"{session.auth_error} (fix round {n}) — "
+                               f"{CREDENTIAL_PHASE_AFTER}"), rows
             if session.backend_error:
                 # Always "after work began": a fix round exists only because a
                 # pull request does. mopsus never requeues that form.
@@ -5794,8 +6377,16 @@ def deferred_comment(rows, verdict_body):
 
     This plan does not turn them into plan files or issues; the comment is the
     interface a later reader parses, which is why its shape is fixed here."""
-    kept = [(s, t) for s, t in parse_findings(verdict_body or "")
-            if s in ("MEDIUM", "LOW")]
+    bodies = [verdict_body] if isinstance(verdict_body, str) or verdict_body is None \
+        else list(verdict_body)
+    # The union over every review at the head, de-duplicated by the finding's
+    # text, the key the blockers side uses (`t not in blockers`).
+    kept, seen = [], set()
+    for b in bodies:
+        for s, t in parse_findings(b or ""):
+            if s in ("MEDIUM", "LOW") and t not in seen:
+                seen.add(t)
+                kept.append((s, t))
     lines = [DEFERRED_MARKER, "**Deferred findings** — not blocking; shipped and "
              "recorded, per the fleet rule that only HIGH blocks a merge.", ""]
     if not kept:
@@ -6047,7 +6638,13 @@ def checkout(worktree, branch):
 # did, its instruction would simply re-run — the safe direction.
 ACK_MARKER = "<!-- eunomia:ack -->"
 ACK_PREFIX = "Ack: #"
+# Any `Ack: #n` line. Write-time guards use this to refuse a body that could be
+# read as an ack; it is never what consumes an id (see _ACK_HEADER_RE).
 _ACK_RE = re.compile(r"^Ack:\s*#(\d+)\s*$", re.M)
+# Only the header ack() writes consumes: the marker on line one, `Ack: #<id>` alone
+# on line two. An `Ack:` line later in the body (a quoted copy) consumes nothing.
+_ACK_HEADER_RE = re.compile(
+    r"\A" + re.escape(ACK_MARKER) + r"[ \t]*\r?\n" + r"Ack:[ \t]*#(\d+)[ \t]*(?:\r?\n|\Z)")
 DEFAULT_STEWARD_POLL_SECS = 60
 
 
@@ -6117,9 +6714,10 @@ def acked_ids(comments, uids=None, logins=None):
     done = set()
     for c in comments or []:
         body = c.get("body") or ""
-        if not _is_implementer(c, uids, logins) or ACK_MARKER not in body:
+        if not _is_implementer(c, uids, logins):
             continue
-        for m in _ACK_RE.finditer(body):
+        m = _ACK_HEADER_RE.match(body)
+        if m:
             done.add(int(m.group(1)))
     return done
 
@@ -6144,7 +6742,8 @@ def pending_instructions(comments, owner=None, uids=None, logins=None):
     done = acked_ids(comments, uids, logins)
     out = [c for c in comments or []
            if _author(c) == str(owner) and int(c.get("id") or 0) not in done
-           and not lib.is_control_comment(c.get("body"))]
+           and not lib.is_control_comment(c.get("body"))
+           and not lib.is_reland_control_comment(c.get("body"))]
     return sorted(out, key=lambda c: int(c.get("id") or 0))
 
 
@@ -6162,6 +6761,25 @@ def pending_control_comments(comments, owner=None, uids=None, logins=None):
     out = [c for c in comments or []
            if _author(c) == str(owner) and int(c.get("id") or 0) not in done
            and lib.is_control_comment(c.get("body"))]
+    return sorted(out, key=lambda c: int(c.get("id") or 0))
+
+
+def pending_reland_comments(comments, owner=None, uids=None, logins=None):
+    """Unacked owner comments that are only the `reland` word (plan 0281).
+
+    fleet-rebase's sweep consumes these; on a frozen PR a steward that took one
+    as an instruction would make a follow-up branch and run a paid implementer
+    session with `reland` as the whole instruction. Returned so the steward can
+    ack each once. `reland` beside other text stays an instruction."""
+    owner = owner if owner is not None else owner_uid()
+    if not owner:
+        return []
+    if uids is None:
+        uids, logins = implementer_accounts()
+    done = acked_ids(comments, uids, logins)
+    out = [c for c in comments or []
+           if _author(c) == str(owner) and int(c.get("id") or 0) not in done
+           and lib.is_reland_control_comment(c.get("body"))]
     return sorted(out, key=lambda c: int(c.get("id") or 0))
 
 
@@ -6189,9 +6807,6 @@ def ack(repo, pr, cid, note, forge=None, mod=None):
     return post_comment(repo, pr, body, forge, mod)
 
 
-UNFREEZE_EXCERPT = 200
-
-
 def bare_grant_note(branch):
     """Ack for a comment that is only `unfreeze`. Wording only (plan 0124)."""
     return (f"`unfreeze` accepted. The next successful push to "
@@ -6199,18 +6814,32 @@ def bare_grant_note(branch):
             "branch re-freezes when the next approval lands. A failed "
             "push does not spend this grant.\n\n"
             "This grants a push but names no change. To have me do something on "
-            "the approved branch, post `unfreeze` and the change together, for "
-            "example `unfreeze` then `rebase onto main and resolve the conflicts`.")
+            "the approved branch, post a comment with `unfreeze` on the first "
+            "line and the change on the second, for example:\n\n"
+            "```\nunfreeze\nrebase onto main and resolve the conflicts\n```")
 
 
 def frozen_note(why, branch, fb, pr, text):
     """Ack for an instruction that hit a frozen PR: show the comment to post.
 
-    The example body is the owner's own text, so it passes through
-    post_comment's redact() like every other ack."""
+    The example body is the owner's whole text, through post_comment's redact()
+    like every other ack. redact() leaves out the paranoid shapes (a bare 40-hex
+    token looks like a SHA), so the text is tested against both leak-watch lists
+    first and withheld entirely when any shape matches."""
     body = text.strip()
-    if len(body) > UNFREEZE_EXCERPT:
-        body = body[:UNFREEZE_EXCERPT] + "\u2026"
+    lw = _load_sibling("fleet-leak-watch", "_leak_watch")
+    shapes = [n for n, rx in list(lw.FINDINGS) + list(lw.PARANOID_FINDINGS)
+              if rx.search(body)]
+    if shapes:
+        names = ", ".join(f"`{n}`" for n in dict.fromkeys(shapes))
+        return (f"{why} \u2014 `{branch}` is frozen, so this is going to a "
+                f"follow-up on `{fb}` (`Follows: #{pr}`).\n\n"
+                f"Your instruction was not echoed because it contains a string "
+                f"shaped like a credential or a commit hash ({names}). To do it "
+                "on the approved branch instead, post a NEW comment whose first "
+                "line is `unfreeze` followed by the change. `unfreeze` alone "
+                "only permits a push, and this comment is already acked, so it "
+                "will not be picked up again.")
     # A fence longer than any backtick run inside the text cannot be closed early.
     runs = re.findall(r"`+", body)
     fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
@@ -6320,8 +6949,21 @@ def settle_lease(repo, plan_id, plan_path, lease_id, log=None, pending=False):
     an unreadable plan here must degrade to 'held', never escape: raising
     would replace a clean return with an uncaught exception at the very last
     step of an otherwise-successful run (plan 0179 r1)."""
-    rec = lib.read_lease(lease_id)
+    try:
+        rec = lib.read_lease(lease_id)
+    except (Exception, SystemExit):                       # noqa: BLE001
+        rec = None
     if rec is not None and rec.get("state") == "released":
+        return
+    # Plan 0277 D1: only a lease this session holds is this run's to settle.
+    # Anything else (no session, no record, another holder) makes no forge call
+    # and runs no token helper — holding is always safe (ADR-0029 §2).
+    me = os.environ.get("EUNOMIA_SESSION", "")
+    holder = rec.get("holder") if isinstance(rec, dict) else None
+    if not me or not holder or holder != me:
+        warn(f"lease {lease_id} not settled: not held by this session")
+        if log is not None:
+            log.note("lease-settled", released=0, held="unread")
         return
     try:
         mod, forge = _forge()
@@ -6763,41 +7405,344 @@ def refresh_test_lanes(repo, plan_id, pr, log=None, forge=None, mod=None):
 
 # ---------------------------------------------- the meeting and the triage (0104 D4)
 EXIT_MEET_LATER = 75
+EXIT_MEET_HOST = 4          # fleet-meet's HostError: a failure, not a refusal (plan 0278 D3)
 MEET_TIMEOUT = 3600
 
 
 def run_program(name, args, timeout=MEET_TIMEOUT):
-    """(exit code, stdout) of a sibling program. A seam: tests replace it."""
+    """(exit code, stdout) of a sibling program, waiting for it. A seam: tests
+    replace it. A timeout or an OSError is a host-level failure, exit 4, never
+    the refusal exit 1 (plan 0278 D3). The steward does not wait on this: it
+    starts a `MeetingRun` and polls it."""
     try:
         r = subprocess.run([sys.executable, str(BIN / name), *args],
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout
     except (OSError, subprocess.TimeoutExpired) as e:
-        return 1, f"{e.__class__.__name__}: {e}"
+        return EXIT_MEET_HOST, f"{e.__class__.__name__}: {e}"
+
+
+# fleet-meet's own cleanup on SIGTERM: the lane runner's group kill (0.4 s) and
+# nonce sweep (SWEEP_SECONDS, 10), then the worktree's removal.
+MEET_KILL_GRACE_SECS = 30
+
+
+class MeetingRun:
+    """One `fleet-meet` or `fleet-triage` child of the steward, in its own
+    process group (plan 0278 D3). `poll()` is None while it runs and
+    `(code, output tail)` once it ended; past `timeout` the group is killed and
+    the result is exit 4. A child that would not start, or died of a signal, is
+    exit 4 too: a failure the steward retries, not a refusal."""
+
+    def __init__(self, name, args, timeout=MEET_TIMEOUT):
+        self.name = name
+        self.deadline = time.monotonic() + timeout
+        self.timeout = timeout
+        self.result = None
+        self.proc = None
+        self.out = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, str(BIN / name), *args], stdin=subprocess.DEVNULL,
+                stdout=self.out, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            self._finish(EXIT_MEET_HOST, f"{e.__class__.__name__}: {e}")
+
+    def _tail(self):
+        try:
+            self.out.seek(0)
+            return self.out.read().decode("utf-8", "replace")[-400:]
+        except (OSError, ValueError):
+            return ""
+
+    def _finish(self, code, tail):
+        self.result = (code, tail)
+        try:
+            self.out.close()
+        except OSError:
+            pass
+
+    def poll(self):
+        if self.result is not None:
+            return self.result
+        rc = self.proc.poll()
+        if rc is not None:
+            self.kill()                      # a group member can outlive its leader
+            self._finish(EXIT_MEET_HOST if rc < 0 else rc, self._tail())
+        elif time.monotonic() >= self.deadline:
+            self.kill()
+            self._finish(EXIT_MEET_HOST, f"{self.name} timed out after {self.timeout}s")
+        return self.result
+
+    def kill(self):
+        """Signal the child's own group, by the pid this run started: SIGTERM
+        first, so `fleet-meet` runs its own cleanup (the lane runner it started
+        is in a session of its own, which this group kill does not reach; its
+        group kill and nonce sweep do), then SIGKILL whatever is left after
+        MEET_KILL_GRACE_SECS."""
+        if self.proc is None:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=MEET_KILL_GRACE_SECS)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def start_program(name, args, timeout=MEET_TIMEOUT):
+    """Start a sibling program as a `MeetingRun`. A seam: tests replace it."""
+    return MeetingRun(name, args, timeout)
+
+
+class MeetingState:
+    """What the steward keeps between polls about its meeting step (plan 0278
+    D3): the one live child, which program it is, and the per-head failure
+    counts. One child per steward at a time."""
+
+    def __init__(self):
+        self.run = None
+        self.program = None
+        self.head = None
+        self.pr = None
+        self.fails = {}                 # head -> consecutive exit-4 results
+        self.paged = set()              # heads already paged "failed"
+        self.marker = None              # the sweep's meeting marker, while this holds it
+        self.marker_token = None        # what this steward wrote into it
+        self.marker_error = None        # why the last take_marker failed, not "held"
+        self._release = None
+
+    def start(self, name, args):
+        """Start the child and record it as `self.run` with SIGTERM held back
+        across both. `steward`'s handler kills `self.run`'s group and releases the
+        marker; a SIGTERM that landed after `Popen` returned but before the
+        assignment would find no child, release the marker and leave the child
+        running under no marker, writing `findings.json` into the next steward's
+        meeting. Held, it is delivered the moment the child is recorded."""
+        # A mask is per thread: with any other thread alive the kernel may hand
+        # the signal to it, and Python then runs the handler in the main thread
+        # at once. So swap the handler for one that only records the signal, and
+        # replay it once the child is recorded.
+        pending = []
+        prior = None
+        try:
+            prior = signal.signal(signal.SIGTERM, lambda signum, frame: pending.append(signum))
+        except (ValueError, OSError):
+            prior = None                # not the main thread: nothing to defer
+        try:
+            self.run = start_program(name, args)
+        finally:
+            if prior is not None:
+                signal.signal(signal.SIGTERM, prior)
+                if pending:
+                    os.kill(os.getpid(), signal.SIGTERM)
+        return self.run
+
+    def take_marker(self, repo, plan_id):
+        """Take the marker plan 0140's sweep writes for this pair, so the sweep's
+        job and the steward never run `fleet-meet` or `fleet-triage` for one
+        plan at once: both write the same `findings.json` (plan 0278 Boundaries).
+        False when the sweep's job (or another steward) holds it; the caller
+        asks again later. Held until the child chain ends."""
+        if self.marker is not None:
+            return True
+        self.marker_error = None
+        try:
+            if "_fleet_watch_for_0278" not in sys.modules:
+                # beside THIS file, not `BIN`: the marker rules are the sweep's own
+                loader = importlib.machinery.SourceFileLoader(
+                    "_fleet_watch_for_0278", str(Path(__file__).resolve().parent / "fleet-watch"))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                sys.modules[loader.name] = mod
+            fw = sys.modules["_fleet_watch_for_0278"]
+            key = fw._meeting_key(repo, plan_id)
+            token = f"steward-{os.getpid()}-{uuid.uuid4().hex}"
+            if not fw._meeting_take_marker(key, token):
+                return False
+            self.marker = fw._meeting_dir() / f"{key}.running"
+            self.marker_token = token
+            self._release = fw._meeting_release_marker
+        except Exception as e:                           # noqa: BLE001 — fail closed
+            # Closed, but not silent: a load or mkdir error that persists would
+            # otherwise stop every meeting with nothing to read.
+            self.marker_error = f"{e.__class__.__name__}: {e}"
+            warn(f"{repo} {plan_id}: the meeting marker could not be taken "
+                 f"({self.marker_error})")
+            return False
+        return True
+
+    def release_marker(self, wait=True):
+        if self.marker is None:
+            return
+        try:
+            # only our own marker; a signal handler passes wait=False (see
+            # `_meeting_release_marker`: the lock may be held by this very thread)
+            self._release(self.marker, self.marker_token, wait=wait)
+        except Exception:                                # noqa: BLE001
+            pass
+        self.marker = None
+        self.marker_token = None
+
+    def refresh_marker(self):
+        """Keep a live holder's marker fresh, so a second meeting never takes it
+        as stale while a child still runs."""
+        if self.marker is not None:
+            try:
+                os.utime(self.marker)
+            except OSError:
+                pass
+
+    def kill(self, wait=True):
+        if self.run is not None:
+            self.run.kill()
+            self.run = None
+        self.release_marker(wait)
 
 
 def findings_path_for(plan_id, impl_sha):
     return lib.work_root() / "meetings" / plan_id / impl_sha[:12] / "findings.json"
 
 
-def findings_current(plan_id, impl_sha, repo, forge):
-    """True when a findings.json exists for this implementation head and every
-    lane head it records still equals that lane PR's current head. This is the
-    whole of the "once per sha pair" state: it is 0102's own document, not a
-    table of ours."""
+def _meet_module():
+    global _fleet_meet
+    if _fleet_meet is None:
+        _fleet_meet = _load_sibling("fleet-meet", "_fleet_meet_for_0139")
+    return _fleet_meet
+
+
+# An unchanged `not_run` lane is re-checked on every steward cycle, and the check
+# lists the lane's reviews and (on a repository the human did not approve for)
+# spawns `fleet-config` and `fleet-models`. A settled answer is kept per
+# (repo, lane, head) for this long; a new head is a new key, so only a late
+# approval at the same head waits, at most this long (plan 0278 D4).
+LANE_APPROVAL_TTL = 300.0
+_lane_approval_cache = {}
+
+
+def _human_approves_lane(repo, n, head, forge):
+    """`_human_approves_lane_uncached`, throttled: a True or False answer is
+    reused for `LANE_APPROVAL_TTL` seconds; None (unreadable) is never kept."""
+    key = (repo, n, head)
+    now = time.monotonic()
+    hit = _lane_approval_cache.get(key)
+    if hit is not None and now - hit[0] < LANE_APPROVAL_TTL:
+        return hit[1]
+    got = _human_approves_lane_uncached(repo, n, head, forge)
+    if got is None:
+        _lane_approval_cache.pop(key, None)
+    else:
+        if len(_lane_approval_cache) > 512:
+            _lane_approval_cache.clear()
+        _lane_approval_cache[key] = (now, got)
+    return got
+
+
+def _human_approves_lane_uncached(repo, n, head, forge):
+    """True when lane `n` has, at `head`, an approval `fleet-meet`'s read
+    precondition accepts: the human's, or on an autonomous repository the two
+    reviewers' (`fleet-meet`'s `read_lane`). None when unreadable."""
+    fm = _meet_module()
+    reviews, _err = fm._drain(forge.list_reviews, repo, n)
+    if reviews is None:
+        return None
+    review, _why = fm.approval_by_the_human(reviews, head, lib.agent_roles())
+    if review is not None:
+        return True
+    if fm.read_autonomy(repo) != "autonomous":
+        return False
+    reader, _rwhy = fm.approval_by_the_reviewers(repo, reviews, head)
+    return reader is not None
+
+
+def findings_current(plan_id, impl_sha, repo, forge, lanes=()):
+    """True when a findings.json exists for this implementation head, every lane
+    head it records still equals that lane PR's current head, and nothing it
+    left out has since become meetable. This is the whole of the "once per sha
+    pair" state: it is 0102's own document, not a table of ours.
+
+    A lane in `not_run` was unread at the meeting. It makes the document stale
+    when its head moved, or when the human position now approves it at its head
+    (plan 0278 D4). A lane in `lanes` (the caller's own, since the document
+    cannot know of a lane opened after it was written) that is in neither
+    `lanes` nor `not_run` makes it stale too. An unchanged `not_run` lane does
+    not: re-meeting it every cycle would re-run every other lane's tests for
+    nothing."""
     try:
         doc = json.loads(findings_path_for(plan_id, impl_sha).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if ((doc.get("impl") or {}).get("head_sha")) != impl_sha:
         return False
+    known = set()
     for ln in doc.get("lanes") or []:
+        known.add(ln.get("pr"))
         st, body = forge.get_pull(repo, ln.get("pr"))
         if st != 200 or not isinstance(body, dict):
             return False
         if ((body.get("head") or {}).get("sha")) != ln.get("head_sha"):
             return False
-    return True
+    for x in doc.get("not_run") or []:
+        known.add(x.get("pr"))
+        st, body = forge.get_pull(repo, x.get("pr"))
+        if st in (404, 410):
+            # Deleted: the document would list it in `not_run` for ever and the
+            # head could never read as passing. A re-meeting drops it (the sweep's
+            # `_meeting_job_lanes` leaves a gone lane out).
+            return False
+        if st != 200 or not isinstance(body, dict):
+            continue                     # unreadable is not new: no re-meeting on a forge error
+        head = (body.get("head") or {}).get("sha")
+        if head != x.get("head_sha"):
+            return False
+        if _human_approves_lane(repo, x.get("pr"), head, forge) is True:
+            return False                 # approved now
+    return all(n in known for n in lanes)
+
+
+def recorded_lane_prs(plan_id, impl_sha):
+    """Every lane PR number the findings document for this head records, in
+    `lanes` or `not_run`, so a re-meeting never drops a lane an earlier meeting
+    had (plan 0278 D4)."""
+    try:
+        doc = json.loads(findings_path_for(plan_id, impl_sha).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = [x.get("pr") for k in ("lanes", "not_run") for x in doc.get(k) or []
+           if isinstance(x, dict) and isinstance(x.get("pr"), int)]
+    return sorted(set(out))
+
+
+def visible_lanes(repo, plan_id, forge):
+    """The lane pull requests the steward can see for this plan: those its
+    `lane_run` records name that `fleet-meet`'s own check calls a lane of the
+    plan. Unreadable ones are left out, never counted as new."""
+    out = set()
+    try:
+        fm = _meet_module()
+        roles = lib.agent_roles()
+        for rec in _lane_records(repo, plan_id):
+            n = rec.get("pr")
+            if not isinstance(n, int):
+                continue
+            st, pull = forge.get_pull(repo, n)
+            if st == 200 and isinstance(pull, dict) \
+                    and fm.lane_problem(pull, plan_id, roles) is None:
+                out.add(n)
+    except Exception:                                    # noqa: BLE001
+        return []
+    return sorted(out)
 
 
 # ---------------------------- spec and regression evidence agree (plan 0191)
@@ -7159,8 +8104,105 @@ def plan_has_lanes(repo, plan_id):
     return bool(_lane_records(repo, plan_id))
 
 
+def _meeting_page(state, head, what, pr, repo, plan_id, tail, log):
+    """Page once per head, after the third consecutive failure, naming the cause
+    from the child's output. The page says "failed", never "refused"."""
+    if head in state.paged:
+        return
+    state.paged.add(head)
+    notify("Test-lane meeting failed",
+           f"{repo} {plan_id}: {what} failed three times in a row for #{pr} at "
+           f"{str(head)[:8]} — retrying every {MEET_RETRY_SECS // 60} minutes. "
+           f"{(tail or '').strip()[-200:]}")
+    if log is not None:
+        log.note("meeting-failed", pr=pr, head=str(head)[:8])
+
+
+def _meeting_failure(state, head, what, pr, repo, plan_id, tail, later, now, log):
+    state.fails[head] = state.fails.get(head, 0) + 1
+    later[head] = now + MEET_RETRY_SECS
+    if state.fails[head] >= 3:
+        _meeting_page(state, head, what, pr, repo, plan_id, tail, log)
+
+
+def meeting_poll(repo, plan_id, state, refused, later, log=None, now=None):
+    """`_meeting_poll`, releasing the sweep's marker once no child is left."""
+    try:
+        return _meeting_poll(repo, plan_id, state, refused, later, log, now)
+    finally:
+        if state.run is None:
+            state.release_marker()
+
+
+def _meeting_poll(repo, plan_id, state, refused, later, log=None, now=None):
+    """Advance the steward's meeting child, if there is one (plan 0278 D3). Cheap:
+    no forge read. Called every steward cycle, so the owner thread is read at its
+    usual interval while `fleet-meet` or `fleet-triage` runs. Returns True while a
+    child is still running."""
+    if state.run is None:
+        return False
+    state.refresh_marker()
+    res = state.run.poll()
+    if res is None:
+        return True
+    now = time.monotonic() if now is None else now
+    code, tail = res
+    program, head, pr = state.program, state.head, state.pr
+    state.run = None
+    if program == "fleet-meet":
+        if code == EXIT_MEET_LATER:
+            later[head] = now + MEET_RETRY_SECS
+        elif code == EXIT_MEET_HOST:
+            _meeting_failure(state, head, "fleet-meet", pr, repo, plan_id, tail, later,
+                             now, log)
+        elif code != 0:
+            refused.add(head)
+            notify("Test-lane meeting refused",
+                   f"{repo} {plan_id}: fleet-meet exited {code} for #{pr} at "
+                   f"{str(head)[:8]} — not retried on this head")
+            if log is not None:
+                log.note("meeting-refused", pr=pr, code=code)
+        else:
+            state.fails.pop(head, None)
+            if log is not None:
+                log.note("meeting-done", pr=pr, head=str(head)[:8])
+            _start_triage(repo, plan_id, state, head, pr, log)
+            if state.run is not None:
+                return _meeting_poll(repo, plan_id, state, refused, later, log, now)
+        return state.run is not None
+    # fleet-triage: 0 and 3 end it, anything else is a refusal, as before plan
+    # 0278. Retrying a failed triage is plan 0298's.
+    if code in (0, 3):
+        state.fails.pop(head, None)
+    else:
+        refused.add(head)
+        notify("Test-lane triage refused",
+               f"{repo} {plan_id}: fleet-triage exited {code} for #{pr} at "
+               f"{str(head)[:8]} — not retried on this head")
+        if log is not None:
+            log.note("triage-refused", pr=pr, code=code)
+    if log is not None:
+        log.note("meeting-triaged", pr=pr, head=str(head)[:8], code=code)
+    return False
+
+
+def _start_triage(repo, plan_id, state, head, pr, log):
+    # Written BEFORE the model session starts, and kept out of
+    # LANE_REPORT_PHASES in bin/fleet-watch: the plan is spending while
+    # `fleet-triage` runs, so it must count as live (plan 0278 D3).
+    if log is not None:
+        log.note("meeting-triage", pr=pr, head=str(head)[:8])
+    if state.marker is not None:
+        try:
+            os.utime(state.marker)          # the triage is a second hour-long child
+        except OSError:
+            pass
+    state.start("fleet-triage", [repo, plan_id, "--impl-sha", head])
+    state.program, state.head, state.pr = "fleet-triage", head, pr
+
+
 def meeting_step(repo, plan_id, pr, forge, mod, refused, log=None, later=None,
-                 now=None):
+                 now=None, state=None):
     """Run `fleet-meet`, then `fleet-triage`, from the steward (plan 0104 D4).
 
     The steward posts NOTHING of its own for either: `fleet-triage` posts its
@@ -7169,43 +8211,108 @@ def meeting_step(repo, plan_id, pr, forge, mod, refused, log=None, later=None,
     precondition yet, and this never evaluates that precondition. Neither call
     is a status or a review, and neither starts a fix round. `refused` is the
     steward's in-process set of heads already paged for. `later` maps a head
-    to the monotonic time before which a "later" answer is not asked again."""
+    to the monotonic time before which a "later" answer is not asked again.
+
+    Plan 0278 D3: both programs run as children in their own process group,
+    polled by `meeting_poll`, so owner instructions are not held behind them.
+    A caller that passes no `state` (a direct call) waits for the children
+    itself. Exit 1 of `fleet-meet` is a refusal (paged once, never retried); exit
+    4, a timeout or an OSError is a failure, retried after MEET_RETRY_SECS and
+    paged once after three in a row."""
+    blocking = state is None
+    state = MeetingState() if state is None else state
     now = time.monotonic() if now is None else now
     later = {} if later is None else later
+    if state.run is not None:
+        meeting_poll(repo, plan_id, state, refused, later, log, now)
+        return
     head = head_sha(repo, pr, forge, mod)
     if head is None or head in refused:
         return
     if now < later.get(head, 0):
         return
-    if findings_current(plan_id, head, repo, forge):
+    lanes = visible_lanes(repo, plan_id, forge)
+    current = findings_current(plan_id, head, repo, forge, lanes)
+    if current:
         return
-    code, _out = run_program("fleet-meet", [repo, plan_id, "--impl", str(pr)])
-    if code == EXIT_MEET_LATER:
-        later[head] = now + MEET_RETRY_SECS
+    if not state.take_marker(repo, plan_id):
+        if state.marker_error:
+            # Not "held": the marker could not be read or written. Counted and
+            # paged like any other host failure, after three on one head.
+            _meeting_failure(state, head, "the meeting marker", pr, repo, plan_id,
+                             state.marker_error, later, now, log)
+            if log is not None:
+                log.note("meeting-marker-error", pr=pr, error=state.marker_error[:200])
+        else:
+            later[head] = now + MEET_RETRY_SECS  # the sweep's job (or a peer) holds it
         return
-    if code != 0:
-        refused.add(head)
-        notify("Test-lane meeting refused",
-               f"{repo} {plan_id}: fleet-meet exited {code} for #{pr} at "
-               f"{str(head)[:8]} — not retried on this head")
-        if log is not None:
-            log.note("meeting-refused", pr=pr, code=code)
-        return
-    if log is not None:
-        log.note("meeting-done", pr=pr, head=str(head)[:8])
-    code, _out = run_program("fleet-triage", [repo, plan_id, "--impl-sha", head])
-    if code not in (0, 3):
-        refused.add(head)
-        notify("Test-lane triage refused",
-               f"{repo} {plan_id}: fleet-triage exited {code} for #{pr} at "
-               f"{str(head)[:8]} — not retried on this head")
-        if log is not None:
-            log.note("triage-refused", pr=pr, code=code)
+    state.start("fleet-meet", [repo, plan_id, "--impl", str(pr), "--head", head])
+    state.program, state.head, state.pr = "fleet-meet", head, pr
+    t0 = time.monotonic()
+    if state.run is not None:
+        meeting_poll(repo, plan_id, state, refused, later, log, now)   # an instant result
+    while blocking and state.run is not None:
+        # `now` is when this step began; a child that ran for minutes must not set
+        # its retry deadline from that stale reading.
+        if not meeting_poll(repo, plan_id, state, refused, later, log,
+                            now + (time.monotonic() - t0)):
+            break
+        time.sleep(0.05)
+    if state.run is None:
+        state.release_marker()
 
 
+def _finish_meeting(repo, plan_id, state, refused, later, log):
+    """A merge ends the steward, but not a meeting already running: `fleet-meet`
+    has usually written `findings.json` by then, so killing the chain before
+    `fleet-triage` ran would leave a CURRENT document the sweep skips and nobody
+    ever triaged (plan 0278 round 2). Let the chain finish, each program bounded
+    by its own MEET_TIMEOUT; a SIGTERM still kills it, by `steward`."""
+    try:
+        while meeting_poll(repo, plan_id, state, refused, later, log):
+            time.sleep(1)
+    except Exception as e:                               # noqa: BLE001
+        warn(f"meeting poll for {repo} {plan_id} failed at the end "
+             f"({e.__class__.__name__}: {e})")
 
-def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
-            lease_id, log=None, max_cycles=None):
+
+def steward(*args, **kwargs):
+    """`_steward`, with its meeting child (plan 0278 D3) killed, by its process
+    group, on every way out: a return, an exception, or a SIGTERM (what ends or
+    respawns a steward). A child left behind would write `findings.json` under
+    the next steward's meeting."""
+    state = MeetingState()
+    prior = None
+    try:
+        def _term(signum, _frame):
+            state.kill(wait=False)       # never block on the marker lock in a handler
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        prior = signal.signal(signal.SIGTERM, _term)
+    except ValueError:                       # not the main thread: finally still runs
+        prior = None
+    try:
+        return _steward(*args, meeting_state=state, **kwargs)
+    finally:
+        state.kill()
+        if prior is not None:
+            try:
+                signal.signal(signal.SIGTERM, prior)
+            except ValueError:
+                pass
+
+
+def _steward(*args, **kwargs):
+    """`_steward_body`, with the owner-work supervision hook cleared on every way out."""
+    global _WAIT_HOOK
+    try:
+        return _steward_body(*args, **kwargs)
+    finally:
+        _WAIT_HOOK = None
+
+
+def _steward_body(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
+                  lease_id, log=None, max_cycles=None, meeting_state=None):
     """Stay alive on the approved PR, take instructions, exit when it is done.
 
     A Python loop, deliberately — not a model session kept warm. Idle stewarding
@@ -7245,11 +8352,19 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
     last_refusal = None
     meeting_refused = set()          # heads fleet-meet/-triage refused on (paged once)
     meeting_later = {}               # head -> monotonic time to ask fleet-meet again
+    meeting_state = meeting_state or MeetingState()   # the one live child (0278 D3)
     lanes_due = 0.0                  # monotonic time of the next lane-line refresh
+    # Owner work below blocks this loop for as long as a session runs; the hook
+    # keeps the meeting child polled (and its marker fresh) meanwhile.
+    global _WAIT_HOOK
+    _WAIT_HOOK = lambda: meeting_poll(repo, plan_id, meeting_state, meeting_refused,
+                                      meeting_later, log)
     while max_cycles is None or cycles < max_cycles:
         cycles += 1
         terminal, why = pr_terminal(repo, pr, forge, mod)
         if terminal:
+            _finish_meeting(repo, plan_id, meeting_state, meeting_refused,
+                            meeting_later, log)
             ok, detail = release_lease(lease_id)
             if log is not None:
                 log.note("steward-end", pr=pr, state=why, released=ok,
@@ -7265,6 +8380,13 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
             warn(f"{repo} {plan_id}: #{pr} {why}; lease {lease_id} released")
             return 0
 
+        # plan 0278 D3: a running meeting child is polled every cycle, so the
+        # owner thread below is read at its usual interval meanwhile.
+        try:
+            meeting_poll(repo, plan_id, meeting_state, meeting_refused, meeting_later, log)
+        except Exception as e:                           # noqa: BLE001
+            warn(f"meeting poll for #{pr} failed ({e.__class__.__name__}: {e})")
+
         # plan 0104 D3/D4: the lane lines, then the meeting and triage. Both
         # swallow their own failures — they report on a check and must never
         # be able to stop the steward.
@@ -7274,7 +8396,7 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
             if plan_has_lanes(repo, plan_id):
                 try:
                     meeting_step(repo, plan_id, pr, forge, mod, meeting_refused,
-                                 log, later=meeting_later)
+                                 log, later=meeting_later, state=meeting_state)
                 except Exception as e:                   # noqa: BLE001
                     warn(f"meeting step for #{pr} failed "
                          f"({e.__class__.__name__}: {e})")
@@ -7310,6 +8432,11 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
                     "`respawn` is a control word consumed by fleet-watch, not an "
                     "instruction, so nothing was run for it here.", forge, mod)
 
+            for c in pending_reland_comments(comments, owner, uids, logins):
+                ack(repo, pr, int(c.get("id") or 0),
+                    "`reland` is consumed by fleet-rebase's sweep, not an "
+                    "instruction, so nothing was run for it here.", forge, mod)
+
             for c in pending_spec_gate_waivers(comments, owner, uids, logins):
                 ack(repo, pr, int(c.get("id") or 0),
                     "Recorded as a spec-regression-gate exception for the head named "
@@ -7341,7 +8468,8 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
                     grant = True
                     if log is not None:
                         log.note("steward-unfreeze", comment=cid)
-                    if not _UNFREEZE_RE.sub("", text).strip():
+                    if not lib.strip_minos_signature(
+                            _UNFREEZE_RE.sub("", text)).strip():
                         ack(repo, pr, cid, bare_grant_note(branch), forge, mod)
                         continue
 
@@ -7367,10 +8495,13 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
                         branch_from(wt, branch, fb)
                         prompt = build_followup_prompt(repo, plan_path, plan_text, wt,
                                                        branch, fb, pr, cid, text)
+                        route, cred = resolve_phase_runner(repo, route, cred,
+                                                           plan_text, log=log)
                         session = run_implementer(wt, prompt, cred, route, lease_id,
                                                   log, tag=f"f{cid}")
                     except Stop as stop:
-                        failed = f"Follow-up for #{cid} refused: {stop.reason}"
+                        failed = (f"Follow-up for #{cid} refused: "
+                                  f"{credential_after_work(stop.reason)}")
                     except Exception as e:
                         failed = (f"Follow-up for #{cid} failed to run "
                                   f"({e.__class__.__name__}).")
@@ -7455,6 +8586,7 @@ def steward(repo, plan_id, plan_path, plan_text, pr, branch, wt, cred, route,
                     log.note("steward-instruction", comment=cid, granted=grant)
                 prompt = build_instruction_prompt(repo, plan_path, plan_text, wt,
                                                   branch, pr, cid, text)
+                route, cred = resolve_phase_runner(repo, route, cred, plan_text, log=log)
                 try:
                     session = run_implementer(wt, prompt, cred, route, lease_id, log,
                                               tag=f"c{cid}")
@@ -7977,7 +9109,9 @@ def main(argv=None):
                                               log)
             except Stop as stop:
                 log.note("session-refused", reason=stop.reason)
-                return _stop(repo, plan_id, lease_id, stop.reason, log)
+                return _stop(repo, plan_id, lease_id,
+                             credential_phased(stop.reason, repo, branch, wt),
+                             log)
             except Exception as e:
                 log.note("session-failed", fault=e.__class__.__name__)
                 return _stop(repo, plan_id, lease_id,
@@ -8028,8 +9162,11 @@ def main(argv=None):
                 # The CLI refused the credential (plan 0116). Checked BEFORE the
                 # backend branch, which would file a 401 as an API error and
                 # let mopsus retry it against the same dead token.
+                phase = (CREDENTIAL_PHASE_AFTER if work_began(repo, branch, wt)
+                         else CREDENTIAL_PHASE_BEFORE)
                 return _stop(repo, plan_id, lease_id,
-                             f"{rejected_prefix(cred.principal)}: {session.auth_error}",
+                             f"{rejected_prefix(cred.principal)}: "
+                             f"{session.auth_error} — {phase}",
                              log, transcript=transcript)
             if not verified and session is not None and session.backend_error:
                 # The session ended on a model-backend error (plan 0079). Say
@@ -8097,7 +9234,7 @@ def main(argv=None):
                              transcript, pr=pr, rounds=len(rows))
 
             try:
-                post_comment(repo, pr, deferred_comment(rows, rows[-1]["body"]))
+                post_comment(repo, pr, deferred_comment(rows, rows[-1].get("bodies") or rows[-1]["body"]))
             except Exception as e:
                 warn(f"deferred findings not posted ({e.__class__.__name__})")
             log.note("review-approved", pr=pr, rounds=len(rows),

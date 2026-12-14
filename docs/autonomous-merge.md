@@ -43,3 +43,28 @@ touching `plans/<id>.md` and the PR it landed through. That PR's `merged_by`
 must be the `merger` account. Otherwise (merged by another account, or no PR
 found) the plan is refused and pages. Approvals, titles and statuses are not
 trusted.
+
+A commit with no pull request of its own was brought in by a merge commit
+(plan 0268), found by walking `main` newest first until the plan's commit has
+been seen. The merge is accepted only when all four hold, each read from the
+forge in the same call:
+
+1. it has exactly two parents;
+2. the plan's commit was not on `main` before it (`compare_commits(M^1, X)`
+   reports at least one commit);
+3. the merged branch holds the plan's commit (`compare_commits(M^2, X)`
+   reports none);
+4. its pull request has `M` as its merge commit, `main` as its base branch, and
+   the `merger` account as `merged_by`.
+
+The walk ends one of three ways: a merge is found; **none** (the listing
+reached the commit and no first-parent merge brought it in, which cannot change
+as `main` grows); or **not reached** (the cap of 60 pages, or a failed page, ended
+it first — refused, with the detail saying so, and never remembered).
+
+`plan_merge_proof` in `fleet.db` remembers where the merge is, or that there is
+none, so later cycles do not walk. It is a pointer, never the proof: a remembered
+merge is re-verified by the four checks every cycle, a row that fails them is
+deleted, and no row can make a plan pass. A merge made outside the forge (pushed
+with git) has no record of who made it and is refused; the fix is a new pull
+request the owner merges.

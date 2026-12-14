@@ -530,3 +530,10 @@ def test_a_never_dispatched_plan_has_null_seconds_everywhere_not_zero(tmp_path):
     stages = _stages(data, "0300-a")
     for name in fp.STAGE_NAMES:
         assert stages[name]["seconds"] is None, name
+
+
+def test_the_test_stage_budget_is_the_lane_run_bound():
+    """Plan 0278 D9: the `lane_run` attempt is bounded by fleet-lane's spawn
+    timeout, not by fleet-meet's, so the stage's budget is that constant."""
+    lane = _load(BIN / "fleet-lane", "fleet_lane_budget")
+    assert fp._TEST_LANE_BUDGET_SECONDS == lane.SPAWN_TIMEOUT_SECONDS

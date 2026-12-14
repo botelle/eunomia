@@ -34,3 +34,8 @@ UTC timestamp, `type` one of the closed event-type set, `lease` required
 for lease-scoped types and null otherwise, `detail` a producer-defined
 object defaulting to empty.
 
+`auto-resolved` (plan 0264 D6) joined the closed set: `bin/fleet-models`
+appends one each time a `resolve_auto(launch=True)` call resolves an
+`auto-<tier>` seat, never on a read — see `SPEC.md` and
+`docs/auto-model-tiers.md`.
+

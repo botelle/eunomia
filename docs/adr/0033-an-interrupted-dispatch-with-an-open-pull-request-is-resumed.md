@@ -8,6 +8,7 @@
 - **Amends:** [ADR-0030](0030-a-review-held-by-a-closed-gate-resumes-itself.md) §1, §3 and §6: mopsus writes the request, on this record's bound, once the gate is open
 - **Amended 2026-11-17 by the owner** — §4 and "What is still not permitted": a held review also resumes when its seat has moved off the closed account, and a seat set to a list may resume on another member of the list
 - **Amended 2026-11-18 by the owner** — "What is still not permitted": any seat may be set to a list, the implementer's included, and the seat's type is separate from the list. §4: the first exception is worded as eunomia#1602 built it (per position, not per seat)
+- **Amended by:** [ADR-0036](0036-a-stopped-run-restarts-itself-on-a-new-head.md) — "What is still not permitted": "Resuming failed work" no longer covers a review-bound stop or a fix session that pushed nothing, once a new head lands on the open marked pull request, within `auto_respawn_limit`
 - **Spec-impact:** `SPEC.md` Principle 4 gains an exception, with a Revisions entry, in a `docs` pull request after this one (ADR-0014 §3)
 - **Relates:** [ADR-0012](0012-a-transient-failure-may-release-its-own-lease.md) (unchanged: no lease is released here), plan 0195 (the work this replaces), `tests/test_stop_scenarios.py` (each stop, rehearsed)
 
@@ -72,6 +73,8 @@ asked.
 has no open marked pull request; releasing a lease that has work behind it;
 any retry inside the orchestrator's own process; changing the reviewer or the
 implementer to get past a limit.
+
+*(Amended by ADR-0036, 2026-12-07. "Resuming failed work" read without exception. It still holds at the head the work failed on. A run stopped on an exhausted review bound, or on a fix session that pushed nothing, may now be restarted by `fleet-watch` once a new head lands on its open marked pull request, under ADR-0036's conditions and limit. Nothing here changes what this record resumes.)*
 
 *(Amended by the owner, 2026-11-17. A seat may be set to a list of runners
 instead of one (an Auto seat, plan 0237). Resolving such a seat picks a member

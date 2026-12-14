@@ -38,6 +38,18 @@ to the suite tests the fast lane runs for it. `plans.yml` reads that list with
 test reads a real file under an ignored prefix and is not on the list. It compares
 full prefixes, never directory roots.
 
+**How a real read is told from a fixture** (plan 0274). The guard decides per
+path expression, not per function. A hit is a fixture only when the root of its
+own path expression is a tmp name (`tmp_path`, `tmp_path_factory`, `tmpdir`,
+`mkdtemp`, `TemporaryDirectory`): the leftmost operand of the `/` chain, or the
+receiver of the call. A hit in a scope anchored to the repository (it names
+`ROOT`, `REPO_ROOT` or `__file__`) is otherwise a real read, even when the same
+function also takes `tmp_path`. A shape the guard still misreads goes in
+`NOT_A_REAL_READER`, keyed by node id with a one-line reason; the guard fails on
+an entry that no longer produces a hit. The detector is not narrowed to drop it.
+It does not see `BIN`-anchored reads, `joinpath` on a repository root or
+`os.path.join`.
+
 To move another path out of the suite: add the glob to `paths-ignore` and
 `plans.yml`'s `paths`, and list the tests that read it.
 

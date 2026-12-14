@@ -9,6 +9,7 @@ from the real orchestrator's own reason.
 """
 import fcntl
 import json
+import contextlib
 import os
 import sqlite3
 
@@ -277,17 +278,16 @@ def test_a_check_that_cannot_be_made_yet_waits(why, mp, fc, fq, pin, tmp_path,
     if why == "forge":
         monkeypatch.setattr(mp, "_pull_state", lambda repo, pr: (None, None))
     elif why == "slot":
-        lock = mp.lib.fleet_dir() / "locks" / mp._REVIEW_LOCK
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        from test_mopsus_review_retry import _slot_taken
+        fd = contextlib.ExitStack()
+        fd.enter_context(_slot_taken(mp))
     else:
         monkeypatch.setattr(mp.fquota, "review_path_held", lambda repo, db=None: True)
     try:
         assert mp.sweep(conf_path=conf, db=db) == (0, 0)
     finally:
         if fd is not None:
-            os.close(fd)
+            fd.close()
     assert pages == [] and _requests(db) == []
     assert _entry(mp, lease)["pending"] == "fix-session-killed"
 

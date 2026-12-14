@@ -27,6 +27,7 @@ def _load(tmp_path, uid=OWNER):
     os.environ["EUNOMIA_FLEET_DIR"] = str(tmp_path / "fleet")
     os.environ["EUNOMIA_SESSION"] = "hints-test"
     os.environ["FLEET_IMPLEMENTER_UIDS"] = BOT
+    os.environ["FLEET_AUTHOR_TOKEN_CMD"] = S.NO_AUTHOR_TOKEN_STUB   # plan 0277
     os.environ.pop("FLEET_INTAKEBOT_UID", None)
     if uid is None:
         os.environ.pop("FLEET_OPERATOR_UID", None)
@@ -451,6 +452,7 @@ def test_case14_last_element_matches_fleet_watchs_own_check(tmp_path):
         return 200, [
             {"sha": sha_merge, "parents": [{"sha": sha_c2}, {"sha": sha_branch}]},
             {"sha": sha_c2, "parents": [{"sha": sha_c1}]},
+            {"sha": sha_branch, "parents": [{"sha": sha_c1}]},
             {"sha": sha_c1, "parents": []},
         ]
     merge_forge.list_commits = merge_list_commits
@@ -467,3 +469,83 @@ def test_case14_last_element_matches_fleet_watchs_own_check(tmp_path):
                                   mod=_ff())
     assert prs2[-1] == fleet_watch_checks(ff_forge, "operator/x", "plans/p.md")
     assert prs2[-1] == 99
+
+
+# ------------------------------------------------------------ plan 0278 D10
+def test_d10_a_fix_round_prompt_carries_the_plan_hint(tmp_path):
+    mod = _load(tmp_path)
+    hints = "\n## OWNER HINTS\n#7:\nHint: look at bin/x\n"
+    fix = mod.build_fix_prompt("operator/x", "plans/p.md", "PLAN", "/wt", "feat/x", 3,
+                               ["a finding"], 2, 3, hints=hints)
+    ci = mod.build_ci_fix_prompt("operator/x", "plans/p.md", "PLAN", "/wt", "feat/x", 3,
+                                 ["red"], 2, 3, hints=hints)
+    assert "Hint: look at bin/x" in fix and "Hint: look at bin/x" in ci
+    assert "OWNER HINTS" not in mod.build_fix_prompt(
+        "operator/x", "plans/p.md", "PLAN", "/wt", "feat/x", 3, ["a"], 2, 3)
+
+
+class RelandForge(HForge):
+    def __init__(self, dead, dead_files=("plans/p.md",), **kw):
+        super().__init__(**kw)
+        self.dead = dead
+        self.dead_files = list(dead_files)
+
+    def get_pull(self, repo, n):
+        return (200, self.dead[n]) if n in self.dead else (404, None)
+
+    def list_pull_files(self, repo, n, page_cap=20, limit=50):
+        return 200, [{"filename": f} for f in self.dead_files]
+
+
+def _reland(tmp_path, title="", body="", dead=None, **kw):
+    mod = _load(tmp_path)
+    sha = "6" * 40
+    dead = dead if dead is not None else {
+        5: {"number": 5, "state": "closed", "merged": False, "title": "orig", "body": ""}}
+    f = RelandForge(dead, path_commits=[sha],
+                    commit_prs={sha: {"number": 9, "title": title, "body": body}},
+                    threads={5: [_c(1, "Hint: on the dead PR", created="2026-11-01T00:00:00Z")],
+                             9: [_c(2, "Hint: on the re-land", created="2026-11-02T00:00:00Z")]},
+                    **kw)
+    return mod, f, mod.plan_pull_requests("operator/x", "plans/p.md", forge=f, mod=_ff())
+
+
+def test_d10_a_hint_on_a_closed_unmerged_pr_named_in_the_title_is_read(tmp_path):
+    mod, f, prs = _reland(tmp_path, title="Plan p (re-land of #5)")
+    assert prs == [5, 9]
+    out = mod.fold_plan_hints("operator/x", "0206-a", "plans/p.md", "feat/x", False,
+                              "lease-1", forge=f, mod=_ff())
+    assert "on the dead PR" in out and "on the re-land" in out
+
+
+def test_d10_the_body_form_is_read_case_insensitively(tmp_path):
+    assert _reland(tmp_path, body="Re-Land Of #5, rebased")[2] == [5, 9]
+
+
+def test_d10_a_merged_or_unrelated_or_unnamed_pr_is_not_followed(tmp_path):
+    merged = {5: {"number": 5, "state": "closed", "merged": True, "title": "", "body": ""}}
+    assert _reland(tmp_path, title="re-land of #5", dead=merged)[2] == [9]
+    assert _reland(tmp_path, title="re-land of #5", dead_files=("bin/x",))[2] == [9]
+    assert _reland(tmp_path, title="no mention")[2] == [9]
+
+
+def test_d10_a_second_re_land_follows_its_immediate_predecessor_first(tmp_path):
+    # bin/fleet-rebase appends ` (re-land of #N)`: #9 re-lands #8, which re-lands #5.
+    dead = {8: {"number": 8, "state": "closed", "merged": False,
+                "title": "Plan p (re-land of #5)", "body": ""},
+            5: {"number": 5, "state": "closed", "merged": False, "title": "Plan p", "body": ""}}
+    prs = _reland(tmp_path, title="Plan p (re-land of #5) (re-land of #8)", dead=dead)[2]
+    assert prs == [5, 8, 9]
+
+
+def test_d10_a_transient_read_of_a_dead_pr_does_not_drop_the_merged_prs_hints(tmp_path):
+    class Flaky(RelandForge):
+        def get_pull(self, repo, n):
+            return 502, None
+
+    mod = _load(tmp_path)
+    sha = "6" * 40
+    f = Flaky({}, path_commits=[sha],
+              commit_prs={sha: {"number": 9, "title": "Plan p (re-land of #5)", "body": ""}},
+              threads={9: [_c(2, "Hint: on the re-land", created="2026-11-02T00:00:00Z")]})
+    assert mod.plan_pull_requests("operator/x", "plans/p.md", forge=f, mod=_ff()) == [9]

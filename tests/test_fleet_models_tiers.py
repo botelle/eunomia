@@ -40,12 +40,20 @@ def _load(path, name):
 
 
 @pytest.fixture
-def fm():
+def fm(tmp_path, monkeypatch):
+    # Plan 0262: isolate FLEET_DB before `orchestrator` is loaded (directly
+    # here, and transitively through `fm._load_orchestrator()`) — a Claude
+    # runner that follows a family reads this host's REAL `fleet.db`
+    # otherwise, and this fleet's own owner has bridged `fable` on it
+    # (measured 2026-12-02: `claude-fable-5-2`, not the `claude-fable-5-1`
+    # seed these tests are written against).
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
     return _load(ROOT / "bin" / "fleet-models", "fm_tiers")
 
 
 @pytest.fixture
-def orch():
+def orch(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
     return _load(ROOT / "bin" / "orchestrator", "orch_tiers")
 
 
@@ -93,6 +101,32 @@ def test_an_unclassified_runner_is_listed_separately(fm, orch):
     assert {"runner": "hosted-muse-spark-open", "model": r.model} in result["unclassified"]
     for tier in fm.TIER_ORDER:
         assert r.model not in [m["model"] for m in result["tiers"][tier]]
+
+
+def test_a_follower_past_the_catalog_is_listed_under_its_predecessors_tier(
+        fm, orch, tmp_path, monkeypatch):
+    """Plan 0262 D2: `sub-fable` bridged to a version the catalog has not
+    met yet is judged as the predecessor it replaced — listed under that
+    predecessor's tier with an `"as"` key, never `unclassified`."""
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
+    fam = _load(ROOT / "bin" / "fleet-families", "fam_tiers")
+    con = fam.connect_db(str(tmp_path / "fleet.db"))
+    fam._write_family(con, "fable", "claude-fable-5-1", "2.1.301",
+                      "/usr/bin/claude", None, None, "cli", 0.0)
+    fam._write_family(con, "fable", "claude-fable-5-3", "2.1.301",
+                      "/usr/bin/claude", None, None, "cli", 1.0)
+    con.commit()
+    con.close()
+    orch2 = _load(ROOT / "bin" / "orchestrator", "orch_tiers_bridged")
+    r = orch2.RUNNERS["sub-fable"]
+    assert r.model == "claude-fable-5-3"
+    fm2 = _load(ROOT / "bin" / "fleet-models", "fm_tiers_bridged")
+    assert fm2.tier_of_runner(r) == "complex"
+    result = fm2.tiers()
+    complex_member = next(m for m in result["tiers"]["complex"]
+                          if m["model"] == "claude-fable-5-1")
+    assert {"runner": "sub-fable", "as": "claude-fable-5-1"} in complex_member["runners"]
+    assert all(u["runner"] != "sub-fable" for u in result["unclassified"])
 
 
 def test_catalog_member_with_no_runner_is_listed_with_empty_runners(fm):

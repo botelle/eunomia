@@ -88,17 +88,19 @@ def test_an_unregistered_model_resolves_nothing(mp):
 
 @pytest.mark.parametrize("model,scope", [
     ("gpt-6-astra", "vendor:codex"),
-    ("gemini-3.8-flash-high", "vendor:gemini"),
+    ("gemini-4-carbon-high", "vendor:gemini"),
     ("muse-wonder-1.0", "vendor:muse"),
 ])
 def test_a_local_cli_vendor_model_resolves_its_whole_account(mp, model, scope):
     assert mp._scope_for_model(model) == scope
 
 
-def test_a_model_with_its_own_limit_resolves_that_limits_gate(mp):
-    # argon's weekly limit is its own gate (fleet-quota MODEL_LIMITS); a stopped
-    # argon run must not hold flash seats behind the whole gemini account
-    assert mp._scope_for_model("gemini-4-argon-high") == "vendor:gemini-argon"
+def test_neon_resolves_the_whole_gemini_account_and_argon_nothing(mp):
+    # antigravity 1.5.20 dropped the argon ids (2026-11-30) and UsageBar's
+    # reading that day carried no argon-weekly or neon bucket: the neon seat
+    # that replaced argon has no model-own gate, and no runner declares argon
+    assert mp._scope_for_model("gemini-4-neon-high") == "vendor:gemini"
+    assert mp._scope_for_model("gemini-4-argon-high") is None
 
 
 

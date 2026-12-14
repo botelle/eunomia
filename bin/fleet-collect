@@ -88,6 +88,10 @@ SCHEMA_VERSION = 3
 # are derived too but deliberately outlive a bump, because their source can
 # prune (ci_*) or, for pull_request/pull_request_sync, because a schema bump is
 # the wrong tool for an additive change nothing forces (plan 0223).
+# job_usage, host_usage and usage_pull (plan 0269) are derived from the mirror
+# of each host's fleet-usage files under ~/dev/.fleet/usage/, which the next
+# sweep re-reads whole, so they are rebuildable; they are additive and outlive a
+# bump for the same reason pull_request does.
 # DURABLE: a decision or a forge fact written by another tool, that no source on
 # this host can re-derive. `fleet-collect` never drops these.
 # Views (dispatch, ci_task_dispatch, dispatch_session, dispatch_cost) are
@@ -96,12 +100,14 @@ DERIVED_TABLES = frozenset({
     "session", "turn", "tool_use", "ingest", "event", "dispatch_phase",
     "ci_task", "ci_log", "ci_sync",
     "pull_request", "pull_request_sync",
+    "job_usage", "host_usage", "usage_pull",
 })
 DURABLE_TABLES = frozenset({
     "review", "model_price", "repo_model", "repo_model_change",
     "fleet_setting", "fleet_setting_change",
     "repo_setting", "repo_setting_change",
     "subscription_setting", "subscription_setting_change",
+    "host_setting", "host_setting_change",
     "lane_run",
     "seat_access", "seat_access_change",
     "followup_item", "followup_issue",
@@ -291,9 +297,62 @@ CREATE TABLE IF NOT EXISTS pull_request_sync (
                                 -- read pages never saw.
   window_since     TEXT,       -- the `since` of an incremental sweep cut short; NULL otherwise
   window_page      INTEGER,    -- that sweep's next page; NULL otherwise
+  window_started_at TEXT,      -- plan 0278 D11: the sweep start of the pending window; a finished
+                                -- window's complete_through is this, not the finishing sweep's start
   created_at       REAL NOT NULL,
   updated_at       REAL NOT NULL
 );
+
+-- Plan 0269: what each fleet job used, measured on the host that ran it by
+-- `fleet-usage agent` and mirrored to opshost by `fleet-usage pull`. Read from
+-- ~/dev/.fleet/usage/<host>/{jobs,hosts}-YYYYMMDD.jsonl and
+-- ~/dev/.fleet/usage/pull-YYYYMMDD.jsonl, so all three are derived, and none
+-- needed a SCHEMA_VERSION bump (CREATE IF NOT EXISTS, as for ci_*).
+-- `source` is the mirror path relative to ~/dev/.fleet/usage/, INCLUDING the host
+-- directory, so re-reading one host's day file never touches another host's rows
+-- for that day. A job_id written twice (an agent restart) is kept once.
+-- created_at is the file's own first_seen / minute / cycle_at; updated_at is when
+-- this row was written here. No actor columns: no user writes these.
+CREATE TABLE IF NOT EXISTS job_usage (
+  job_id TEXT PRIMARY KEY,
+  host TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+  repo TEXT,                      -- identity.repository / identity.repo, '' when unknown
+  identity TEXT NOT NULL,         -- json
+  identity_note TEXT,
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+  peak_rss_bytes INTEGER NOT NULL, cpu_seconds REAL NOT NULL,
+  ticks INTEGER NOT NULL, gaps INTEGER NOT NULL,
+  agent_version TEXT,
+  source TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_usage_source ON job_usage(source);
+CREATE INDEX IF NOT EXISTS idx_job_usage_seen ON job_usage(last_seen);
+
+CREATE TABLE IF NOT EXISTS host_usage (
+  host TEXT NOT NULL, minute TEXT NOT NULL,
+  mem_used_bytes INTEGER, mem_free_bytes INTEGER,
+  load1 REAL, load5 REAL, load15 REAL,
+  sims_booted INTEGER, colima_vm_rss_bytes INTEGER,
+  models TEXT,                    -- json: [{name, size}], NULL when it could not be read
+  gpu_mem_used_mb INTEGER,
+  probe_status TEXT,              -- json: {probe: ok|timeout|error}
+  source TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY (host, minute)
+);
+CREATE INDEX IF NOT EXISTS idx_host_usage_source ON host_usage(source);
+
+-- One row per host per pull cycle: what opshost could say about that host.
+-- ok | unreachable | agent-not-running | gap | update-failed
+CREATE TABLE IF NOT EXISTS usage_pull (
+  host TEXT NOT NULL, cycle_at TEXT NOT NULL,
+  status TEXT NOT NULL, detail TEXT,
+  source TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY (host, cycle_at)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_pull_source ON usage_pull(source);
 """
 
 # D3: `dispatch`, one row per lease. A VIEW, not a table: every column it
@@ -518,6 +577,34 @@ LEFT JOIN (
 ) m ON m.repo = t.repo AND m.sha8 = substr(t.head_sha, 1, 8);
 """
 
+# Plan 0269 D4: each `ci` job_usage row with the Forgejo task it ran as. A VIEW, so
+# a ci_task row that arrives later is used on the next report. The task is named
+# only when EXACTLY ONE ci_task of that repo and head sha has a
+# run_started_at..updated_at window overlapping the job's first_seen..last_seen;
+# with none or several the name is empty and ci_candidates says how many there
+# were. Nothing is guessed.
+USAGE_VIEW = """
+DROP VIEW IF EXISTS job_usage_ci;
+CREATE VIEW job_usage_ci AS
+WITH c AS (
+  SELECT j.job_id, t.name, t.workflow_id
+  FROM job_usage j
+  JOIN ci_task t ON lower(t.repo) = lower(j.repo)
+   AND t.head_sha = json_extract(j.identity, '$.head_sha')
+   AND datetime(t.run_started_at) <= datetime(j.last_seen)
+   AND datetime(t.updated_at) >= datetime(j.first_seen)
+  WHERE j.kind = 'ci'
+), n AS (
+  SELECT job_id, COUNT(*) AS candidates, MIN(name) AS name, MIN(workflow_id) AS workflow_id
+  FROM c GROUP BY job_id
+)
+SELECT j.*, COALESCE(n.candidates, 0) AS ci_candidates,
+       CASE WHEN n.candidates = 1 THEN n.name END AS ci_name,
+       CASE WHEN n.candidates = 1 THEN n.workflow_id END AS ci_workflow_id
+FROM job_usage j LEFT JOIN n ON n.job_id = j.job_id
+WHERE j.kind = 'ci';
+"""
+
 # Plan 0076 D1: the implementer-run pairs of a dispatch. Each `implementer-start`
 # is paired with the first `implementer-exit` after it and before the next start
 # (the initial run and every `-r<n>` fix round is one pair). A start with no exit
@@ -626,7 +713,31 @@ _SECRETISH = re.compile(
 )
 
 
+_GOVERNED = None
+
+
+def _governed_patterns():
+    """`fleet-leak-watch`'s FINDINGS + PARANOID_FINDINGS: the conf's `content`
+    rows, loaded the way `bin/orchestrator` `_transcript_patterns` loads them, so
+    one list governs every writer of transcript text (plan 0271 D2). Loaded once,
+    on first use; fleet-leak-watch's own loader never raises."""
+    global _GOVERNED
+    if _GOVERNED is None:
+        path = Path(__file__).resolve().parent / "fleet-leak-watch"
+        loader = importlib.machinery.SourceFileLoader("_leak_watch_for_collect", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _GOVERNED = list(mod.FINDINGS) + list(mod.PARANOID_FINDINGS)
+    return _GOVERNED
+
+
 def _redact(text: str) -> str:
+    """The governed conf shapes first, then `_SECRETISH`. The second pass is kept
+    because it catches shapes the conf does not (a bare 40-hex run is a Forgejo
+    PAT); nothing here narrows what was redacted before."""
+    for _name, rx in _governed_patterns():
+        text = rx.sub("[redacted]", text)
     return _SECRETISH.sub("[redacted]", text)
 
 
@@ -906,7 +1017,8 @@ def scan_run_log(path: Path):
     return rows, None
 
 
-def _sync_source(con, seen, key, path, scan_fn, delete_sql, insert_sql, counts):
+def _sync_source(con, seen, key, path, scan_fn, delete_sql, insert_sql, counts,
+                 delete_arg=None):
     """Shared re-ingest-on-change skeleton for the event and run-log sources.
 
     Mirrors the transcript loop in main(): unchanged (size, mtime) skips a
@@ -924,9 +1036,9 @@ def _sync_source(con, seen, key, path, scan_fn, delete_sql, insert_sql, counts):
         return
     try:
         rows, err = scan_fn(path)
-        con.execute(delete_sql, (path.name,))
         if err:
             raise RuntimeError(err)
+        con.execute(delete_sql, (path.name if delete_arg is None else delete_arg,))
         if rows:
             con.executemany(insert_sql, rows)
         con.execute(
@@ -948,6 +1060,105 @@ def _sync_source(con, seen, key, path, scan_fn, delete_sql, insert_sql, counts):
         except Exception:
             pass
         print(f"WARN: {key}: ingest failed (recorded, continuing)", file=sys.stderr)
+
+
+# Plan 0269 D4: the mirror of every host's fleet-usage files. `kind` picks the
+# table; the source is the path relative to the mirror root, host directory
+# included, which is also the ingest key.
+USAGE_FILE_RE = re.compile(r"^(jobs|hosts|pull)-(\d{8})\.jsonl\Z")
+
+
+def _usage_dir():
+    return FLEET_DIR / "usage"
+
+
+def _usage_source(path):
+    root = _usage_dir()
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return f"{path.parent.name}/{path.name}"
+
+
+def _usage_lines(path):
+    """Whole lines only: a final line with no newline is still being written."""
+    data = path.read_bytes()
+    data = data[:data.rfind(b"\n") + 1]
+    for raw in data.splitlines():
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            yield doc
+
+
+def _jdump(v):
+    return None if v is None else json.dumps(v, sort_keys=True)
+
+
+def scan_usage_file(path, kind):
+    """Rows of one mirror file. A line that lacks a field this reader needs is
+    skipped on its own, so one malformed line costs that line and never the rows
+    of the file's other lines."""
+    src = _usage_source(path)
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for d in _usage_lines(path):
+        try:
+            if kind == "jobs":
+                ident = d.get("identity") if isinstance(d.get("identity"), dict) else {}
+                rows.append((
+                    d["job_id"], d["host"], d["kind"], d["key"],
+                    ident.get("repository") or ident.get("repo") or "",
+                    json.dumps(ident, sort_keys=True), d.get("identity_note") or "",
+                    d["first_seen"], d["last_seen"], int(d["peak_rss_bytes"]),
+                    float(d["cpu_seconds"]), int(d["ticks"]), int(d["gaps"]),
+                    d.get("agent_version"), src, d["first_seen"], now))
+            elif kind == "hosts":
+                rows.append((
+                    d["host"], d["minute"], d.get("mem_used_bytes"), d.get("mem_free_bytes"),
+                    d.get("load1"), d.get("load5"), d.get("load15"), d.get("sims_booted"),
+                    d.get("colima_vm_rss_bytes"), _jdump(d.get("models")),
+                    d.get("gpu_mem_used_mb"), _jdump(d.get("probe_status")),
+                    src, d["minute"], now))
+            else:
+                rows.append((d["host"], d["cycle_at"], d["status"], d.get("detail") or "",
+                             src, d["cycle_at"], now))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows, None
+
+
+USAGE_TABLES = {
+    "jobs": ("job_usage", "?," * 16 + "?"),
+    "hosts": ("host_usage", "?," * 14 + "?"),
+    "pull": ("usage_pull", "?," * 6 + "?"),
+}
+
+
+def _sync_usage(con, seen):
+    """Take the usage mirror into job_usage, host_usage and usage_pull. Returns the
+    number of files that failed. Reuses _sync_source: an unchanged (size, mtime)
+    is skipped, a changed file is replaced whole under its own `source`, and
+    INSERT OR IGNORE drops a job_id the agent wrote twice."""
+    counts = {"ok": 0, "failed": 0}
+    root = _usage_dir()
+    if not root.is_dir():
+        return 0
+    paths = sorted(root.glob("*/*.jsonl")) + sorted(root.glob("pull-*.jsonl"))
+    for path in paths:
+        m = USAGE_FILE_RE.match(path.name)
+        if not m or (m.group(1) == "pull") != (path.parent == root):
+            continue
+        kind = m.group(1)
+        table, qs = USAGE_TABLES[kind]
+        src = _usage_source(path)
+        _sync_source(
+            con, seen, f"usage/{src}", path, lambda p, k=kind: scan_usage_file(p, k),
+            f"DELETE FROM {table} WHERE source=?",
+            f"INSERT OR IGNORE INTO {table} VALUES ({qs})", counts, delete_arg=src)
+    return counts["failed"]
 
 
 def _writer_transcripts_root():
@@ -1358,6 +1569,26 @@ def _reconstruct_subscription_setting(con, ledger_complete) -> int:
     return 0
 
 
+def _reconstruct_host_setting(con, ledger_complete) -> int:
+    """Plan 0286: replay host-scoped `fleet-setting-changed` events into an
+    absent or empty `host_setting`. Never raises; same shape as
+    `_reconstruct_subscription_setting`."""
+    try:
+        cfg = _load_config()
+        report = cfg.reconstruct_host_setting(con, ledger_complete=ledger_complete)
+        for line in cfg.describe_host_reconstruction(report):
+            print(line)
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        print("WARN: host_setting reconstruction failed (recorded, "
+              "continuing):\n" + traceback.format_exc()[-500:], file=sys.stderr)
+        return 1
+    return 0
+
+
 def _load_models():
     """bin/fleet-models, by path -- same loader idiom as _load_config above."""
     path = Path(__file__).resolve().parent / "fleet-models"
@@ -1407,6 +1638,17 @@ def _reconstruct_seat_access(con, ledger_complete) -> int:
     return 0
 
 
+def migrate_pull_request_sync(con):
+    """Plan 0278 D11: `CREATE TABLE IF NOT EXISTS` adds no column to a table
+    that already exists, so add `window_started_at` when it is missing. Additive
+    and idempotent, so SCHEMA_VERSION does not move (a bump rebuilds derived
+    tables; plan 0223 kept `pull_request*` out of that)."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(pull_request_sync)")}
+    if have and "window_started_at" not in have:
+        con.execute("ALTER TABLE pull_request_sync ADD COLUMN window_started_at TEXT")
+        con.commit()
+
+
 def _enable_wal(con):
     """Plan 0063 D3: WAL, set at every open by every writer, so a database
     restored in `delete` mode is corrected by the next sweep rather than by a
@@ -1445,9 +1687,11 @@ def main() -> int:
             con.execute(f"DROP TABLE IF EXISTS {t}")
         con.commit()
     con.executescript(SCHEMA)
+    migrate_pull_request_sync(con)
     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     con.executescript(DISPATCH_VIEW)
     con.executescript(CI_VIEW)
+    con.executescript(USAGE_VIEW)
     con.executescript(DISPATCH_SESSION_VIEW)
     con.executescript(DISPATCH_COST_VIEW)
 
@@ -1645,6 +1889,9 @@ def main() -> int:
     # subscription_setting.
     failed += _reconstruct_subscription_setting(con, ledger_complete=ev_counts["failed"] == 0)
 
+    # plan 0286: the host-scoped half, into host_setting.
+    failed += _reconstruct_host_setting(con, ledger_complete=ev_counts["failed"] == 0)
+
     # plan 0063 D2: the same for repo_model, into an ABSENT (or empty) table only;
     # a surviving table is compared and reported, never changed.
     failed += _reconstruct_repo_model(con, ledger_complete=ev_counts["failed"] == 0)
@@ -1658,6 +1905,9 @@ def main() -> int:
 
     # D-PULLS: the fifth source (plan 0223), after D-CI for the same reason.
     failed += _sync_pulls(con)
+
+    # Plan 0269: the usage mirror. Local files only, so it cannot hang a sweep.
+    failed += _sync_usage(con, seen)
 
     n_s, n_t, n_tool, n_ev, n_ph = (
         con.execute("SELECT COUNT(*) FROM session").fetchone()[0],

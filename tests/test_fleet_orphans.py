@@ -34,6 +34,16 @@ def _load(name, path):
     return mod
 
 
+@pytest.fixture(autouse=True)
+def _pages_conf(monkeypatch, tmp_path_factory):
+    """Plan 0283 classes `fleet-orphans` pages as digests, which are recorded
+    and not printed. These tests read the pager's own output to check its
+    dedupe, so they run under a table that pages."""
+    conf = tmp_path_factory.mktemp("pagesconf") / "pages.conf"
+    conf.write_text('class: page title: "fleet-orphans"\n')
+    monkeypatch.setenv("EUNOMIA_PAGES_CONF", str(conf))
+
+
 @pytest.fixture
 def om():
     return _load("fleet_orphans", BIN / "fleet-orphans")
@@ -2055,6 +2065,9 @@ class _FwForge:
         q = f"?ref={ref}" if ref else ""
         return self("GET", f"/repos/{repo}/contents/{path}{q}")
 
+    def get_branch(self, repo, name):
+        return self("GET", f"/repos/{repo}/branches/{urllib.parse.quote(name, safe='')}")
+
     def list_pulls(self, repo, state="all", page=1, limit=50, sort=None):
         q = f"state={state}&limit={limit}&page={page}"
         if sort:
@@ -2090,14 +2103,26 @@ def _fw_issue_shape(pr):
 
 
 def _fw_api(plan_text=FW_PLAN, plans=("0009-thing.md",), pulls=None,
-           comments=None, branch_status=200):
+           comments=None, branch_status=200, branches=None):
     """A minimal Forgejo double for `bin/fleet-watch`.
 
-    `branch_status` is what a `get_contents` read at `ref=<the candidate
-    branch>` answers — 200 (branch present on origin), 404 (absent), or
-    anything else to model an inconclusive/unreadable forge read. A read at
-    `ref=main` always succeeds, matching `_plan_by_id`'s own expectation."""
+    `branch_status` is what a `get_branch` read of the candidate branch
+    answers — 200 (branch present on origin), 404 (absent), or anything else
+    to model an inconclusive/unreadable forge read. `branches`, when given,
+    names the only branches that answer `branch_status`; any other is a 404
+    (eunomia#619: the read is by branch name, never the plan file at a ref).
+    Every name asked for is recorded in `asked_branches` on the returned
+    double. A contents read at `ref=main` always succeeds, matching
+    `_plan_by_id`'s own expectation."""
+    asked = []
+
     def _api(method, path, body=None, token=None):
+        if "/branches/" in path:
+            name = urllib.parse.unquote(path.split("/branches/", 1)[1])
+            asked.append(name)
+            if branches is not None and name not in branches:
+                return 404, None
+            return branch_status, ({"name": name} if branch_status == 200 else None)
         if path.endswith("/contents/plans?ref=main"):
             return 200, _fw_contents_list(plans)
         if "/contents/plans/" in path:
@@ -2116,7 +2141,9 @@ def _fw_api(plan_text=FW_PLAN, plans=("0009-thing.md",), pulls=None,
         if "/issues/" in path and "/comments" in path:
             return 200, list(comments or [])
         return 404, None
-    return _FwForge(_api)
+    api = _FwForge(_api)
+    api.asked_branches = asked
+    return api
 
 
 def _wire_fw(mod, api):
@@ -2215,6 +2242,20 @@ def _fresh_respawn_comments():
              "created_at": "2030-01-01T00:00:00Z"}]
 
 
+def test_branch_on_origin_reads_the_branch_by_name_not_the_plan_file(tmp_path):
+    """eunomia#619: a plan renumbered on `main` (its file is not on the
+    branch under the same name) whose branch exists still reads True, and the
+    forge is asked for exactly the branch named; any other name is a 404."""
+    mod = _load_fw(tmp_path / "fleet")
+    api = _fw_api(plans=("0099-renumbered.md",), branches={"feat/0009-thing"})
+    _wire_fw(mod, api)
+    path = "plans/0009-thing.md"          # no longer on main
+    assert mod._branch_on_origin("operator/sniff", path, "feat/0009-thing", "t") is True
+    assert mod._branch_on_origin("operator/sniff", path, "feat/other", "t") is False
+    assert api.asked_branches == ["feat/0009-thing", "feat/other"]
+    assert not any("/contents/" in p for p in api.paths)
+
+
 def test_orphan_sweep_resumes_when_the_open_marked_prs_branch_is_on_origin(
         tmp_path):
     """DoD 2: a fresh owner `respawn`, a dead lease, and a marked PR stubbed
@@ -2287,8 +2328,7 @@ def test_orphan_sweep_never_spawns_when_the_branch_read_is_unreadable(
     # "Nothing spawned" also holds when `cycle()` bails before the sweep (a
     # failed broker pre-flight, say), so prove the sweep reached the branch
     # read and got the 500 it is meant to refuse to guess on.
-    assert any("/contents/plans/" in p and "ref=" in p and "ref=main" not in p
-               for p in api.paths), api.paths
+    assert any("/branches/" in p for p in api.paths), api.paths
 
 
 def test_primary_dispatch_never_passes_resume_true(tmp_path):
@@ -2299,7 +2339,7 @@ def test_primary_dispatch_never_passes_resume_true(tmp_path):
     mod = _load_fw(fd, FLEET_WATCH_REPOS="operator/sniff")
     orch, _log = _fw_stub_orchestrator(tmp_path)
     os.environ["FLEET_ORCHESTRATOR"] = orch
-    _wire_fw(mod, _fw_api(pulls=[]))
+    _wire_fw(mod, _fw_api(pulls=[], branch_status=404))   # no branch on origin
     calls = []
 
     def fake_spawn(repo, path, fm, dry_run=False, resume=False):

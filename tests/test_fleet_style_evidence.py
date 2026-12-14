@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -184,6 +185,15 @@ class World:
         monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(self.fleet))
         monkeypatch.setenv("EUNOMIA_SESSION", "evidence-test")
         monkeypatch.setenv("FLEET_SIMCTL", str(simctl))
+        # plan 0257: `fleet-sim boot` takes its limit from config/hosts.conf and
+        # refuses a host with no row. The shipped file lists the pool, not
+        # whichever machine runs this suite (CI runs it on cihost), so the
+        # tests supply their own row for the local host. Until 0257 is built
+        # nothing reads this variable.
+        hosts = tmp / "hosts.conf"
+        hosts.write_text(
+            f"host: {socket.gethostname().split('.')[0].lower()} sims=3\n")
+        monkeypatch.setenv("FLEET_HOSTS_CONF", str(hosts))
         monkeypatch.setenv("FLEET_FORGEJO_URL", f"http://127.0.0.1:{self.server.server_port}")
         monkeypatch.setenv("FLEET_AUTHOR_TOKEN_CMD", "echo tok")
         monkeypatch.setenv("STUB_SIM_STATE", str(self.simstate))

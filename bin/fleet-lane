@@ -198,7 +198,8 @@ CREATE TABLE IF NOT EXISTS lane_run (
   rc             INTEGER,
   usage_json     TEXT,
   detail         TEXT,
-  pr             INTEGER
+  pr             INTEGER,
+  second_turn    INTEGER                 -- plan 0277: 1 a second turn was sent, 0 none, NULL not recorded
 );
 CREATE INDEX IF NOT EXISTS lane_run_runner_started ON lane_run(runner, started_at);
 """
@@ -214,11 +215,32 @@ def _migrate(con):
     `requested_model` for it from this host's CURRENT registry pin, which may
     have moved since that row was written (Boundaries: no inference from the
     current seat)."""
-    have = {r[1] for r in con.execute("PRAGMA table_info(lane_run)")}
-    for col in ("requested_model", "model_source"):
-        if col not in have:
-            con.execute(f"ALTER TABLE lane_run ADD COLUMN {col} TEXT")
-    con.commit()
+    # Plan 0277 D4: the `table_info` read and every ALTER run in one
+    # BEGIN IMMEDIATE (the connection is `isolation_level=None`, so the
+    # transaction is explicit), so a second lane connecting to the same
+    # pre-upgrade database waits on the write lock and then sees the columns.
+    # `duplicate column name` is the backstop: re-read, carry on if the column
+    # is there now; any other failure raises.
+    def _have():
+        return {r[1] for r in con.execute("PRAGMA table_info(lane_run)")}
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        have = _have()
+        for col, typ in (("requested_model", "TEXT"), ("model_source", "TEXT"),
+                         ("second_turn", "INTEGER")):
+            if col in have:
+                continue
+            try:
+                con.execute(f"ALTER TABLE lane_run ADD COLUMN {col} {typ}")
+            except sqlite3.OperationalError as e:
+                if "duplicate column name" in str(e) and col in _have():
+                    continue
+                raise
+        con.execute("COMMIT")
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
 
 
 # The one directory a lane result may write under (Boundaries: "a repo with
@@ -338,8 +360,13 @@ def _leased_paths(plan_text):
     return out
 
 
-_DELIV_HEAD_RE = re.compile(r"^#{3,6}[ \t]+D(\d+)\.[ \t]*(.*)$")
-_DELIV_LEAD_RE = re.compile(r"^(?:[-*][ \t]+)?\*\*D(\d+):\*\*[ \t]*(.*)$")
+# Plan 0278 D6: the forms plans use. `### D<n>.`, `### D<n> —`, `### D<n> text`,
+# `**D<n>.`, `**D<n> —`, `**D<n>:**`, `**D<n>:`, each optionally a list item.
+# A suffixed id (`D2b`) is kept as written, never folded into `D2`.
+_DELIV_HEAD_RE = re.compile(
+    r"^(?:[-*][ \t]+)?#{3,6}[ \t]+D(\d+[a-z]*)(?![A-Za-z0-9])[ \t]*[.:\u2014\u2013-]*[ \t]*(.*)$")
+_DELIV_LEAD_RE = re.compile(
+    r"^(?:[-*][ \t]+)?\*\*D(\d+[a-z]*)(?![A-Za-z0-9])[ \t]*[.:\u2014\u2013-]*[ \t]*(?:\*\*)?[ \t]*(.*)$")
 _DOD_ITEM_RE = re.compile(r"^(\d+)\.[ \t]+(.*)$")
 
 
@@ -1104,7 +1131,8 @@ def strict_schema(schema):
 def validate_schema(doc, schema, path="$"):
     """A minimal, recursive subset of JSON Schema draft-07: `type`,
     `required`, `properties`, `items`, `additionalProperties` (boolean only),
-    `enum` and `pattern` (strings only; `re.search`, so anchor it).
+    `enum`, `maxItems`, `maxLength` and `pattern` (strings only; `re.search`,
+    so anchor it).
     Not a general engine — this program has exactly one schema to check a
     vendor's result against, and a hand-rolled validator sized to that shape
     is less surface than a dependency this repository does not otherwise
@@ -1118,6 +1146,8 @@ def validate_schema(doc, schema, path="$"):
     if "enum" in schema and not any(doc == e and type(doc) is type(e)
                                     for e in schema["enum"]):
         errors.append(f"{path}: {doc!r} is not one of {schema['enum']!r}")
+    if "maxLength" in schema and isinstance(doc, str) and len(doc) > schema["maxLength"]:
+        errors.append(f"{path}: {len(doc)} characters, more than maxLength {schema['maxLength']}")
     if "pattern" in schema and isinstance(doc, str) and not re.search(schema["pattern"], doc):
         errors.append(f"{path}: {doc!r} does not match {schema['pattern']!r}")
     if isinstance(doc, dict):
@@ -1133,6 +1163,8 @@ def validate_schema(doc, schema, path="$"):
             if key in doc:
                 errors.extend(validate_schema(doc[key], sub, f"{path}.{key}"))
     elif isinstance(doc, list):
+        if "maxItems" in schema and len(doc) > schema["maxItems"]:
+            errors.append(f"{path}: {len(doc)} items, more than maxItems {schema['maxItems']}")
         items = schema.get("items")
         if items is not None:
             for i, item in enumerate(doc):
@@ -1376,13 +1408,14 @@ class LaneRecord:
             "INSERT INTO lane_run (run_id, repo, plan, runner, family, model, "
             "requested_model, model_source, sha, "
             "prompt_sha256, prompt_bytes, started_at, ended_at, spawned, outcome, "
-            "rc, usage_json, detail, pr) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "rc, usage_json, detail, pr, second_turn) VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (self.run_id, f["repo"], f["plan"], f["runner"], f.get("family"),
              f.get("model"), f.get("requested_model"), f.get("model_source"),
              f.get("sha"), f.get("prompt_sha256"),
              f.get("prompt_bytes"), _utc_now(), _utc_now() if ended else None,
              spawned, outcome, f.get("rc"), f.get("usage_json"),
-             self._detail(detail), f.get("pr")))
+             self._detail(detail), f.get("pr"), 1 if f.get("second_turn") else 0))
         self.has_row = True
         self.final = ended
         if ended and self.outcome is None:
@@ -1452,12 +1485,12 @@ class LaneRecord:
                         "UPDATE lane_run SET outcome=?, ended_at=?, rc=?, model=?, "
                         "requested_model=?, model_source=?, "
                         "usage_json=?, detail=?, pr=?, sha=?, prompt_sha256=?, "
-                        "prompt_bytes=? WHERE run_id=?",
+                        "prompt_bytes=?, second_turn=? WHERE run_id=?",
                         (outcome, _utc_now(), f.get("rc"), f.get("model"),
                          f.get("requested_model"), f.get("model_source"),
                          f.get("usage_json"), self._detail(detail), f.get("pr"),
                          f.get("sha"), f.get("prompt_sha256"), f.get("prompt_bytes"),
-                         self.run_id))
+                         1 if f.get("second_turn") else 0, self.run_id))
                     self.final = True
                 else:
                     self._insert(con, outcome, 0, detail, ended=True)
@@ -1874,6 +1907,21 @@ def _admits(config, branch):
     return True
 
 
+# Events that pass gate 7 without a look at their configuration (plan 0274 D1).
+# The rule: an event is here only if it cannot fire on the lane's branch push,
+# on the lane's pull request, or on activity on that pull request (review,
+# comment, synchronise). `create` is not here: the lane's push of a new branch
+# fires it, and it takes no branch filter. `issue_comment` and
+# `pull_request_review*` are not here either: they fire on the lane's own pull
+# request, and a workflow can check out that pull request's head. This is a
+# closed list of safe names, not a list of unsafe ones: an event nobody listed
+# refuses, because the gate keeps unread vendor code off the runner.
+LANE_SAFE_EVENTS = frozenset({
+    "schedule", "workflow_dispatch", "release", "delete", "fork", "issues",
+    "label", "milestone", "registry_package", "watch",
+})
+
+
 def workflow_runs_lane(text, branch):
     """The trigger that would run the lane, or None. Raises _Unsupported."""
     triggers = workflow_triggers(text)
@@ -1882,44 +1930,64 @@ def workflow_runs_lane(text, branch):
     for name in ("pull_request", "pull_request_target"):
         if name in triggers and _admits(triggers[name], "main"):
             return f"{name} to main"
+    for name in triggers:
+        if name not in LANE_SAFE_EVENTS and name not in (
+                "push", "pull_request", "pull_request_target"):
+            return f"event {name}, which this gate cannot rule out"
     return None
 
 
-WORKFLOW_DIRS = (".forgejo/workflows", ".github/workflows")
+# Forgejo (version 15.0.2, as the forge reported on 2026-12-06) reads the first of
+# these directories that exists and ignores the rest.
+WORKFLOW_DIRS = (".forgejo/workflows", ".gitea/workflows", ".github/workflows")
 
 
-def check_target_ci(repo, plan_id, runner_name):
-    """Gate 7: no workflow the target has on `main` would run the lane."""
-    store = lane_store_path(repo)
-    ref = "refs/remotes/origin/main"
-    branch = f"agent/tests/{plan_id}/{runner_name}"
+def _evaluate_target_ci(git_dir, ref, branch, where):
+    """Gate 7's evaluator: the workflows in `ref` of `git_dir` that would run
+    `branch`. Raises Stop on the first that would, or cannot be read."""
     files = []
     for d in WORKFLOW_DIRS:
-        r = _git(["ls-tree", "-r", "--name-only", ref, "--", d + "/"], store)
+        r = _git(["ls-tree", "-r", "--name-only", ref, "--", d + "/"], git_dir)
         if r.returncode != 0:
-            raise Stop(f"could not list {d} on main to check the target's CI: "
+            raise Stop(f"{where}could not list {d} to check the target's CI: "
                        f"{r.stderr.strip()[:200]}")
         names = [n for n in r.stdout.split("\n") if n]
         if names:
             files = [n for n in names if n.endswith((".yml", ".yaml"))]
             break
     for path in sorted(files):
-        r = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=str(store),
+        r = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=str(git_dir),
                            capture_output=True, timeout=120)
         if r.returncode != 0:
-            raise Stop(f"{path} could not be read to check the target's CI "
+            raise Stop(f"{where}{path} could not be read to check the target's CI "
                        f"({r.stderr.decode('utf-8', 'replace').strip()[:100]}) — refusing")
         try:
             hit = workflow_runs_lane(r.stdout.decode("utf-8"), branch)
         except UnicodeDecodeError:
-            raise Stop(f"{path} is not UTF-8 text — refusing, because a workflow "
+            raise Stop(f"{where}{path} is not UTF-8 text — refusing, because a workflow "
                        "this gate cannot read might run the lane")
         except _Unsupported as e:
-            raise Stop(f"{path} could not be evaluated ({e}) — refusing, "
+            raise Stop(f"{where}{path} could not be evaluated ({e}) — refusing, "
                        "because a workflow this gate cannot read might run the lane")
         if hit:
-            raise Stop(f"{path} runs on {hit}")
+            raise Stop(f"{where}{path} runs on {hit}")
     return files
+
+
+def check_target_ci(repo, plan_id, runner_name):
+    """Gate 7: no workflow the target has on `main` would run the lane."""
+    return _evaluate_target_ci(lane_store_path(repo), "refs/remotes/origin/main",
+                               f"agent/tests/{plan_id}/{runner_name}", "")
+
+
+def check_landing_ci(land_wt, plan_id, runner_name):
+    """Gate 7 again on the tree the branch is cut from (plan 0274 D3): `main`
+    may have moved since the first check, during the vendor run."""
+    try:
+        return _evaluate_target_ci(land_wt, "HEAD",
+                                   f"agent/tests/{plan_id}/{runner_name}", "at landing: ")
+    except Stop as e:
+        raise Stop(str(e), outcome="refused") from None
 
 
 # ------------------------------------------------------------------- bundle
@@ -2192,6 +2260,7 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
     land_key = f"lane-land-{_slug(plan_id)}-{_slug(runner_name)}"
     read_wt = None
     land_wt = None
+    cwd_made = None
     cfg = _config_module()
     registry_entry = orch_mod.RUNNERS.get(runner_name)
     rec = LaneRecord(repo, plan_id, runner_name,
@@ -2261,18 +2330,27 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
             raise Stop(f"schema {schema_file} unreadable ({e.__class__.__name__}: {e})")
 
         adapter = adapters[runner_name]
-        cwd = lane_dir / "cwd"
-        if cwd.exists():
-            shutil.rmtree(cwd, ignore_errors=True)
-        if adapter.get("scratch_cwd"):
-            # An empty directory under the system temp root, not under the
-            # work root: the CLI loads project instructions from every
-            # ancestor of its working directory, and a lane started under
-            # ~/dev/<repo> would carry that repository's instructions — and
-            # its paths — into a model that must see only the bundle.
-            cwd = Path(tempfile.mkdtemp(prefix="fleet-lane-")).resolve()
-        else:
-            cwd.mkdir(parents=True)
+        # Plan 0277 D3: the vendor's output is kept outside the fleet tree
+        # (SPEC Principle 6). `transcript_dir()` raises for a directory inside
+        # it, so this refuses, before anything is spawned, and never falls
+        # back to the lane directory.
+        kept_dir = orch_mod.transcript_dir()
+        kept_path = kept_dir / (f"lane-{_slug(plan_id)}-{_slug(runner_name)}-"
+                                f"{_slug(rec.run_id)}.txt")
+        # An empty directory under the system temp root, not under the work
+        # root: the CLI loads project instructions from every ancestor of its
+        # working directory, and a lane started under ~/dev/<repo> would carry
+        # that repository's instructions — and its paths — into a model that
+        # must see only the bundle. Every adapter gets one (plan 0277 D3), so
+        # nothing the vendor writes there lands in the fleet tree either.
+        cwd = Path(tempfile.mkdtemp(prefix="fleet-lane-")).resolve()
+        cwd_made = cwd
+        for fleet_tree in (lib.fleet_dir().expanduser().resolve(),
+                           (Path.home() / "dev" / ".fleet").resolve()):
+            if cwd == fleet_tree or fleet_tree in cwd.parents:
+                raise Stop(f"the scratch directory {cwd} is inside the fleet tree "
+                           f"{fleet_tree} (TMPDIR?) — SPEC Principle 6 forbids "
+                           "vendor output there; refusing to spawn")
         schema_dest = cwd / "schema.json"
         if adapter.get("schema_in_cwd") or not adapter.get("scratch_cwd"):
             # The Claude adapter is handed nothing but its prompt: the schema
@@ -2370,10 +2448,18 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
         if adapter.get("second_turn"):
             (lane_dir / "stdin.bin").write_bytes(stdin_bytes + b"".join(sent))
             log.note("second-turn", sent=bool(sent))
+        # Plan 0277 D4: recorded for every run that reaches here, beside the
+        # hash, which covers the first prompt only.
+        rec.set(second_turn=1 if sent else 0)
         if login:
             log.note("login-file", changed=_mtime(login) != login_before)
         clean_stdout, shapes = orch_mod.redact_transcript(stdout_text)
-        (lane_dir / "stdout.redacted.txt").write_text(clean_stdout)
+        kept_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(kept_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(clean_stdout)
+        os.chmod(str(kept_path), 0o600)
+        log.note("stdout-kept", path=str(kept_path))
         log.note("spawn-exit", rc=rc, timed_out=timed_out,
                  shapes=",".join(shapes) or "-")
         rec.set(rc=rc)
@@ -2405,9 +2491,8 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
             if quota_msg is not None:
                 raise Stop(quota_msg, outcome="quota")
             if rc != 0 or adapter.get("is_error", lambda t: False)(stdout_text):
-                tail = clean_stdout.strip()[-200:]
-                raise Stop(f"the vendor stopped on an error (exit {rc}): {tail}",
-                           outcome="vendor-error")
+                raise Stop(f"the vendor stopped on an error (exit {rc}); "
+                           f"output kept at {kept_path}", outcome="vendor-error")
             why = adapter.get("no_document", lambda t: None)(stdout_text)
             raise Stop(why or "the vendor's result did not parse into a document",
                        outcome="bad-result")
@@ -2431,6 +2516,7 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
 
         branch = f"agent/tests/{plan_id}/{runner_name}"
         land_wt = lib.add_worktree(repo, land_key, "origin/main", refspecs=["main"])
+        check_landing_ci(land_wt, plan_id, runner_name)
         existing_paths = {
             p.relative_to(land_wt).as_posix()
             for p in (land_wt / CONFINE_ROOT).rglob("*") if p.is_file()
@@ -2528,6 +2614,11 @@ def run(repo, plan_id, sha, runner_name, schema_path=None, dry_run=False,
             remove_lane_reader(repo, read_key)
         if land_wt is not None:
             lib.remove_worktree(repo, land_key)
+        if cwd_made is not None:
+            shutil.rmtree(cwd_made, ignore_errors=True)
+            if cwd_made.exists():
+                log.note("cwd-not-removed", path=str(cwd_made))
+                orch_mod.warn(f"fleet-lane: scratch directory {cwd_made} was not removed")
         log.close()
 
 

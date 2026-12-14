@@ -30,8 +30,10 @@ builds against. Design rationale lives in the coordination-plane note (docsite:
    `mechanical` mode may release one whose class shows no work began, at most
    `retry_limit` times per plan, recording each as `plan-requeued` (ADR-0012).
    The third is a **review** stopped by a usage limit: `bin/mopsus` may retry it at the
-   same head, one at a time, at most `review_retry_limit` times, recording each as
-   `review-requeued` before it acts. For a plan it writes a resume request that
+   same head, one slot per vendor account in use, up to that account's `review_slots`,
+   at most `review_retry_limit` times, recording each as `review-requeued` before it
+   acts. A spend takes one slot in the pool of each account its seats may spend, and a
+   seat whose account cannot be told takes a slot in every pool (ADR-0038). For a plan it writes a resume request that
    `fleet-watch` consumes once, never the event itself (ADR-0016). Once the stopped
    model's gate has reopened and neither the `session` nor the `weekly` gate is closed,
    it drains those stops at most `review_drain_concurrency` at a time and once per head,
@@ -192,7 +194,7 @@ Event types (v0.2 closed set — additions require a SPEC PR):
 `lane-dispatched` `lane-skipped` `lane-ended` `credits-window-opened`
 `credits-window-closed` `credits-spent` `credits-cap-reached`
 `credits-reservation-expired` `credits-refused` `credits-grant-given`
-`credits-grant-revoked` `credits-job-spent`.
+`credits-grant-revoked` `credits-job-spent` `auto-resolved`.
 
 `actor` is normally the acting session's id, but `session-killed` (plan 0014,
 `fleet-pkill --session`) is emitted by a verb that kills someone ELSE's
@@ -228,9 +230,17 @@ signalled), `killer`, and `killer-basis`.
 
 The plan watcher also produces `plan-blocked` (plan 0039): a `ready` plan it
 declined to dispatch because a `depends_on` entry (`docs/plan-dependencies.md`)
-is not yet met — `detail` carries `plan`, `dependency`, `form`
-(`plan`/`path`/`external`) and `reason` (`unmet`/`abandoned`/`external`/
-`dangling`). Emitted **on transition only** — the first cycle a plan is
+is not yet met, or that an in-flight plan or an auto-hold stops — `detail`
+carries `plan`, `dependency`, `form`, `reason`, a human-readable `detail`, and
+`pr` when the block names one. `form` is one of `plan`, `path`, `external`,
+`owner`, `pin` (the `depends_on` forms), `overlap` (a lease overlap, plan 0171),
+`built` or `rejected` (a closed or merged marked PR reported stuck, plan 0211),
+or `auto-hold`. `reason` is one of `unmet`, `abandoned`, `dangling`,
+`unreadable`, `orphan`, `refused`, `not a slug`, `store unreadable`,
+`unattested`, `no pin`, `pin unreadable`, `not on pin`, `overlap`, `partial`,
+`built-not-done`, `closed-unmerged` or `auto-hold`
+(`bin/fleet-watch` `_plan_dependency_entry`, `_owner_check`, `_pin_path_check`,
+`_attestation_check`, `_plan_overlap_block`, `_stuck_form`). Emitted **on transition only** — the first cycle a plan is
 blocked, or when the reason changes — never once per cycle, the same
 discipline `pin-drift` already follows. There is no `plan-unblocked`: a plan
 that clears its block already produces `plan-dispatched`, which is the exit.
@@ -239,8 +249,9 @@ The per-feature orchestrator produces `plan-question` (plan 0161, ADR-0027): an
 implementer ended its session on a structured question because the plan, its
 ADRs and its flow spec do not decide something the work depends on. `detail`
 carries `plan`, `question_id` (`q-<lease id>-<n>`), `section`, `question`,
-`blocking`, and `where` (`{"pr": n}` or `{"issue": n}`, the thread the question
-was posted on). It is **not** a failure: no `plan-failed` and no page follow,
+`why`, `blocking`, `options`, and `where` (`{"pr": n}` or `{"issue": n}`, the
+thread the question was posted on; `bin/orchestrator`, the `emit("plan-question"`
+site). It is **not** a failure: no `plan-failed` and no page follow,
 and the lease is held until an answer resumes the run.
 
 `bin/fleet-watch` produces `question-answered` (plan 0162, ADR-0027 §3): a comment
@@ -314,6 +325,15 @@ absent or empty `repo_setting`, treating `new: null` as a delete. The durable
 tables `repo_setting` and `repo_setting_change` are never rebuilt from each
 other — the ledger is the copy that survives losing `fleet.db`.
 
+A host-scoped key (plan 0286, ADR-0035; the four kinds `xcode`, `ci`, `ci-linux`,
+`sims`) rides the same event with `host` in the `detail`, so `detail` is `key`,
+`host`, `old`, `new`, with integer `old` and `new`, and `new` is `null` when the
+owner `unset`s the key back to its `config/hosts.conf` value. An event carrying
+`host` is never a `fleet_setting` change: `reconstruct_fleet_setting` skips it,
+and `reconstruct_host_setting` (`bin/fleet-config`) replays it, in order, into an
+absent or empty `host_setting`, treating `new: null` as a delete. `actor` names
+who set the limit (`docs/host-limits.md`).
+
 `bin/mopsus` in `mechanical` mode (plan 0078, ADR-0012) produces `plan-requeued`
 each time it releases a failed dispatch lease so the watcher can dispatch the
 plan again. `actor` is `mopsus`, `repo` is set, `lease` is the released lease.
@@ -345,6 +365,23 @@ review of #N` issues a repo's approvals defer findings into. `actor` is
 `followup-closed` is one per issue closed on the owner's `close` verb; `detail`
 carries `issue` and `verb_author` (the numeric uid). Neither event carries item
 text, model prose or a credential.
+
+`bin/fleet-models` (plans 0237, 0264) produces `auto-resolved` each time a
+`resolve_auto(launch=True)` call resolves an `auto-<tier>` seat to one concrete
+runner — the implementer launch (`bin/orchestrator`) and `fleet-models
+reviewers … --launch` (talos's dispatcher) are the only two callers. `actor` is
+whatever identity the caller resolves (`cli:<user>` from a terminal; the
+calling process's own identity under `fleet-watch`, `bin/orchestrator` or
+`mopsus`); `repo` is the seat's own repo (or `default`); `lease` is null. A read
+(`resolve_auto(launch=False)`, every `fleet-watch` cycle and every plain
+`reviewers` call) emits nothing — only a launch resolves and records. `detail`
+carries exactly `position`, `ordinal`, `tier`, `preferred` (the stored value's
+`:runner` suffix, or null), `runner` (the one picked), `model`, `next_reset` and
+`skipped` (`{runner: reason}` for every tier member not picked). **Runner and
+model names, positions, ordinals and reset times only. Never a credential.** A
+failed append is logged to stderr and never stops the launch, which still
+returns the concrete runner: a lost ledger record is not a reason to hold work
+that has already resolved.
 Consumers: `fleet-events` (tail/filter CLI), sessions (read the tail before touching shared
 state), the atlas Fleet page (read-only). Rotated files are the audit archive.
 
@@ -675,3 +712,30 @@ never a fact (Principle 3) — a verified delivery sets the dirty flag; the reco
 causes re-reads `main` from the forge itself, never from the webhook body. No event type
 or lease type changes; `service` already covers a second resident process's own lease the
 same way it covers `fleet-watch`'s.
+
+### 2026-12-06 — the second resident process loads what was merged
+
+Plan 0282. The 2026-09-11 revision let `fleet-watch`, as the holder of its own `service`
+lease, end its loop once the worktree its code was loaded from had moved to a clean
+commit on a reviewed trunk with nothing it launched still running. `fleet-depsd` has held
+its own `service` lease (`<host>:fleet-depsd`) since the 2026-11-08 revision, and loads
+`fleet-watch`, `fleet-plan-review`, `fleet-followups` and `fleetlib` from the same pin, so
+it served merged-over code until a person restarted it. It may now do what the watcher
+may, under the same conditions: its own worktree moved to a clean commit on a reviewed
+trunk (decided by `fleet-watch`'s own check, not a second definition), and nothing it
+launched still running — no child process and neither worker thread mid-pass. It ends
+through its existing shutdown path, releasing the lease as a signal would.
+
+Its exit is non-zero (75), because its unit relaunches only on failure
+(`KeepAlive {SuccessfulExit: false}`); exit 0 keeps meaning a signal stop that stays
+stopped. This is the same permission applied to a second holder, not a new exception to
+Principle 4. No route, screen, event type, table or lease changes.
+
+### 2026-12-08 — a review takes a slot in each vendor account's pool
+
+ADR-0038, plans 0324 and 0320. The one review-retry slot becomes one pool per vendor
+account (`claude`, `codex`, `gemini`, `muse` today), each sized by the `fleet-config`
+key `review_slots`, at least 1. Principle 4's third exception no longer reads "one at a
+time", and the ADR-0028 entry's wording is superseded by this one. The gates still
+decide, and a free slot is never permission to spend. The drain stays outside the pools.
+No route, screen, event type, table or lease changes.

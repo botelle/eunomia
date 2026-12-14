@@ -472,7 +472,7 @@ def test_a_credential_is_rejected_in_a_fix_round(scenario):
                   [WORK, backend_error(401, "Failed to authenticate: OAuth session expired")])
     r = stop(name, sc.run(),
              reason=r"^implementer credential rejected: Failed to authenticate: OAuth "
-                    r"session expired \(fix round 1\)$")
+                    r"session expired \(fix round 1\) — after work began$")
     assert (r.rounds, r.impl_runs) == (1, 2)
     waits_for_the_owner(name, sc, gate="credential")
     orphan(sc)

@@ -9,8 +9,9 @@ interval, ntfy on first sight of each finding.
 
 Contract (plan 0006 §3):
   * Incremental: per-file byte offset in a state file; re-scan only growth.
-  * Idempotent: dedupe by (file, finding-hash) so one leak pages ONCE. The
-    dedupe ledger is content-derived, so losing state re-scans without re-paging.
+  * Idempotent: dedupe by the VALUE's hash (plan 0285), not by file or rule, so
+    one credential pages ONCE however many transcripts and rules turn it up. The
+    dedupe ledger is content-derived: losing `alerted` pages each value once more.
   * Never quotes a transcript into the alert, the log, or the state — offsets and
     hashes only (Principle 6 on every byte it writes).
 
@@ -28,6 +29,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -225,7 +228,7 @@ def _load_state():
     try:
         return json.loads(_state_path().read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"offsets": {}, "alerted": []}
+        return {"offsets": {}, "alerted": [], "lines": {}}
 
 
 def _save_state(state):
@@ -236,11 +239,50 @@ def _save_state(state):
     os.replace(tmp, p)
 
 
-def _finding_key(rel, finding, matched):
-    # content-derived so it survives state loss without re-paging; the matched
-    # text is HASHED, never stored in the clear.
-    h = hashlib.sha256(matched.encode("utf-8", "replace")).hexdigest()[:16]
-    return f"{rel}:{finding}:{h}"
+def _finding_key(rel, finding, value):
+    # The alert key is the VALUE's hash alone (plan 0285): not the transcript and
+    # not the rule, so a fixture read by many sessions, or matched by two rules,
+    # pages once. Content-derived, so losing `alerted` pages each value once
+    # more, never a flood; the value is HASHED, never stored in the clear.
+    # `private-key` keeps its old per-transcript key until plan 0297: its match
+    # is only the header, identical for every key, so keying on it would page
+    # for the first private key and never again.
+    h = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
+    if finding == "private-key":
+        return f"{rel}:{finding}:{h}"
+    return f"v:{h}"
+
+
+_QUOTED_TAIL = re.compile(r"\.[A-Za-z0-9_-]+")
+
+
+def _strip_assignment(text):
+    """The credential after a `key:`/`key=` cue: leading space, one trailing
+    `,` or `;`, then one pair of surrounding quotes removed."""
+    text = text.lstrip()
+    if text[-1:] in (",", ";"):
+        text = text[:-1]
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    return text
+
+
+def _value_of(finding, blob, m):
+    """The text whose hash identifies a match (plan 0285 D1): the credential,
+    not the wrapper a context rule matched around it."""
+    g = m.group(0)
+    if finding in ("forgejo-pat", "forgejo-pat-context"):
+        return g[-40:]
+    if finding == "angelia-token":
+        if g.startswith('"'):
+            return g[-44:-1]
+        return _strip_assignment(re.split(r"[:=]", g, 1)[1])
+    if finding == "assignment":
+        return _strip_assignment(re.split(r"[:=]", g, 1)[1])
+    if finding == "jwt-or-tunnel":
+        t = _QUOTED_TAIL.match(blob, m.end())
+        return g + t.group(0) if t else g
+    return g
 
 
 def _record_page(title, body, delivered, detail=""):
@@ -265,7 +307,113 @@ def _record_page(title, body, delivered, detail=""):
         pass
 
 
-def _alert(rel, lineno, finding):
+_LOCAL = threading.local()   # per-thread: _alert_ntfy's "skip angelia" switch
+
+
+def _send_angelia(title, msg):
+    """(delivered, detail) from bin/orchestrator's own `send_angelia`, loaded
+    lazily for the reason `_record_page` gives. Never raises: an orchestrator
+    that will not load is an angelia that did not deliver, and the ntfy
+    fallback still runs."""
+    if getattr(_LOCAL, "ntfy_only", False):
+        return False, "skipped, ntfy only"
+    try:
+        loader = importlib.machinery.SourceFileLoader("orchestrator", str(BIN / "orchestrator"))
+        orch = importlib.util.module_from_spec(importlib.util.spec_from_loader("orchestrator", loader))
+        loader.exec_module(orch)
+        return orch.send_angelia(title, msg)
+    except Exception as e:                                # noqa: BLE001
+        return False, e.__class__.__name__
+
+
+# Most a run waits at its end for a re-send still in flight. A send's own
+# timeouts do not bound it (urlopen's timeout is per socket operation and DNS
+# has none), so this wait is a cap, not a guarantee: a send that is still
+# running when it ends is abandoned and may page the same value once more next
+# run. SEND_WORST is one angelia send's own worst case (60 s token command +
+# 10 s + 5 s, rounded up) measured from when the run began re-sending, so a
+# slow but working channel is waited for rather than abandoned every run; it
+# stays under the 120 s launchd StartInterval.
+SEND_WORST = 80.0
+RETRY_BUDGET = 15.0     # seconds of a run that may go to re-sending (plan 0311 D1.2)
+MAX_RESENDS = 3         # sends started per run: a fast-failing channel (half-configured,
+                        # refused connection) must not cost a row + token call per page
+
+
+def _clock():
+    return time.monotonic()
+
+
+def _settle(pending, alerted, flight):
+    """Fold one finished re-send into the state: delivered -> alerted; failed
+    -> to the back of the queue, so a long outage cannot starve the pages
+    behind it. A send that never finished (`box` empty) goes to the back too,
+    so a stall cannot hold the head of the queue run after run."""
+    key, item, _t, box = flight
+    pending.pop(key, None)
+    if box and box[0] is not False:
+        alerted.add(key)
+    elif not box:
+        # Abandoned mid-send. If angelia may be what hangs, the next run tries
+        # ntfy alone so a hung angelia cannot keep the page from a working
+        # ntfy. If that ntfy-only send was itself abandoned, ntfy is the one
+        # hanging: clear the mark so the next run offers the page to angelia
+        # again, and the two channels alternate until one delivers.
+        if item.get("stalled"):
+            item.pop("stalled", None)
+        else:
+            item["stalled"] = True
+        pending[key] = item
+    else:
+        item.pop("stalled", None)   # ntfy alone failed: let angelia have its turn again
+        # No backoff: one that waited out a recovery would break the
+        # ceil(n/3)-runs bound (plan 0311 D1.3). A run stops at its first
+        # failure, so a down channel costs one failed row per run.
+        pending[key] = item
+
+
+def _resend_pending(pending, alerted):
+    """Re-send earlier undelivered secret pages, oldest first, stopping once
+    RETRY_BUDGET seconds have been spent (checked before each send). `pending`
+    maps key -> {rel, line, rule}: path, line and rule names only, never the
+    matched text (plan 0311 D1.5).
+
+    Each send runs in its own thread and is waited on for no longer than what
+    is left of the budget, so a slow send (the angelia token helper may take
+    a minute) cannot delay the scan. A send still running at the deadline is
+    NOT abandoned -- the process would exit and kill it before it finished,
+    so a slow-but-working page would never be delivered. It is returned, and
+    main joins it and calls _settle after the scan and guard-log check."""
+    if not (os.environ.get("FLEET_ANGELIA_URL", "").strip() or NTFY_URL):
+        # No channel: a send cannot deliver, and each attempt appends a
+        # pages.jsonl row, so retrying every run would grow it without bound.
+        return None
+    t0 = _clock()
+    due = list(pending)
+    for key in due[:MAX_RESENDS]:
+        remaining = RETRY_BUDGET - (_clock() - t0)
+        if remaining <= 0:
+            break
+        item = pending[key]
+        box = []
+        t = threading.Thread(
+            target=lambda: box.append(
+                _alert_ntfy(item["rel"], item["line"], item["rule"])
+                if item.get("stalled") and NTFY_URL
+                else _alert(item["rel"], item["line"], item["rule"])),
+            daemon=True)
+        t.start()
+        t.join(remaining)
+        flight = (key, item, t, box)
+        if t.is_alive():
+            return flight           # key stays in pending meanwhile (once per value)
+        _settle(pending, alerted, flight)
+        if key in pending:
+            break                   # a failed send: the channel is down, stop for this run
+    return None
+
+
+def _alert(rel, lineno, finding) -> bool:
     # rule + location only. NEVER the matched text.
     msg = f"secret-shape '{finding}' in transcript {rel} line {lineno}"
     # The RECORDED body: path, shape and line only -- never the prose above
@@ -273,25 +421,68 @@ def _alert(rel, lineno, finding):
     # This is the one pager whose subject matter is secrets, so the rule that
     # binds it is narrower than every other pager's.
     record_body = f"{rel} line {lineno}: {finding}"
-    _notify(TITLE, msg, record_body)
+    return bool(_notify(TITLE, msg, record_body))  # False = not delivered
+
+
+def _alert_ntfy(rel, lineno, finding) -> bool:
+    """_alert for a page whose last send was abandoned: ntfy only, same
+    rule + location body, never the matched text."""
+    # Goes through _notify, so the one ntfy send site and the hold-back gate
+    # stay in one place; this thread's angelia attempt is switched off.
+    msg = f"secret-shape '{finding}' in transcript {rel} line {lineno}"
+    record_body = f"{rel} line {lineno}: {finding}"
+    _LOCAL.ntfy_only = True
+    try:
+        return bool(_notify(TITLE, msg, record_body))
+    finally:
+        _LOCAL.ntfy_only = False
 
 
 def _notify(title, msg, record_body) -> bool:
     """Send one page. Returns whether it was actually delivered -- False when
     no channel is configured or the send itself failed. Callers that must not
     lose an event on a failed send (the guard-log offset) key off this."""
-    if not NTFY_URL:
+    try:
+        # Plan 0283: a digest or log page is recorded, not sent; True so the
+        # caller does not retry it. Loaded lazily, as _record_page does.
+        loader = importlib.machinery.SourceFileLoader("orchestrator", str(BIN / "orchestrator"))
+        orch = importlib.util.module_from_spec(importlib.util.spec_from_loader("orchestrator", loader))
+        loader.exec_module(orch)
+        if orch.hold_back(title, record_body, extra={"unit": UNIT}):
+            return True
+    except Exception:                                     # noqa: BLE001
+        pass
+    angelia = os.environ.get("FLEET_ANGELIA_URL", "").strip()
+    if not angelia and not NTFY_URL:
         print("ALERT " + msg)
         _record_page(title, record_body, False, "no channel configured")
+        return False
+    # angelia first, ntfy the fallback -- the order every other pager keeps.
+    # `msg` is rule + location only (see _alert), so it is as safe to hand
+    # angelia as it was to hand ntfy. Until 2026-11 this pager spoke ntfy
+    # only, so the angelia keys on its unit would have done nothing.
+    detail = ""
+    if angelia:
+        ok, why = _send_angelia(title, msg)
+        if ok:
+            _record_page(title, record_body, True, f"angelia {why}".strip())
+            return True
+        detail = f"angelia: {why}"
+    if not NTFY_URL:
+        print("ALERT(angelia-failed) " + msg, file=sys.stderr)
+        _record_page(title, record_body, False, detail)
         return False
     try:
         req = urllib.request.Request(NTFY_URL, data=msg.encode(), method="POST")
         urllib.request.urlopen(req, timeout=5).read()
-        _record_page(title, record_body, True)
+        _record_page(title, record_body, True,
+                     f"ntfy after {detail}" if detail else "")
         return True
     except Exception as e:
         print(f"ALERT(ntfy-failed:{e.__class__.__name__}) " + msg, file=sys.stderr)
-        _record_page(title, record_body, False, e.__class__.__name__)
+        _record_page(title, record_body, False,
+                     f"{detail}; ntfy {e.__class__.__name__}" if detail
+                     else e.__class__.__name__)
         return False
 
 
@@ -315,9 +506,65 @@ def _result_text(line):
     return "\n".join(out)
 
 
-def _scan_file(path: Path, start: int, paranoid=False):
-    """Yield (lineno, finding, matched) for content from byte `start`. Returns the
-    new end offset. A partial final line is not consumed (re-read next pass).
+def _scan_lines(lines, base, paranoid):
+    """Hits (lineno, finding, matched, value) for decoded records; the first
+    record is line `base + 1` (1-based, absolute)."""
+    hits = []
+    findings = FINDINGS + (PARANOID_FINDINGS if paranoid else [])
+    for i, line in enumerate(lines):
+        # Only the tool_result content — that is where leaked OUTPUT lands (a
+        # `cat` of a secret, an API response body). Scanning prompt/assistant
+        # prose too was ~15x slower and all the false positives lived there.
+        blob = _result_text(line)
+        if not blob:
+            continue
+        for name, rx in findings:
+            m = rx.search(blob)
+            if m:
+                hits.append((base + i + 1, name, m.group(0), _value_of(name, blob, m)))
+    return hits
+
+
+_SPLITTERS = (b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")   # U+0085, U+2028, U+2029
+
+
+def _migrate_legacy(path: Path, offset: int, paranoid=False):
+    """(offset, line count, hits) for a state entry written before plan 0285,
+    which has no line count and whose offset may sit inside a record (the old
+    scanner re-encoded invalid bytes as three-byte U+FFFD and overshot). Returns
+    None when the file cannot be read, so the caller retries next run."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            data = fh.read(min(offset, size))
+    except OSError as e:
+        print(f"leak-watch: {path} unreadable ({e.__class__.__name__}), skipped", file=sys.stderr)
+        return None
+    offset = len(data)
+    try:
+        data.decode("utf-8")
+        if offset and data[-1:] != b"\n":
+            offset = data.rfind(b"\n") + 1
+    except UnicodeDecodeError as e:
+        offset = data.rfind(b"\n", 0, e.start) + 1
+    data = data[:offset]
+    hits = []
+    records = data.split(b"\n")[:-1]
+    for i, rec in enumerate(records):
+        if any(sp in rec for sp in _SPLITTERS):
+            hits += _scan_lines([rec.decode("utf-8", "replace")], i, paranoid)
+    return offset, data.count(b"\n"), hits
+
+
+def _scan_file(path: Path, start: int, paranoid=False, base=0):
+    """Return (hits, new end offset, lines consumed) for content from byte
+    `start`, where `base` is the count of lines before it. A hit is (lineno,
+    finding, matched, value) with lineno 1-based and absolute. A partial final
+    line is not consumed (re-read next pass).
+
+    A line is text ending in b"\\n" and nothing else (plan 0285 D3): the cut is
+    made in the raw bytes, at the last b"\\n", so the offset always sits just
+    after a newline, and the split is on "\\n" only, never `splitlines()`.
 
     A file this uid cannot stat or open (a published transcript under another
     uid's mode, e.g. the reviewer root) is skipped, not fatal: one visible line
@@ -330,43 +577,26 @@ def _scan_file(path: Path, start: int, paranoid=False):
     is an environment/permissions condition, not evidence of a leak or a
     failed-open guard -- paging it would be noise on every host where the mode
     contract in talos plan 0014 isn't (yet) satisfied."""
-    hits = []
     try:
         size = path.stat().st_size
     except OSError as e:
         print(f"leak-watch: {path} unreadable ({e.__class__.__name__}), skipped", file=sys.stderr)
-        return hits, start
+        return [], start, 0
     if size <= start:
-        return hits, start
+        return [], start, 0
     try:
         with path.open("rb") as fh:
             fh.seek(start)
             data = fh.read()
     except OSError as e:
         print(f"leak-watch: {path} unreadable ({e.__class__.__name__}), skipped", file=sys.stderr)
-        return hits, start
-    text = data.decode("utf-8", "replace")
-    # don't consume a partial final line
-    consumed = len(data)
-    if not text.endswith("\n"):
-        cut = text.rfind("\n")
-        if cut == -1:
-            return hits, start
-        text = text[:cut + 1]
-        consumed = len(text.encode("utf-8", "replace"))
-    findings = FINDINGS + (PARANOID_FINDINGS if paranoid else [])
-    for i, line in enumerate(text.splitlines()):
-        # Only the tool_result content — that is where leaked OUTPUT lands (a
-        # `cat` of a secret, an API response body). Scanning prompt/assistant
-        # prose too was ~15x slower and all the false positives lived there.
-        blob = _result_text(line)
-        if not blob:
-            continue
-        for name, rx in findings:
-            m = rx.search(blob)
-            if m:
-                hits.append((i, name, m.group(0)))
-    return hits, start + consumed
+        return [], start, 0
+    cut = data.rfind(b"\n")
+    if cut == -1:
+        return [], start, 0
+    chunk = data[:cut + 1]
+    lines = chunk.decode("utf-8", "replace").split("\n")[:-1]
+    return _scan_lines(lines, base, paranoid), start + len(chunk), len(lines)
 
 
 def main(argv=None) -> int:
@@ -380,29 +610,64 @@ def main(argv=None) -> int:
 
     state = {"offsets": {}, "alerted": []} if args.dry_run else _load_state()
     alerted = set(state.get("alerted", []))
+    pending = state.setdefault("pending", {})
+    inflight = None
+    t_run = _clock()
+    if not args.dry_run:
+        inflight = _resend_pending(pending, alerted)
+    offsets = state.setdefault("offsets", {})
+    lines = state.setdefault("lines", {})
     files = _transcript_files()
     total_hits = new_alerts = suppressed = 0
 
     for path, rel in files:
-        start = 0 if args.dry_run else state["offsets"].get(rel, 0)
-        hits, end = _scan_file(path, start, paranoid=args.paranoid)
+        legacy_hits = []
+        if args.dry_run:
+            start = 0
+        else:
+            start = offsets.get(rel, 0)
+            if rel in offsets and rel not in lines:
+                mig = _migrate_legacy(path, start, paranoid=args.paranoid)
+                if mig is None:
+                    continue
+                start, lines[rel], legacy_hits = mig
+                offsets[rel] = start
+        base = 0 if args.dry_run else lines.get(rel, 0)
+        hits, end, nlines = _scan_file(path, start, paranoid=args.paranoid, base=base)
         if not args.dry_run:
-            state["offsets"][rel] = end
-        for lineno, finding, matched in hits:
+            offsets[rel] = end
+            lines[rel] = base + nlines
+        # One page per value per line, naming every rule that matched it (D2).
+        groups = {}
+        for lineno, finding, matched, value in legacy_hits + hits:
             if _synthetic(matched):
                 # counted, never silent: a suppression nobody can see is a
                 # second un-validated check hiding behind the first.
                 suppressed += 1
                 continue
             total_hits += 1
-            key = _finding_key(rel, finding, matched)
-            if args.dry_run or key in alerted:
+            names = groups.setdefault((lineno, _finding_key(rel, finding, value)), [])
+            if finding not in names:
+                names.append(finding)
+        for (lineno, key), names in groups.items():
+            if args.dry_run or key in alerted or key in pending:
                 continue
-            _alert(rel, lineno, finding)
-            alerted.add(key)
-            new_alerts += 1
+            rule = ", ".join(names)
+            if _alert(rel, lineno, rule) is not False:
+                alerted.add(key)
+                new_alerts += 1
+            else:                  # kept to be sent again by a later run (plan 0311)
+                pending[key] = {"rel": rel, "line": lineno, "rule": rule}
 
     _scan_guard_logs(state, args.dry_run)
+
+    if inflight is not None:
+        # Capped at SEND_WORST from the run's start; a send still running
+        # then is abandoned.
+        inflight[2].join(max(0.0, SEND_WORST - (_clock() - t_run)))
+        # Finished or not, it leaves the head: a stalled send goes to the back
+        # of the queue so the pages behind it get the next run's sends.
+        _settle(pending, alerted, inflight)
 
     if not args.dry_run:
         state["alerted"] = sorted(alerted)

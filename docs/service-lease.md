@@ -252,6 +252,32 @@ carrying no fleet heartbeat hook at all. Without it, every service lease
 derives orphaned 60 minutes after activation whether or not its holder is
 alive, and step 4 — not step 3 — is doing all of the real work.
 
+## `--remote`: driving a systemd unit on another host from the ledger host (plan 0255)
+
+`fleet-svc restart --remote <host:unit>` (or `cmd_mutate(verb, key,
+remote=True)` in-process) is the one opening in step 1. `fleet-deploy` uses it
+to restart an edgehost container from opshost. Without `--remote`, step 1 refuses
+exactly as above, with the same message.
+
+- **Where it is allowed:** only a `supervisor=systemd` row, and only when
+  `EUNOMIA_LEDGER_HOST` is unset, that is, on the ledger host. A launchd row, or
+  a call from any other host, is refused naming the reason, before any ssh
+  command runs. A session on one host still cannot drive another host's launchd
+  by accident.
+- **Steps 2-5 are unchanged.** The row resolves from `config/services.conf`; the
+  lease is read from the local ledger; an ACTIVE `service` lease held by
+  `EUNOMIA_SESSION` is required, and any other active holder on the resource
+  refuses. The resource stays `{"type":"service","host":<row host>,"service":<key>}`.
+- **Step 6** runs `systemctl --user <verb> <primary>` on the row's host through
+  the reuse-only ssh above (`-O check` first, then `ControlMaster=no
+  ProxyCommand=false ConnectTimeout=2`). With no ControlMaster up, or a non-zero
+  exit, it refuses and names the cause, including the remote stderr tail.
+- **The pid read** (`_current_pid(row, remote=True)`) is one ssh call: `systemctl
+  --user show` for `MainPID` and `ActiveState`, then `LC_ALL=C ps -o lstart= -p
+  <pid>`. A unit that is not `active` reads `(None, None)`.
+- **Step 8** is unchanged: the bind is a local write, because the ledger is on
+  this machine.
+
 ## Off-opshost: fail closed, two connections, never a fresh dial
 
 The ledger lives on opshost. From cihost, edgehost or vaulthost, `fleet-svc` reaches it

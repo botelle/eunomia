@@ -2,8 +2,8 @@
 """fleet-svc — the `service` lease gate (plan 0029, postmortem 2026-09-07 cihost).
 
   fleet-svc status [<host:unit>]
-  fleet-svc start|stop|restart|kickstart <host:unit>
-  fleet-svc bootstrap|bootout|enable|disable <host:unit>
+  fleet-svc start|stop|restart|kickstart [--remote] <host:unit>
+  fleet-svc bootstrap|bootout|enable|disable [--remote] <host:unit>
   fleet-svc kill [--signal TERM] <host:unit>
   fleet-svc edit-config <host:unit> [--sync-sha]
   fleet-svc audit
@@ -90,8 +90,8 @@ _lib_loader.exec_module(lib)
 
 USAGE = """usage:
   fleet-svc status [<host:unit>]
-  fleet-svc start|stop|restart|kickstart <host:unit>
-  fleet-svc bootstrap|bootout|enable|disable <host:unit>
+  fleet-svc start|stop|restart|kickstart [--remote] <host:unit>
+  fleet-svc bootstrap|bootout|enable|disable [--remote] <host:unit>
   fleet-svc kill [--signal SIG] <host:unit>
   fleet-svc edit-config <host:unit> [--sync-sha]
   fleet-svc audit"""
@@ -202,19 +202,34 @@ def _ssh_check(host: str) -> bool:
         return False
 
 
-def _ssh_run(host: str, remote_cmd: str, timeout: int = 10):
-    """One reuse-only connecting invocation, gated by `_ssh_check`. None on any
-    failure — the caller decides what "unreachable" means for it."""
+def _ssh_call(host: str, remote_cmd: str, timeout: int = 10, stdin=None):
+    """One reuse-only connecting invocation, gated by `_ssh_check`. Returns
+    (returncode, stdout, stderr_tail), or None when no ControlMaster is up (or
+    the host is not a plausible host name) — never a fresh dial. `stdin` may be
+    a binary file object (a `git archive` pipe). A timeout or a failure to run
+    ssh reports returncode -1 with the cause as the stderr tail."""
     if host.startswith("-") or not _ssh_check(host):
         return None
     try:
         r = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no",
              "-o", "ProxyCommand=false", "-o", "ConnectTimeout=2", host, remote_cmd],
-            capture_output=True, text=True, errors="replace", timeout=timeout)
-        return r.stdout if r.returncode == 0 else None
-    except (subprocess.TimeoutExpired, OSError):
+            stdin=stdin, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return -1, "", f"ssh timed out after {timeout}s"
+    except OSError as e:
+        return -1, "", f"ssh did not run ({e.__class__.__name__})"
+    return (r.returncode, r.stdout.decode("utf-8", "replace"),
+            r.stderr.decode("utf-8", "replace").strip()[-2000:])
+
+
+def _ssh_run(host: str, remote_cmd: str, timeout: int = 10):
+    """`_ssh_call`'s stdout on success; None on any failure — the caller
+    decides what "unreachable" means for it."""
+    res = _ssh_call(host, remote_cmd, timeout)
+    if res is None or res[0] != 0:
         return None
+    return res[1]
 
 
 def _ledger_host() -> str:
@@ -308,13 +323,26 @@ def _require_row(key: str) -> dict:
     return row
 
 
-def _gate(key: str, verb: str):
+def _gate(key: str, verb: str, remote: bool = False):
     """Steps 1-5. Returns (row, sid, lease_record) on success; exits on
-    refusal, always naming who holds what."""
+    refusal, always naming who holds what.
+
+    `remote` (plan 0255) is the one opening in step 1: a systemd row on another
+    host, driven from the ledger host. Everything after step 1 is unchanged —
+    the lease is read from THIS machine's ledger."""
     if not _KEY_RE.match(key or ""):
         sys.exit(f"fleet-svc: {key!r} is not host:unit")
     host = key.split(":", 1)[0]
-    if host != _host():
+    if remote:
+        row = _require_row(key)
+        if row["supervisor"] != "systemd":
+            sys.exit(f"fleet-svc: --remote refused for {key}: its supervisor is "
+                     f"{row['supervisor']!r}; remote mode drives systemd units only")
+        if _ledger_host():
+            sys.exit(f"fleet-svc: --remote refused for {key}: EUNOMIA_LEDGER_HOST "
+                     "is set, so this is not the ledger host; remote mode reads "
+                     "the lease from the local ledger")
+    elif host != _host():
         sys.exit(f"fleet-svc: {key} names host {host!r}; this machine is "
                  f"{_host()!r} — fleet-svc only acts on its own host, because "
                  "the ledger is shared but the launchd/systemd domain is not")
@@ -424,7 +452,17 @@ def _build_argv(row: dict, verb: str):
     }[verb]
 
 
-def _run_supervisor(row: dict, argv) -> None:
+def _run_supervisor(row: dict, argv, remote: bool = False) -> None:
+    if remote:
+        res = _ssh_call(row["host"], " ".join(
+            ["systemctl"] + [shlex.quote(a) for a in argv]), 60)
+        if res is None:
+            sys.exit(f"fleet-svc: no ssh ControlMaster is up for {row['host']} — "
+                     "refusing (never dialing a fresh connection)")
+        if res[0] != 0:
+            sys.exit(f"fleet-svc: remote systemctl {' '.join(argv)} on "
+                     f"{row['host']} failed (exit {res[0]}): {res[2][-200:]}")
+        return
     exe = _launchctl() if row["supervisor"] == "launchd" else _systemctl()
     try:
         res = subprocess.run(exe + argv, capture_output=True, text=True, timeout=60)
@@ -449,10 +487,35 @@ def _lstart(pid: int):
     return out if r.returncode == 0 and out else None
 
 
-def _current_pid(row: dict):
+def _remote_pid(row: dict):
+    """`_current_pid` for a systemd row on another host: MainPID, ActiveState
+    and the start time in ONE reuse-only ssh call. A unit that is not `active`
+    reports (None, None)."""
+    q = shlex.quote(row["primary"])
+    scope = " ".join(_systemd_scope_args(row["domain"]))
+    cmd = (f"o=$(systemctl {scope} show {q} --property=MainPID --property=ActiveState)"
+           " || exit 1; echo \"$o\";"
+           " p=$(echo \"$o\" | sed -n 's/^MainPID=//p');"
+           " case \"$p\" in ''|0|*[!0-9]*) exit 0;; esac;"
+           " echo \"LSTART=$(LC_ALL=C ps -o lstart= -p \"$p\")\"")
+    res = _ssh_call(row["host"], cmd, 20)
+    if res is None or res[0] != 0:
+        return None, None
+    out = res[1]
+    pid = re.search(r"^MainPID=(\d+)", out, re.M)
+    state = re.search(r"^ActiveState=(\S+)", out, re.M)
+    if not pid or int(pid.group(1)) == 0 or not state or state.group(1) != "active":
+        return None, None
+    started = re.search(r"^LSTART=(.+)$", out, re.M)
+    return int(pid.group(1)), (started.group(1).strip() if started else None) or None
+
+
+def _current_pid(row: dict, remote: bool = False):
     """(pid, started_at) the supervisor reports RIGHT NOW for row's primary
     label — never read from the ledger's `binding` (plan §2.4 step 7). (None,
     None) when unresolvable, which `kill` treats as a mismatch."""
+    if remote:
+        return _remote_pid(row)
     label = row["primary"]
     try:
         if row["supervisor"] == "launchd":
@@ -963,8 +1026,12 @@ def cmd_status(target) -> int:
     return 0
 
 
-def cmd_mutate(verb: str, key: str) -> int:
-    row, sid, lease = _gate(key, verb)
+def cmd_mutate(verb: str, key: str, remote: bool = False) -> int:
+    row, sid, lease = _gate(key, verb, remote)
+    if remote:
+        _run_supervisor(row, _build_argv(row, verb), remote=True)
+        pid, started = _current_pid(row, remote=True)
+        return _finish_bind(key, row, sid, lease, pid=pid, started_at=started)
     _run_supervisor(row, _build_argv(row, verb))
     pid, started = _current_pid(row)
     return _finish_bind(key, row, sid, lease, pid=pid, started_at=started)
@@ -1063,9 +1130,11 @@ def main(argv=None) -> int:
             sys.exit(USAGE)
         return cmd_audit()
     if verb in _MUTATING_VERBS:
+        remote = "--remote" in rest
+        rest = [a for a in rest if a != "--remote"]
         if len(rest) != 1:
             sys.exit(USAGE)
-        return cmd_mutate(verb, rest[0])
+        return cmd_mutate(verb, rest[0], remote)
     if verb == "kill":
         signal_name, key = "TERM", None
         if len(rest) == 1:

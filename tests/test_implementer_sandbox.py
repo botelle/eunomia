@@ -31,14 +31,15 @@ def _arg(argv, flag):
     return argv[list(argv).index(flag) + 1]
 
 
-def test_every_claude_runner_names_tools_strict_mcp_and_settings(orch):
+def test_every_claude_runner_names_tools_and_strict_mcp(orch):
     runners = _claude_runners(orch)
     assert runners
     for name, r in runners.items():
         assert "--tools" in r.argv, name
         assert _arg(r.argv, "--tools").split(",") == SEVEN, name
         assert "--strict-mcp-config" in r.argv, name
-        assert "--settings" in r.argv, name
+        # plan 0271 D5: `--settings` is built at spawn, and not at all while disabled
+        assert "--settings" not in r.argv, name
         # allowedTools stays: -p degrades Bash without it.
         assert "--allowedTools" in r.argv, name
         assert "--restricted" not in r.argv, name   # would ignore the operator's hooks
@@ -47,7 +48,7 @@ def test_every_claude_runner_names_tools_strict_mcp_and_settings(orch):
 
 def test_settings_document_is_this_runners_own(orch):
     for name, r in _claude_runners(orch).items():
-        doc = json.loads(_arg(r.argv, "--settings"))
+        doc = orch.sandbox_settings(name)
         # Off until the allowlist is re-measured (docs/implementer-sandbox.md):
         # on, it refuses the vault, the ssh push and the git store.
         assert doc["sandbox"]["enabled"] is False, name
@@ -74,7 +75,7 @@ def test_runner_without_overlay_refuses_rather_than_spawning_unsandboxed(orch):
 def test_settings_document_carries_no_hooks_or_permissions(orch):
     """Additive: nothing here may replace or widen the operator's settings."""
     for name, r in _claude_runners(orch).items():
-        doc = json.loads(_arg(r.argv, "--settings"))
+        doc = orch.sandbox_settings(name)
         assert set(doc) == {"sandbox"}, name
 
 

@@ -70,6 +70,8 @@ def pages(fq, mp, monkeypatch, tmp_path):
     monkeypatch.setattr(mp.fwatch, "_token", lambda: ("test-token", ""))
     monkeypatch.setattr(mp.fwatch, "marked_pr",
                         lambda repo, plan_id, token, dry_run=False: None)
+    monkeypatch.setattr(mp.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: False)
     monkeypatch.setattr(mp.fwatch, "repos", lambda: ["operator/sniff"])
     return calls
 
@@ -270,6 +272,13 @@ def test_the_bucket_mapping(fq):
     assert fq.model_scope("claude-fable-5-1") == "model:fable"
     assert fq.model_scope("claude-sonnet-5") is None
     assert fq.model_scope(None) is None
+
+
+def test_the_bucket_mapping_follows_a_fable_release_this_fleet_has_not_seen(fq):
+    # Plan 0262: `sub-fable`'s own `model` can move to a version
+    # `fleet-families` resolved but the catalog has not met yet — the
+    # family-token mapping itself needs no change to still find it.
+    assert fq.model_scope("claude-fable-5-2") == "model:fable"
 
 
 def test_a_fresh_meter_opens_the_model_gate_after_the_close(fq, tmp_path):

@@ -22,6 +22,7 @@ said "every plist here uses it", which was never true and is what let
 `test_the_dispatch_unit_carries_no_throttle_keys` read two units with plistlib
 directly and look like luck.
 """
+import re
 import plistlib
 import shutil
 import subprocess
@@ -227,3 +228,126 @@ def test_the_dispatch_unit_carries_no_throttle_keys():
     assert sibling.get("ProcessType") == "Background", (
         "the non-spawning siblings are still expected to be polite; if that "
         "changed deliberately, this test is the record that needs updating")
+
+
+@pytest.mark.parametrize("name", ["fleet-deps", "fleet-merge"])
+def test_the_units_a_merge_waits_on_carry_no_throttle_keys(name):
+    """fleet-deps and fleet-merge must NOT set ProcessType/LowPriorityIO/Nice.
+
+    A pull request cannot merge until fleet-deps has posted mergebot's required
+    statuses on its head, and an autonomous one merges only when fleet-merge
+    reaches it. Both are on the path the owner waits on, so neither is a job
+    that should yield to everything else on the machine.
+
+    Measured on opshost, 2026-12-05, one read-only pass of fleet-deps's own loop
+    over eunomia, intakeapp and infra: 13 s run plainly, 352 s run the way these
+    keys make launchd run it (`nice -n 5 taskpolicy -b -d throttle`). The plan
+    lint alone, which writes each head's plans/ directory to a temporary
+    folder, went from seconds to 264 s. The installed job took more than 25
+    minutes a pass on 2026-12-04, and three approved pull requests were refused
+    a merge for statuses it had not reached yet.
+
+    The other non-spawning siblings keep the keys (see the test above). These
+    two are named, so a "make the units consistent" change fails here with the
+    reason.
+    """
+    import plistlib
+    unit = Path(__file__).resolve().parent.parent / "launchd"
+    d = plistlib.load((unit / f"org.eunomia.{name}.plist").open("rb"))
+    present = [k for k in ("ProcessType", "LowPriorityIO", "Nice") if k in d]
+    assert not present, (
+        f"org.eunomia.{name}.plist sets {present}; a merge waits on this job, "
+        "and under those keys one pass ran 27 times slower")
+
+
+# The units whose program can page. Each must SHIP the angelia keys filled:
+# `fleet-svc audit` calls a shipped non-empty key the installed copy lacks
+# drift, so this is what turns "installed without a page channel" from a
+# silent `no channel configured` row into a failed audit. In 2026-11 three
+# installed units had no channel at all and recorded 590 undelivered pages.
+PAGING_UNITS = ("fleet-attest", "fleet-attest-report", "fleet-deploy",
+                "fleet-deps", "fleet-depsd", "fleet-drift", "fleet-followups",
+                "fleet-leak-watch", "fleet-merge", "fleet-orphans",
+                "fleet-pin-advance", "fleet-pin-watch", "fleet-record",
+                "fleet-stalled", "fleet-watch", "mopsus")
+ANGELIA_KEYS = ("FLEET_ANGELIA_URL", "FLEET_ANGELIA_APP", "FLEET_ANGELIA_USER",
+                "FLEET_ANGELIA_TOKEN_CMD")
+
+
+@pytest.mark.parametrize("name", PAGING_UNITS)
+def test_every_paging_unit_ships_its_angelia_channel_filled(name):
+    unit = next(u for u in UNITS if u.name == f"org.eunomia.{name}.plist")
+    env = _load(unit).get("EnvironmentVariables", {})
+    for key in ANGELIA_KEYS:
+        assert env.get(key), f"{unit.name} ships {key} blank or absent"
+
+
+# A call to one of the fleet's page functions: `watch.notify(`, `orch.notify(`,
+# a bare `notify(` or a program's own `_notify(`. A `def` is not a call.
+_PAGE_CALL = re.compile(r"(?<![\w.])(?:\w+\.)?_?notify\s*\(")
+
+
+def _pages(unit):
+    """True when the eunomia program this unit runs calls a page function.
+
+    Read from the PROGRAM, not from the unit's environment: the first version
+    of this inventory keyed on FLEET_NTFY_URL being present, so a pager whose
+    unit never shipped ntfy (fleet-attest, fleet-depsd, fleet-record) was
+    invisible to it, and to `fleet-svc audit`, which has nothing to compare
+    when a key is absent from both copies."""
+    bin_dir = unit.parent.parent / "bin"
+    for arg in _load(unit).get("ProgramArguments", []):
+        prog = bin_dir / Path(arg).name
+        if "/eunomia/bin/" not in arg or not prog.is_file():
+            continue
+        for line in prog.read_text(errors="replace").splitlines():
+            code = line.split("#", 1)[0]
+            if _PAGE_CALL.search(code) and not re.match(r"\s*def\s", code):
+                return True
+    return False
+
+
+def test_every_unit_whose_program_pages_is_in_the_paging_list():
+    """A unit whose program can page must be listed above (and so carry the
+    angelia keys). Without this the list is a hand-kept inventory that the
+    next pager silently escapes."""
+    paging = {u.name[len("org.eunomia."):-len(".plist")] for u in UNITS
+              if _pages(u)}
+    assert paging == set(PAGING_UNITS)
+
+
+def test_a_unit_that_ships_the_ntfy_fallback_is_a_paging_unit():
+    carrying = {u.name[len("org.eunomia."):-len(".plist")] for u in UNITS
+                if "FLEET_NTFY_URL" in _load(u).get("EnvironmentVariables", {})}
+    assert carrying <= set(PAGING_UNITS)
+
+
+def test_no_unit_ships_a_token_value():
+    for u in UNITS:
+        env = _load(u).get("EnvironmentVariables", {})
+        assert "FLEET_ANGELIA_TOKEN" not in env, u.name
+
+
+def _unit(name):
+    return next(u for u in UNITS if u.name == f"org.eunomia.{name}.plist")
+
+
+def test_the_usage_pull_unit_runs_from_the_pin_every_minute_with_only_a_path():
+    """Plan 0269 D6: opshost pulls every host's usage files once a minute."""
+    d = _load(_unit("fleet-usage-pull"))
+    assert d["StartInterval"] == 60
+    assert d["ProgramArguments"][1:] == [
+        "/Users/operator/.local/share/pins/eunomia/bin/fleet-usage", "pull"]
+    assert set(d.get("EnvironmentVariables", {})) <= {"PATH"}
+
+
+def test_the_usage_agent_template_runs_the_installed_copy_and_restarts_only_on_failure():
+    """Plan 0269 D6: `fleet-usage install` fills @HOME@ and @HOST@ and writes it
+    on every macOS host. It runs the installed copy, never the pin."""
+    d = _load(_unit("fleet-usage-agent"))
+    args = d["ProgramArguments"]
+    assert args[1] == "@HOME@/.local/share/fleet-usage/fleet-usage"
+    assert "/pins/" not in " ".join(args) and args[2:] == ["agent", "--host", "@HOST@"]
+    assert d["KeepAlive"] == {"SuccessfulExit": False}
+    assert d["ThrottleInterval"] == 60
+    assert set(d.get("EnvironmentVariables", {})) <= {"PATH"}

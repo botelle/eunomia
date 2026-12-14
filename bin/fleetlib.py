@@ -67,6 +67,11 @@ RESPAWN_RE = re.compile(r"(?im)^\s*`?respawn`?\s*$")
 _MINOS_SIGNATURE_RE = re.compile(r"(?im)^\s*_via minos \([^()\n]*\)_\s*$")
 
 
+def strip_minos_signature(text) -> str:
+    """`text` without Minos's one `_via minos (...)_` signature line."""
+    return _MINOS_SIGNATURE_RE.sub("", text or "", count=1)
+
+
 def is_control_comment(body) -> bool:
     """True when the comment is the `respawn` control word and nothing else.
 
@@ -78,6 +83,25 @@ def is_control_comment(body) -> bool:
     if not RESPAWN_RE.search(body):
         return False
     rest = RESPAWN_RE.sub("", body, count=0)
+    rest = _MINOS_SIGNATURE_RE.sub("", rest, count=1)
+    return not rest.strip()
+
+
+# `reland` is fleet-rebase's sweep gesture (plan 0281). Its own pattern, never
+# folded into RESPAWN_RE or is_control_comment: fleet-watch reads RESPAWN_RE to
+# resume runs and must not respawn on a `reland` comment.
+RELAND_RE = re.compile(r"(?im)^\s*`?reland`?\s*$")
+
+
+def is_reland_control_comment(body) -> bool:
+    """True when the comment is a `reland` line and nothing else, apart from
+    Minos's one signature line. `reland` beside any other text stays an
+    instruction, as `respawn` does, because dropping an instruction is worse
+    than a duplicate."""
+    body = body or ""
+    if not RELAND_RE.search(body):
+        return False
+    rest = RELAND_RE.sub("", body, count=0)
     rest = _MINOS_SIGNATURE_RE.sub("", rest, count=1)
     return not rest.strip()
 
@@ -735,6 +759,14 @@ def git_ssh_base() -> str:
     # (forgejo-open-pr.sh; verify_marked_pr checks it). Do not "fix" this back
     # to implbot@, and do not drop the user: a bare host resolves to whatever
     # the local login is, per host.
+    # The push side (plan 0271): the implementer session holds SSH_AUTH_SOCK and
+    # inherits the store's operator@ remote, so it can push with the key the
+    # git-ssh daemon accepts for `operator`. Whether that reaches main depends on
+    # whether that key authenticates as the forge principal `operator` and whether
+    # main's push whitelist names `operator`; fleet-watch's protection check
+    # refuses only agent accounts and cannot see this. Not measured: the daemon's
+    # key mapping has not been checked from this repository. The durable fix is
+    # the per-dispatch deploy key named above `_ENV_ALLOW` in bin/orchestrator.
     return os.environ.get(
         "FLEET_GIT_SSH_BASE",
         f"ssh://{_ROLE_ACCOUNT_DEFAULTS['merger'][1]}@forge.example:2222",

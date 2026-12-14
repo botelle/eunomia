@@ -108,6 +108,11 @@ EVENT_TYPES = {
     "credits-cap-reached", "credits-reservation-expired", "credits-refused",
     # plan 0166: intakebot jobs billed by grant. `detail`: see SPEC.md "credits-grant-given".
     "credits-grant-given", "credits-grant-revoked", "credits-job-spent",
+    # plan 0264 (plan 0237 D2 step 4): an Auto seat's `launch=True` call
+    # resolved a tier to one concrete runner. `detail`: position, ordinal,
+    # tier, preferred, runner, model, next_reset, skipped — never a
+    # credential; see SPEC.md "auto-resolved".
+    "auto-resolved",
 }
 
 

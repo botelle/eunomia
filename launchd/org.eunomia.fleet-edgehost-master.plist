@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  fleet-edgehost-master: keep one ssh ControlMaster to edgehost up on opshost (plan 0255).
+
+  fleet-deploy deploys edgehost containers over fleet-svc's reuse-only ssh: each
+  call runs `ssh -O check edgehost` first and never dials a fresh connection, so
+  with no master the edgehost bindings are skipped (and paged after 10 minutes).
+  This job is the thing that keeps one up.
+
+  Every 60 s: if `ssh -O check edgehost` finds the master, exit (a mux check opens
+  no TCP connection). Otherwise dial once with `ssh -o BatchMode=yes edgehost true`;
+  ControlPersist leaves the master running in the background.
+
+  REQUIRES this block in ~/.ssh/config, above `Host *`:
+    Host edgehost
+        ControlMaster auto
+        ControlPath ~/.ssh/cm/%C
+        ControlPersist yes
+        ServerAliveInterval 30
+        ServerAliveCountMax 4
+  (`mkdir -m 700 ~/.ssh/cm` once.) Without it `ssh -O check edgehost` answers "No
+  ControlPath specified" and this job can never succeed.
+
+  AbandonProcessGroup: the persisted master is a background child of the dial.
+  Without this key launchd kills the job's process group when the shell exits,
+  and the master dies with it.
+
+  Install (opshost):
+    cp launchd/org.eunomia.fleet-edgehost-master.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.eunomia.fleet-edgehost-master.plist
+  Verify: `ssh -O check edgehost` says "Master running".
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.eunomia.fleet-edgehost-master</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/usr/bin/ssh -o BatchMode=yes -O check edgehost 2>/dev/null &amp;&amp; exit 0; /usr/bin/ssh -o BatchMode=yes edgehost true &lt;/dev/null &gt;/dev/null 2>&amp;1; /usr/bin/ssh -o BatchMode=yes -O check edgehost</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/operator/dev/.fleet/edgehost-master.log</string>
+  <key>StandardErrorPath</key><string>/Users/operator/dev/.fleet/edgehost-master.log</string>
+</dict>
+</plist>

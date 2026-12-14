@@ -106,7 +106,7 @@ def test_sub_antigravity_argv_equals_its_pinned_literal_tuple(orch):
     assert r.argv == (
         orch.ANTIGRAVITY_BIN, "--print=", "--input-format", "stream-json",
         "--output-format", "stream-json", "--mode", "plan", "--sandbox",
-        "--json-schema", "<schema>", "--model", "gemini-4-argon-high",
+        "--json-schema", "<schema>", "--model", "gemini-4-neon-high",
     )
 
 

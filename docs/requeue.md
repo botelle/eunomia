@@ -10,12 +10,13 @@ would bypass both (ADR-0012 §4).
 
 | state | route |
 |---|---|
-| failed, **open** marked PR | owner posts `respawn` |
+| failed, **open** marked PR | owner posts `respawn` (needs the lease still held, and a implbot-authored PR) |
 | failed, **closed/merged** marked PR | owner posts `redispatch` |
 | failed, **no** marked PR, retryable class | mopsus releases it, up to `retry_limit` |
 | failed, **no** marked PR, any other class | `fleet-requeue <repo> <plan-id>` |
+| work pushed, **no** PR (the lease's branch is on origin) | `fleet-requeue` refuses (check 5); open a PR carrying `Plan: <id>` on the branch **as implbot** and post `respawn`, or delete the branch deliberately and run `fleet-requeue` again |
 
-## The four checks, and what to do on a refusal
+## The five checks, and what to do on a refusal
 
 1. **Exactly one dispatch lease** in `active` or `assigned`. None: nothing to
    requeue. More than one: the command lists them; work out which is real.
@@ -33,6 +34,21 @@ would bypass both (ADR-0012 §4).
    ~9 minutes `/pulls` took, which is what let this command's own timeout,
    and Lynceus's Requeue button, answer for a eunomia plan at all. See
    [plan-dispatch.md](plan-dispatch.md)'s "Dedupe" section for the detail.
+
+5. **The lease's branch is not on origin.** The branch is the lease record's
+   (`feat/<slug>` when it names none). On origin with no marked PR, the work
+   was pushed and a requeue would rebuild it (ADR-0012 §1), so the command
+   refuses and the lease stays held. The routes that work with a held lease:
+   open a pull request carrying `Plan: <id>` on that branch **as implbot**
+   and post `respawn` on it (`orphan_sweep` reads it for the held lease; a PR
+   opened as the owner is not read, because `marked_pr` counts only
+   implbot-authored pull requests, so the sweep pages "no open marked PR" and
+   never sees the `respawn`), or delete the branch deliberately and run
+   `fleet-requeue` again. Releasing the lease by hand (`fleet-release
+   --force`) leaves only the watcher's lease-less routes
+   ([plan-dispatch.md](plan-dispatch.md)): the plan is reported
+   `branch-on-origin`. An unreadable branch read refuses too. mopsus makes the
+   same check before it requeues, and its brief names the same routes.
 
 `--dry-run` runs every check and writes nothing.
 

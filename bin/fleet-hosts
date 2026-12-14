@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""fleet-hosts — the one reader of config/hosts.conf (plan 0257).
+
+  fleet-hosts list
+  fleet-hosts limit <host> <key>
+  fleet-hosts set <host> <kind> <n> [--actor A]
+  fleet-hosts unset <host> <kind> [--actor A]
+  fleet-hosts check
+
+`config/hosts.conf` names every machine that takes fleet work and how much
+of each kind (`xcode`, `ci`, `ci-linux`, `sims`) it takes at once. This
+program is the ONLY parser of that file — `fleet-sim` and anything that
+follows load it (`importlib.machinery.SourceFileLoader`, the way `fleet-sim`
+already loads `fleetlib.py`) rather than re-reading the grammar, so the two
+readers cannot drift (the plan's own boundary: the second reader is the one
+that accepts a row the first refuses).
+
+`list` prints one line per host with all four limits, zeros included, in
+file order. `limit <host> <key>` prints the number for that host and key —
+`0`, exit `0`, for a host with no row (the answer to "how many may it take"
+is none; an unknown host never falls back to a default) — or refuses an
+unknown key. `check` parses the file and exits `0`, or prints every fault
+with its line number and exits `2`.
+
+The parser refuses the WHOLE file, naming every faulty line, on: a line that
+is not a `host:` row, a name outside the allowed characters, a host listed
+twice, a key outside the four, a key given twice on a row, a value that is
+not a decimal integer from 0 to 64, or a row with no keys. A file that
+cannot be read is a refusal too, not an empty pool.
+
+The owner's value wins (plan 0286, ADR-0035). `limit` and `list` answer from
+the `host_setting` row the owner set with `set`, then from `config/hosts.conf`,
+then 0. `set` and `unset` load `bin/fleet-config` and call its one host write
+path; this program never writes SQL. When `fleet.db` cannot be read, the
+answer is the last one read, kept in `host-limits.last.json` in the fleet
+directory (ADR-0035 §2: not zero, not unlimited), and only without that file
+does it come from `config/hosts.conf`; `list` names the source of every
+value and `limit` says on stderr when it is not a plain read. `set` refuses a
+host with no row here: enrolment stays a reviewed row. See docs/host-limits.md.
+
+FLEET_HOSTS_CONF overrides the config path — the test seam, the same way
+`fleet-svc` has FLEET_SERVICES_CONF. There is no environment seam for a
+LIMIT: a machine takes work because a reviewed row in this file says so,
+never because of what happened to be exported in the caller's shell.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+_KEYS = ("xcode", "ci", "ci-linux", "sims")
+_ROW_RE = re.compile(r"^host:\s*(\S+)\s*(.*)$")
+_NAME_RE = re.compile(r"^[a-z0-9-]+\Z")
+_VALUE_RE = re.compile(r"^\d+\Z")
+
+
+def _hosts_conf_path() -> Path:
+    env = os.environ.get("FLEET_HOSTS_CONF")
+    return Path(env) if env else BIN.parent / "config" / "hosts.conf"
+
+
+def _fail(faults, code=2):
+    for f in faults:
+        print(f"fleet-hosts: {f}", file=sys.stderr)
+    sys.exit(code)
+
+
+def _load_rows(path=None):
+    """{"<host>": {key: int}} in file order, or exits (see module docstring)
+    naming every fault — the one place every caller (this program's own
+    verbs, and fleet-sim's import) goes through."""
+    path = Path(path) if path else _hosts_conf_path()
+    try:
+        text = path.read_text()
+    except OSError as e:
+        _fail([f"cannot read {path} ({e.__class__.__name__})"])
+    rows = {}
+    faults = []
+    seen = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _ROW_RE.match(line)
+        if not m:
+            faults.append(f"{path}:{lineno}: not a 'host: <name> ...' row: {raw!r}")
+            continue
+        name, rest = m.group(1), m.group(2)
+        if not _NAME_RE.match(name):
+            faults.append(f"{path}:{lineno}: {name!r} is not a valid host name "
+                         "(lower-case letters, digits, '-')")
+            continue
+        if name in seen:
+            faults.append(f"{path}:{lineno}: duplicate host {name!r}")
+            continue
+        fields = {}
+        row_bad = False
+        for tok in rest.split():
+            if "=" not in tok:
+                faults.append(f"{path}:{lineno}: bad field {tok!r} (want key=value)")
+                row_bad = True
+                continue
+            k, v = tok.split("=", 1)
+            if k not in _KEYS:
+                faults.append(f"{path}:{lineno}: unknown key {k!r} (want one of "
+                             f"{', '.join(_KEYS)})")
+                row_bad = True
+                continue
+            if k in fields:
+                faults.append(f"{path}:{lineno}: key {k!r} given twice")
+                row_bad = True
+                continue
+            if not _VALUE_RE.match(v) or not (0 <= int(v) <= 64):
+                faults.append(f"{path}:{lineno}: value {v!r} for {k!r} is not a "
+                             "decimal integer from 0 to 64")
+                row_bad = True
+                continue
+            fields[k] = int(v)
+        if row_bad:
+            continue
+        if not fields:
+            faults.append(f"{path}:{lineno}: host {name!r} has no keys — a host "
+                         "that takes nothing has no row")
+            continue
+        seen.add(name)
+        rows[name] = fields
+    if faults:
+        _fail(faults)
+    return rows
+
+
+def _config_module():
+    loader = importlib.machinery.SourceFileLoader("_fleet_hosts_config",
+                                                  str(BIN / "fleet-config"))
+    spec = importlib.util.spec_from_loader("_fleet_hosts_config", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _last_path() -> Path:
+    fleet = os.environ.get("EUNOMIA_FLEET_DIR") or str(Path.home() / "dev" / ".fleet")
+    return Path(fleet) / "host-limits.last.json"
+
+
+def _read_last():
+    """{host: {key: int}} from the last successful read, or None."""
+    try:
+        data = json.loads(_last_path().read_text())
+        return {h: {k: int(v) for k, v in kv.items() if k in _KEYS}
+                for h, kv in data["limits"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _write_last(table):
+    """Atomically, and never fatal: a read must not fail for want of a cache."""
+    path = _last_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".host-limits.")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"limits": table}, f, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _resolve(rows):
+    """({host: {key: (value, source)}}, degraded) for every host in `rows`.
+    Source is `owner`, `hosts.conf`, `last-known`, or `hosts.conf` with
+    degraded=True when fleet.db was unreadable and no last file existed."""
+    try:
+        owner = _config_module().resolve_host_setting(None, db_path=None)
+    except Exception:
+        last = _read_last()
+        out = {}
+        for host, fields in rows.items():
+            for key in _KEYS:
+                if last is not None and host in last and key in last[host]:
+                    out.setdefault(host, {})[key] = (last[host][key], "last-known")
+                else:
+                    out.setdefault(host, {})[key] = (fields.get(key, 0), "hosts.conf")
+        return out, ("last-known" if last is not None else "hosts.conf")
+    out, table = {}, {}
+    for host, fields in rows.items():
+        for key in _KEYS:
+            if (host, key) in owner:
+                val, src = owner[(host, key)], "owner"
+            else:
+                val, src = fields.get(key, 0), "hosts.conf"
+            out.setdefault(host, {})[key] = (val, src)
+            table.setdefault(host, {})[key] = val
+    _write_last(table)
+    return out, None
+
+
+def limit(host: str, key: str) -> int:
+    """Programmatic entry point for other tools (fleet-sim): the limit for
+    `host` and `key` — the owner's value, else config/hosts.conf, else 0 for a
+    host with no row or a key absent from its row; when fleet.db cannot be
+    read, the last value read. A fault in the file still ends the caller's
+    process here, the same as a direct run of this program."""
+    return _limit_with_source(host, key)[0]
+
+
+def _limit_with_source(host, key):
+    rows = _load_rows()
+    if host not in rows:
+        return 0, "hosts.conf", None
+    out, degraded = _resolve(rows)
+    val, src = out[host][key]
+    return val, src, degraded
+
+
+def cmd_list() -> int:
+    rows = _load_rows()
+    out, degraded = _resolve(rows)
+    for name in rows:
+        print(name + " " + " ".join(f"{k}={out[name][k][0]}({out[name][k][1]})"
+                                    for k in _KEYS))
+    if degraded:
+        print(f"fleet-hosts: fleet.db unreadable — answering from {degraded}",
+              file=sys.stderr)
+    return 0
+
+
+def cmd_limit(host: str, key: str) -> int:
+    if key not in _KEYS:
+        print(f"fleet-hosts: {key!r} is not a known key (want one of "
+             f"{', '.join(_KEYS)})", file=sys.stderr)
+        sys.exit(2)
+    val, src, degraded = _limit_with_source(host, key)
+    print(val)
+    if degraded:
+        print(f"fleet-hosts: fleet.db unreadable — answered from {src}",
+              file=sys.stderr)
+    return 0
+
+
+def _actor(argv):
+    """(actor, rest): `--actor A` anywhere in argv, default cli:$USER."""
+    rest, actor = [], None
+    it = iter(argv)
+    for a in it:
+        if a == "--actor":
+            actor = next(it, None)
+            if not actor:
+                sys.exit("fleet-hosts: --actor needs a value")
+        else:
+            rest.append(a)
+    return actor or f"cli:{os.environ.get('USER', 'unknown')}", rest
+
+
+def cmd_set(host: str, key: str, n: str, actor: str) -> int:
+    cfg = _config_module()
+    con = cfg.connect()
+    try:
+        changed, value = cfg.set_host_value(con, key, host, n, actor=actor)
+    except (ValueError, cfg.UnknownSetting) as e:
+        print(f"fleet-hosts: {e}", file=sys.stderr)
+        return 2
+    except cfg.LedgerAppendFailed as e:
+        print(f"fleet-hosts: change not made, ledger append failed: {e}",
+              file=sys.stderr)
+        return 1
+    finally:
+        con.close()
+    print(f"{host} {key}={value} ({'set' if changed else 'unchanged'})")
+    return 0
+
+
+def cmd_unset(host: str, key: str, actor: str) -> int:
+    cfg = _config_module()
+    con = cfg.connect()
+    try:
+        removed = cfg.unset_host_value(con, key, host, actor=actor)
+    except (ValueError, cfg.UnknownSetting) as e:
+        print(f"fleet-hosts: {e}", file=sys.stderr)
+        return 2
+    except cfg.LedgerAppendFailed as e:
+        print(f"fleet-hosts: change not made, ledger append failed: {e}",
+              file=sys.stderr)
+        return 1
+    finally:
+        con.close()
+    print(f"{host} {key} {'returned to hosts.conf' if removed else 'had no owner value'}")
+    return 0
+
+
+def cmd_check() -> int:
+    _load_rows()
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["list"]:
+        return cmd_list()
+    if argv == ["check"]:
+        return cmd_check()
+    if len(argv) == 3 and argv[0] == "limit":
+        return cmd_limit(argv[1], argv[2])
+    if argv and argv[0] in ("set", "unset"):
+        actor, rest = _actor(argv)
+        if rest[0] == "set" and len(rest) == 4:
+            return cmd_set(rest[1], rest[2], rest[3], actor)
+        if rest[0] == "unset" and len(rest) == 3:
+            return cmd_unset(rest[1], rest[2], actor)
+    sys.exit("usage: fleet-hosts list|limit <host> <key>|set <host> <kind> <n> "
+             "[--actor A]|unset <host> <kind> [--actor A]|check")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

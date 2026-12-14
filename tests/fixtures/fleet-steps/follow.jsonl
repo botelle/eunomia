@@ -1,0 +1,10 @@
+{"ts": "2026-12-01T00:30:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "ignition", "state": "completed", "pull_request": null}
+{"ts": "2026-12-01T00:30:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "implementation-lane", "state": "running", "pull_request": null}
+{"ts": "2026-12-01T00:31:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "implementation-lane", "state": "completed", "pull_request": null}
+{"ts": "2026-12-01T00:32:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "implementation-session", "state": "running", "pull_request": null}
+{"ts": "2026-12-01T00:34:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "implementation-session", "state": "failed", "pull_request": null}
+{"ts": "2026-12-01T01:00:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "test-lane", "state": "running", "pull_request": null}
+{"ts": "2026-12-01T01:01:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "test-lane", "state": "completed", "pull_request": null}
+{"ts": "2026-12-01T01:02:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "tester", "state": "running", "pull_request": null}
+{"ts": "2026-12-01T01:04:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "tester", "state": "completed", "pull_request": null}
+{"ts": "2026-12-01T01:05:00Z", "repo": "operator/intakeapp", "plan": "0029-a-technical-plan-is-filed-only-after-its-author-reviewed-it", "step": "test-pull-request", "state": "completed", "pull_request": 163}

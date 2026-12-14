@@ -186,6 +186,10 @@ RECORDED = {
         "forgejo": [{"sha": "abc123", "commit": {"message": "x"}}],
         "github": [{"sha": "abc123", "commit": {"message": "x"}}],
     },
+    "compare_commits": {
+        "forgejo": {"total_commits": 1, "commits": [{"sha": "b" * 40}]},
+        "github": {"total_commits": 1, "commits": [{"sha": "b" * 40}]},
+    },
     "get_git_tree": {
         "forgejo": {"sha": "t1", "truncated": False,
                     "tree": [{"path": "plans", "type": "tree", "sha": "t2"}]},
@@ -220,6 +224,7 @@ VERB_CALLS = [
     ("get_repo", ("owner/repo",)),
     ("list_branches", ("owner/repo",)),
     ("list_commits", ("owner/repo",)),
+    ("compare_commits", ("owner/repo", "a" * 40, "b" * 40)),
     ("get_git_tree", ("owner/repo", "t1")),
     ("get_git_blob", ("owner/repo", "b1")),
 ]
@@ -525,3 +530,32 @@ def test_repr_never_carries_the_token_on_either_backend(kind):
     r = repr(forge)
     assert TOKEN not in r
     assert kind in r
+
+
+# ------------------------------------------- compare_commits: full ids only
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("base,head", [
+    ("main", "b" * 40), ("a" * 40, "main"), ("a" * 39, "b" * 40),
+    ("A" * 40, "b" * 40), ("a" * 40, "b" * 40 + "x"), ("a" * 40, None),
+])
+def test_compare_commits_refuses_anything_but_full_commit_ids(kind, base, head):
+    def route(method, path, body):
+        raise AssertionError("a request was made")
+
+    with _stub_server(route) as (srv, url):
+        assert _forge(url, kind).compare_commits("owner/repo", base, head) == (0, None)
+        assert srv.requests == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_compare_commits_asks_the_three_dot_compare_path(kind):
+    seen = {}
+
+    def route(method, path, body):
+        seen["path"] = path
+        return 200, {"total_commits": 0}
+
+    a, b = "a" * 40, "b" * 40
+    with _stub_server(route) as (_, url):
+        _forge(url, kind).compare_commits("owner/repo", a, b)
+    assert seen["path"].endswith(f"/repos/owner/repo/compare/{a}...{b}")

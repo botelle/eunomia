@@ -12,6 +12,8 @@ terminal state, then releasing the lease. Invoked by the watcher with a
 repository, a plan path, and a lease id, or with a single readiness-probe
 flag the watcher polls before it will arm at all.
 
+**Plan 0275 (credential stops carry a phase).** Every `implementer credential rejected…` stop that reaches `plan-failed` ends with ` — before any work` or ` — after work began` after the unchanged `rejected_prefix()` output: the first-run stops compute it with `work_began()`, the fix-round stop, and a `claude_token()` stop wrapped by a merge-main, fix-round or follow-up session, always say `after work began`. A reason with no phase counts as `after work began`.
+
 **Exit codes.**
 - `0`: the readiness probe when nothing is left unbuilt; the only success
   outcome of a real dispatch — the review loop reached approval, the pull
@@ -57,7 +59,11 @@ flag the watcher polls before it will arm at all.
   **not** emit a `plan-failed` event, since it is treated as an operator
   problem rather than a failed plan. Every exit above, once the lease
   activated, passes afterward through a last settling step (plan 0179 D1,
-  ADR-0029): it reads the plan file on `main` and, when that reads `done` or
+  ADR-0029): when the lease record is this run's (its `holder` is this
+  `EUNOMIA_SESSION`) it reads the plan file on `main`; for any other lease
+  (unreadable or missing record, no session, another holder) it makes no forge
+  call, runs no token helper, logs `lease-settled released=0 held=unread` and
+  holds (plan 0277). Otherwise it reads the plan file on `main` and, when that reads `done` or
   `abandoned`, releases the lease there too — recording the fact as the
   release's reason — rather than leaving it held. A lease that would not
   release at that point pages (but, like the steward's own case, emits no
@@ -142,6 +148,14 @@ flag the watcher polls before it will arm at all.
   `triage.json`, and the thread, for an owner-authored two-line
   `Spec-gate-waive: <reason>` / `Head: <sha>` exception scoped to the exact
   head.
+- The steward's acks (plan 0272): a comment consumes an id only when its body
+  begins with the `ack()` header, the ack marker on line one and `Ack: #<id>`
+  alone on line two; an `Ack:` line later in a body consumes nothing. A bare
+  `unfreeze`, with or without Minos's signature line, is acked as a grant and
+  never run. A frozen-branch ack carries the owner's whole instruction in the
+  fenced `unfreeze` block, unless it matches a `fleet-leak-watch` `FINDINGS` or
+  `PARANOID_FINDINGS` shape, in which case the text is withheld and the shapes
+  are named.
 - Event `plan-failed`, `detail` carrying the plan id, lease id,
   reason, and optionally a log/transcript reference, pull request number,
   or round count. Only the one stop that finishes with no verified marked
@@ -160,7 +174,11 @@ flag the watcher polls before it will arm at all.
   implementer session stops on a structured question instead of guessing:
   `detail` carries the plan id, question id, `section`, `question`,
   `why`, `options` (`[]` when the implementer offered none), `blocking`,
-  and `where` (the pull request or issue the question was posted on).
+  and `where` (the pull request or issue the question was posted on). The
+  text fields are the implementer's strings after redaction, not verbatim
+  (plan 0271): a question carrying a high-signal secret shape stops the plan
+  with `plan-question carried a secret`; one carrying only a noisy shape such
+  as a 40-hex commit id is posted with `[redacted:long-hex]` in its place.
 - Database: writes none of the fleet's own tables directly; the lease
   record itself is only touched by spawning the separate lease-activation
   and lease-release tools.
@@ -197,3 +215,65 @@ markdown; the two "ledger" comment types carry a machine-readable anchor
 so a later run can parse its own prior state back out of the thread
 rather than relying on any local file.
 
+**`RUNNERS`, at import (plan 0262).** Seven Claude seats (`sub-sonnet`,
+`sub-opus`, `sub-fable`, `sub-opus-5-5`, `sub-sonnet-5`, `api-sonnet`,
+`sub-haiku`) declare a `follows` field naming the Claude family
+(`fable`/`opus`/`sonnet`/`haiku`) their `model` is kept in step with.
+Resolved once, when this module is imported, from `bin/fleet-families`'
+`model_for` — never per dispatch, so a run never starts one version and
+reports another. A missing, locked or malformed `fleet.db` gives every
+follower its own literal SEED instead, never an exception: this module is
+imported by fleet-watch, mopsus, fleet-models and most of the test suite,
+so the import itself must never fail or block on that database. Every
+other runner declares `follows=""` and is never touched by this.
+
+**An Auto implementer seat (plan 0264 D2).** `resolved_implementer_env`
+resolves an `auto-<tier>` stored value through `fleet-models`'
+`resolve_auto(launch=True)` before the dispatch's first phase, filling
+`EUNOMIA_IMPL_RUNNER` with the concrete runner it picked — the raw
+`auto-…` value never reaches `route_implementer`. `resolve_phase_runner`
+does the same before every later phase in the same lease (a fix round, a
+follow-up, a merge-main retry, an owner instruction): an `EUNOMIA_IMPL_RUNNER`
+override or a seat still holding a concrete runner returns `route`/`cred`
+unchanged, and only an `auto-…` seat with no override is re-resolved, since
+a long-running lease can cross a subscription reset. A re-resolution is
+never placed directly as `RUNNERS[name]` — the new name is run back
+through `route_implementer` itself, so a later phase's pick gets exactly
+the first phase's checks: the zone allowlist (ADR-0006 §7), the credential
+it needs, `check_open_weights_box`, and the policy/path-deny gate (plan
+0203 D1), never a bypass that could send a private-zone plan's text to a
+cloud runner mid-lease. A hold reached either way (`fleet-watch`'s own
+pre-dispatch check already resolves the seat before this process is ever
+spawned, so this is the race that check closes, not the common case)
+blocks and polls at `steward_poll_secs()`, holding the lease, until a
+fresh reading qualifies — never on a timer. `seat_spend`'s implementer
+branch and its reviewer-position loop, `review_quota_hold` and
+`_cihost_review_seat` all resolve a
+stored `auto-…` value through `resolve_auto`'s read mode before judging it
+— a held slot spends no account and is read as unresolved, never
+`SEAT_UNKNOWN`. `expected_reviewers` and `_lane_review_seat` are unchanged:
+neither reads a seat's runner name at all.
+
+**Page classes (plan 0283).** Before it sends, `notify` asks `config/pages.conf` (through `bin/pagepolicy.py`) for the page's class. A `page` is sent as before. A `digest` or `log` page is not sent: its row is still written to the shared page log, with `delivered: false`, the class as `detail`, and a `class` key, and the function returns true so no caller retries a page that was deliberately not sent. Every row the log receives carries `class`. An unclassified title is a `page`. `page_class` and `hold_back` are the two helpers the other senders reuse; `record_page` adds the `class` key to every row it writes.
+
+**Plan 0278.** The deferred-findings comment is the union, de-duplicated by
+finding text, of the MEDIUM and LOW findings of every review at the approved
+head, not only the newest. Fix-round and CI-fix prompts carry every plan hint
+(ADR-0032 §2); `plan_pull_requests` also returns a closed, unmerged pull request a
+returned one names as `re-land of #N` when #N changed the same plan file, up to
+three steps back (the title's last mention first, since `bin/fleet-rebase` appends
+one per re-land; else the body's). `_lane_review_seat` falls back from `lane_reviewer` to
+`code_reviewer` exactly where operator/talos `dispatch-review.py` does (commit
+7a37598); `expected_reviewers` refuses a second reviewer at ordinal 3 or higher
+(reading the position from the reviews' provenance trailers is plan 0298's). The steward
+runs `fleet-meet` and `fleet-triage` as child processes in their own process
+group, polled each cycle (one at a time, `MEET_TIMEOUT` each), so owner
+instructions are read at the usual interval; the children's group is killed when
+the steward ends or is terminated. Exit 1 of `fleet-meet` pages "refused" once; exit
+4, a timeout or an `OSError` is retried after `MEET_RETRY_SECS` and pages "failed"
+once per head after three in a row. `fleet-triage` exits 0 and 3 end the step;
+any other exit is a refusal, paged once, as before plan 0278 (retrying a triage
+failure is plan 0298's). `meeting-triage` is written before `fleet-triage`
+starts and `meeting-triaged` when it ends. `findings_current` also returns false
+when a `not_run` lane has a new head or a human approval at its head, or when
+the caller passes a lane in neither `lanes` nor `not_run`.

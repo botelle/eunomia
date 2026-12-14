@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""fleet-alarm — send one push through angelia, and nothing else (plan 0301).
+
+Reads a title (first line) and a body (the rest) from stdin and sends them
+through angelia, the way `bin/orchestrator`'s `send_angelia` does. Exit 0
+when delivered, 1 when not (or when stdin holds no title). It prints only the
+outcome and the channel's status, never the token or the body.
+
+It exists for the day `bin/orchestrator`, `bin/fleet-watch` or `bin/fleetlib.py`
+will not load, so the page that says so cannot go through them: it uses only
+the standard library and loads no file from `bin/`. It does not consult
+`config/pages.conf`, so what it is given is always pushed. There is no ntfy
+fallback and it never reads FLEET_NTFY_URL.
+
+Environment: FLEET_ANGELIA_URL, FLEET_ANGELIA_APP, FLEET_ANGELIA_USER
+(default `operator`), FLEET_ANGELIA_TOKEN_CMD — the same four `send_angelia`
+reads. Guard: none today — plan 0313 plans to watch this file but is not shipped, and it is not on
+ENFORCING by owner decision (2026-12-07) and runs with the merger's
+environment. Delivery is judged from angelia's `sent` count: at least one.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+# Calls out of this repository (ADR-0022; eunomia is not a contract repository,
+# so these comments are the evidence), the same two `bin/orchestrator`'s
+# `send_angelia` relies on:
+# * Token helper, run via FLEET_ANGELIA_TOKEN_CMD: operator/hosttools,
+#   bin/fetch-angelia-token.sh, last changed at 2a7329b (verified unchanged on
+#   hosttools origin/main 2026-12-08). Contract relied on: no arguments, reads
+#   the app id from FLEET_ANGELIA_APP, exits 0 with the token as the last
+#   non-blank stdout line, inside 60 s.
+# * Endpoint: operator/angelia, angelia/main.py `POST /api/v1/send`, verified at
+#   7509ade (origin/main 2026-12-08; the route is unchanged since 556dfd2).
+#   Contract relied on: headers X-Angelia-App / X-Angelia-Token, JSON
+#   {"user", "payload": {"title", "body"}} (title and body non-empty), answer a
+#   JSON object whose `sent` count is the number of devices reached; HTTP 404
+#   means no device registered.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the request carries the service token, and a
+    redirect would hand it to whatever host answered. A 3xx is a failure."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _token():
+    cmd = os.environ.get("FLEET_ANGELIA_TOKEN_CMD", "").strip()
+    if not cmd:
+        return None
+    try:
+        r = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not lines:
+        return None
+    return lines[-1]
+
+
+def send(title, body, timeout=10):
+    """(delivered, detail); `detail` never carries the token or the body."""
+    base = os.environ.get("FLEET_ANGELIA_URL", "").strip().rstrip("/")
+    app = os.environ.get("FLEET_ANGELIA_APP", "").strip()
+    user = os.environ.get("FLEET_ANGELIA_USER", "operator").strip()
+    if not base or not app:
+        return False, "angelia not configured (FLEET_ANGELIA_URL/APP unset)"
+    token = _token()
+    if not token:
+        return False, "angelia token unavailable"
+    payload = json.dumps({"user": user, "payload": {"title": title, "body": body}}).encode()
+    req = urllib.request.Request(
+        f"{base}/api/v1/send", data=payload, method="POST",
+        headers={"Content-Type": "application/json",
+                 "X-Angelia-App": app, "X-Angelia-Token": token})
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            code = resp.status
+    except urllib.error.HTTPError as e:
+        return False, ("no device registered for this app and user"
+                       if e.code == 404 else f"HTTP {e.code}")
+    except Exception as e:                                # noqa: BLE001
+        return False, e.__class__.__name__
+    try:
+        counts = json.loads(raw)
+    except ValueError:
+        return False, f"HTTP {code} with an unreadable body"
+    sent = counts.get("sent") if isinstance(counts, dict) else None
+    if not isinstance(sent, int) or sent < 1:
+        return False, f"HTTP {code} but sent={sent!r}, delivered to nobody"
+    return True, f"sent={sent}"
+
+
+def main():
+    title, _, body = sys.stdin.read().partition("\n")
+    title = title.strip()
+    if not title:
+        print("fleet-alarm: not delivered: no title on stdin")
+        return 1
+    delivered, detail = send(title, body)
+    print(f"fleet-alarm: {'delivered' if delivered else 'not delivered'}: {detail}")
+    return 0 if delivered else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

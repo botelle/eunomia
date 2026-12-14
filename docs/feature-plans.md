@@ -189,6 +189,12 @@ Nothing automatic moves a plan along this line. `draft → ready` is a human act
 and `ready → done` is written by the implementer in its own work pull request —
 the reviewer changes neither, and merging changes neither.
 
+A deliberate partial build instead leaves the plan `ready` and carries
+`Plan-partial: <id>` in the PR body, followed on the next line by
+`Remainder: <a plan id, or "§5 of the plan">`. The `eunomia/plan-status` check
+reads both lines ([plan-status.md](plan-status.md)): a marked PR that neither
+sets its plan `done` nor says this is red.
+
 That is exactly why the default matters. Filing at `draft` puts the
 authorisation in a *second* pull request, and the flip cannot be pushed into the
 first once it is approved. In one session that cost two re-lands (talos #39 →

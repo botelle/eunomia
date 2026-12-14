@@ -119,14 +119,37 @@ def test_a_malformed_block_is_one_plan_failed_and_posts_nothing(tmp_path, result
     assert forge.comments == [] and forge.issues == []
 
 
+GHP = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+
+
 def test_a_secret_in_the_question_is_refused_and_never_recorded(tmp_path):
     mod, calls, forge, rc = _go(
-        tmp_path, _block(dict(GOOD, question=f"is {S.TOKEN} right?")),
+        tmp_path, _block(dict(GOOD, question=f"is {GHP} right?")),
         [S._pull(n=5)])
     assert [(e[0], e[2]["reason"]) for e in calls["emit"]] == [
         ("plan-failed", "plan-question carried a secret")]
     assert forge.comments == [] and forge.issues == []
-    assert S.TOKEN not in json.dumps(calls["emit"])
+    assert GHP not in json.dumps(calls["emit"])
+
+
+def test_a_commit_id_in_the_question_is_posted_redacted_and_does_not_stop_the_plan(tmp_path):
+    # plan 0271 D3: a 40-hex run is the paranoid set only. It no longer fails the
+    # plan, but it is redacted from the comment and the event (a Forgejo PAT
+    # looks the same).
+    sha = S.TOKEN
+    mod, calls, forge, rc = _go(
+        tmp_path, _block(dict(GOOD, why=f"head {sha} has two tables",
+                              options=[f"as of {sha}", "b"])),
+        [S._pull(n=5)])
+    assert rc == 1
+    assert [e[0] for e in calls["emit"]] == ["plan-question"]
+    d = calls["emit"][0][2]
+    assert d["why"] == "head [redacted:long-hex] has two tables"
+    assert d["options"] == ["as of [redacted:long-hex]", "b"]
+    (n, body), = forge.comments
+    assert "[redacted:long-hex]" in body
+    assert sha not in body and sha not in json.dumps(calls["emit"])
+    assert _held(mod)
 
 
 def test_no_block_takes_todays_path(tmp_path):

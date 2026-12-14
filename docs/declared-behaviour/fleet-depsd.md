@@ -21,11 +21,29 @@ one itself. `serve` (resident) runs a SECOND worker loop, on its own
 thread, that reconciles a bounded slice of
 the enrolled registry (a resumable cursor in `fleet.db`, recovering a
 missed delivery) and then claims and dispatches a bounded worker pass
-through `bin/fleet-plan-review`'s own `_claim_jobs()`/`_dispatch_one()` —
+through `bin/fleet-plan-review`'s own `_claim_jobs()`/`_check_one()`/`_spend_one()` —
 never a restated claim or dispatch path. This loop is deliberately separate
 from the one that triggers `recompute()`, so a slow or waiting review can
 never delay push processing. See docs/depsd.md and
 docs/plan-review-dispatch.md.
+
+Plan 0267: a `pull_request` lifecycle delivery for an enrolled repository
+also records `(repo, number)`; a third worker thread, never the HTTP or
+recompute thread, runs `bin/fleet-deps pr <repo> <number>` as a subprocess
+for each recorded pair, one at a time, with a timeout. A repeat of a waiting
+pair collapses into one run; a non-zero exit or timeout is logged and not
+retried (the `fleet-deps once` sweep is the backstop). This service never
+holds mergebot's token.
+
+Plan 0282: `serve` (resident) ends its own loop once the eunomia worktree it
+was loaded from has moved to a clean, reviewed commit (`fleet-watch`'s own
+`_restart_check`) and nothing it started is still running — no child
+process, neither worker thread mid-pass, and no review spend thread. The check
+runs even while a review is in flight; once it admits a restart the review pass
+claims no job and starts no spend (plan 0320), and a decline leaves reviews
+running for as long as it lasts. It ends through the same
+shutdown path a signal uses, so the service lease and lock file are
+released, and exits `75` so launchd relaunches it on the new code.
 
 **Exit codes.**
 - `0`: `attestations` printed its listing; `serve --once` completed one
@@ -33,6 +51,8 @@ docs/plan-review-dispatch.md.
 - `1`: `attestations` on an unreadable store; `serve` (resident) refused to
   start because its service lease is held elsewhere, or the lock file is
   held by another instance on this host.
+- `75`: `serve` ended its own loop because its pin moved to a clean, reviewed
+  commit; launchd relaunches it on the new code.
 - `2`: argparse's own code on a missing or unrecognised subcommand
   (including `attest`/`revoke`, which do not exist), or a configuration
   value outside its accepted range (a wildcard bind address; a poll interval
@@ -59,7 +79,7 @@ docs/plan-review-dispatch.md.
   none of `followup_item`/`followup_issue`/`followup_decision`/
   `followup_decision_change`'s storage. The POST reads its body to exactly
   its `Content-Length`, capped at 64 KiB; an oversized or lengthless body is
-  `413` and the connection is closed.
+  `413` with `Connection: close`, and the connection is closed.
 - `serve` writes a wake file per `(repo, plan)` whose last hold clears,
   under the fleet state directory's `wake/` spool, for `bin/fleet-watch` to
   consume.
@@ -84,24 +104,38 @@ docs/plan-review-dispatch.md.
   already established, never a second one here. `serve` (resident) also
   owns `plan_review_reconcile_cursor` outright (one row, advanced one
   bounded slice of the enrolled registry per pass) and, through
-  `bin/fleet-plan-review`'s own `_claim_jobs()`/`_dispatch_one()`, claims
-  and may dispatch plan-review jobs the same way that file's own `worker`
+  `bin/fleet-plan-review`'s own `_claim_jobs()`/`_check_one()`/`_spend_one()`,
+  claims and may dispatch plan-review jobs the same way that file's own `worker`
   subcommand does — this file adds no second writer of `plan_review_job`
-  either. One check runs only here, between the claim and `_dispatch_one`:
-  `bin/orchestrator`'s `review_quota_hold`, which `_dispatch_one` itself
+  either. A job whose check step takes its review pool slots has its spend step
+  run on a thread of its own with its own database connection, so reviews run
+  in parallel up to each pool's size (`review_slots`); the pass claims one job
+  at a time, immediately before that job's own check, at most
+  `_REVIEW_WORKER_CLAIMS_PER_PASS` (24, a bound on forge reads) per pass, and
+  ends when nothing is left. Once every pool is full it claims at most
+  `_REVIEW_WORKER_CLAIMS_WHEN_FULL` (4) more jobs, only to reach one that needs
+  no pool. A job that only lacks a slot is returned to
+  `queued` (action `wait`); an older waiting job reserves the pools it needs
+  against younger jobs in the same pass. A held job that has spent an attempt is not claimed again for
+  `DISPATCH_RETRY_BACKOFF_SECONDS` (300), so a transient failure cannot use up
+  its attempts in consecutive passes. A finished spend sets `review_dirty`.
+  `review_busy` stays set while the pass or any spend thread runs. One check
+  runs only here, between the claim and the pools: `bin/orchestrator`'s
+  `review_quota_hold`, which the check step itself
   never calls — holding (no attempt spent) while the owner's
   session/weekly/model gates are closed, since this wake, unlike a
   hand-run `fleet-plan-review worker`, fires unattended. It also never
-  reclaims the one job still ready after holding it within the SAME pass,
-  so a transient failure spends at most one of `MAX_DISPATCH_ATTEMPTS`
-  before the next, separately-timed pass.
+  selects a job twice within the SAME pass, so a transient failure spends at
+  most one of `MAX_DISPATCH_ATTEMPTS` before the next, separately-timed pass. A
+  free slot is never permission to spend: the gate holds first.
 - Forge: beyond `recompute()`'s own reads, a `pull_request` delivery reads
   the pull request once (its current head) and, unless it is already a
-  draft, closed or merged, its changed-file list (to confirm the change is
-  plan-only before any row is written); the reconciliation pass pages
+  closed or merged, or a draft that is not a test lane (plan 0258: every open
+  pull request is queued, code changes and lanes included, so no changed-file
+  list is read before a row is written); the reconciliation pass pages
   through each chosen repository's open pull requests (bounded per pass —
-  see docs/depsd.md) and reads every one's changed-file list the same way;
-  a dispatched job may post a plan review to the pull request under the
+  see docs/depsd.md) and applies the same rule to each;
+  a dispatched job may post a review to the pull request under the
   fleet's existing reviewer identity, exactly as `bin/fleet-plan-review
   worker` posting one itself would.
 - Subprocesses: plan 0189's worker pass, through `bin/fleet-plan-review`'s
@@ -113,12 +147,12 @@ docs/plan-review-dispatch.md.
   beside `recompute()`'s own read-only watch token and the webhook secret
   and attest token documented above, and the only one of the four that can
   write to a repository. A dispatched job, through
-  `bin/fleet-plan-review`'s `_dispatch_one()` and `bin/orchestrator`'s
+  `bin/fleet-plan-review`'s `_spend_one()` and `bin/orchestrator`'s
   `dispatch_review()`, spawns `dispatch-review.py` as a subprocess (given
   `--post --no-followups`) — this is the one place that actually posts the
   review; this process never reads or logs that credential itself, and
   never reads a verdict from the subprocess's own output, only from the
-  forge afterward (`bin/fleet-plan-review`'s own `_dispatch_one`).
+  forge afterward (`bin/fleet-plan-review`'s own `_spend_one`).
 - Stdout: `attestations` prints one line per attested slug (slug, latest
   actor, note) or the `--json` array, and `no dependency_attestation rows`
   when the table is empty; `serve --once` prints the holds and wakes it

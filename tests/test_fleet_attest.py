@@ -4,6 +4,7 @@ bare repository standing in for operator/recordstore."""
 import http.server
 import importlib.machinery
 import importlib.util
+import datetime as dt
 import json
 import os
 import re
@@ -273,10 +274,41 @@ def test_planted_direct_push_is_unrecorded_and_its_record_clears_it(rig, capsys)
     rc, excs, _ = check(rig, capsys)
     e = only(excs)
     assert (e["check"], e["class"]) == ("A1", "unrecorded")
-    assert e["id"] == f"A1-demo--app-{sha[:12]}"
+    assert e["id"] == f"A1-unrecorded-demo--app-{sha[:12]}"
     rig.record(good_record(REPO, sha, files=["bin/sneak"]))
     rc, excs, _ = check(rig, capsys)
     assert excs == []
+
+
+def test_an_unrecorded_commit_seen_under_its_old_id_is_paged_again_not_swallowed(rig, capsys, tmp_path):
+    """Plan 0278 D8: the old `A1-<repo>-<sha12>` id is also what "no start SHA"
+    paged for a tip, so a seen old id cannot say the commit itself was paged.
+    A second page on upgrade is safe; a page never sent is not."""
+    prior_report(rig)
+    sha = rig.app.commit({"bin/sneak": "s\n"}, "direct push")
+    seen = tmp_path / "seen.json"
+    seen.write_text(json.dumps([f"A1-demo--app-{sha[:12]}"]))
+    _, excs, _ = check(rig, capsys)
+    new_id = f"A1-unrecorded-demo--app-{sha[:12]}"
+    assert only(excs)["id"] == new_id
+    assert len(rig.pages) == 1
+    assert new_id in json.loads(seen.read_text())
+
+
+def test_a_rewrite_is_not_disposed_by_an_old_form_file_of_the_tip(rig, tmp_path):
+    m = rig.mod
+    clone = tmp_path / "clones" / REPO.replace("/", "--")
+    sh("git", "init", "-q", "-b", "main", str(clone))
+    sh("git", "commit", "-q", "--allow-empty", "-m", "one", cwd=clone)
+    tip = sh("git", "rev-parse", "HEAD", cwd=clone)
+    m.clones_dir = lambda: tmp_path / "clones"
+    ev = tmp_path / "ev"
+    (ev / "dispositions").mkdir(parents=True)
+    (ev / "dispositions" / f"{m.legacy_exc_id('A1', REPO, tip[:12])}.md").write_text("old\n")
+    e = m.exc("A1", "history-rewritten", REPO, f"{'a' * 12}..{tip[:12]}", "gone", legacy_tip=tip)
+    e["legacy_id"] = None                           # as the walk builds it
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open" and "ambiguous" in e["detail"]
 
 
 def test_old_dated_commit_not_reachable_from_start_is_still_walked(rig, capsys):
@@ -483,7 +515,27 @@ def test_a6_edit_to_its_own_plan_body_fails(rig, capsys):
 
 
 def test_a6_tests_pr_passes_only_inside_the_lane(rig, capsys):
-    assert a6_case(rig, capsys, ["tests/lane/a.py"], {"tests/lane/a.py": "t\n"}) == []
+    # a `tests` PR has no plan by construction: `Tests-for:` is not `Plan:`
+    prior_report(rig)
+    sha = rig.app.commit({"tests/lane/a.py": "t\n"}, "merge")
+    rig.record(good_record(REPO, sha, files=["tests/lane/a.py"], plan=None))
+    assert check(rig, capsys)[1] == []
+
+
+def test_a2_agent_merge_with_no_plan_and_a_file_outside_the_lane_is_still_raised(rig, capsys):
+    prior_report(rig)
+    sha = rig.app.commit({"tests/lane/a.py": "t\n", "bin/x": "x\n"}, "merge")
+    rig.record(good_record(REPO, sha, files=["tests/lane/a.py", "bin/x"], plan=None))
+    got = {(e["check"], e["class"]) for e in check(rig, capsys)[1]}
+    assert ("A2", "rule") in got
+
+
+def test_a2_still_runs_a3_to_a5_for_a_tests_pr(rig, capsys):
+    prior_report(rig)
+    sha = rig.app.commit({"tests/lane/a.py": "t\n"}, "merge")
+    rig.record(good_record(REPO, sha, files=["tests/lane/a.py"], plan=None, reviews=[]))
+    got = {e["check"] for e in check(rig, capsys)[1]}
+    assert got == {"A3"}
 
 
 # ------------------------------------------------------------------------ A7
@@ -492,20 +544,102 @@ def test_a7_autonomy_change_in_the_period_is_a_control_change(rig, capsys):
     rig.add_autonomy(REPO, "critical", "2026-10-04T00:00:00Z")
     e = only(check(rig, capsys)[1])
     assert (e["check"], e["class"], e["repo"]) == ("A7", "control-change", REPO)
-    assert re.fullmatch(r"A7-demo--app-[0-9a-f]{12}", e["id"])
+    assert re.fullmatch(r"A7-control-change-demo--app-[A-Za-z0-9._-]+", e["id"])
+
+
+def _snapshots(rig):
+    d = rig.spool / "protection" / REPO
+    return sorted(d.iterdir()) if d.is_dir() else []
+
+
+def _publish(rig):
+    """What `fleet-record publish` does for A7: the spool's snapshots become
+    evidence, at their own names, and leave the spool."""
+    rig.add_evidence({f"protection/{REPO}/{p.name}": p.read_text() for p in _snapshots(rig)})
+    for p in _snapshots(rig):
+        p.unlink()
+
+
+def _clock(rig):
+    t = [dt.datetime(2026, 10, 3, 0, 0, tzinfo=dt.timezone.utc)]
+
+    def tick():
+        t[0] += dt.timedelta(minutes=1)
+        return t[0]
+    rig.mod._now = tick
 
 
 def test_a7_protection_change_is_a_control_change_and_first_snapshot_is_not(rig, capsys):
     prior_report(rig)
+    _clock(rig)
     assert check(rig, capsys)[1] == []
-    path = rig.spool / "protection" / f"{REPO}.json"
+    (path,) = _snapshots(rig)
+    assert re.fullmatch(rf"2026\d{{4}}T\d{{6}}Z-[0-9a-f]{{12}}\.json", path.name)
     assert json.loads(path.read_text())["rule"]["required_approvals"] == 2
     assert "updated_unix" not in path.read_text()
-    rig.add_evidence({f"protection/{REPO}.json": path.read_text()})
-    assert check(rig, capsys)[1] == []
+    _publish(rig)
+    assert check(rig, capsys)[1] == [] and _snapshots(rig) == []
     rig.world.protection[REPO][0]["required_approvals"] = 0
     e = only(check(rig, capsys)[1])
     assert (e["check"], e["class"]) == ("A7", "control-change")
+
+
+def test_a7_two_changes_in_a_row_write_two_files_and_raise_one_each(rig, capsys):
+    prior_report(rig)
+    _clock(rig)
+    check(rig, capsys)
+    for approvals in (0, 1):
+        _publish(rig)
+        rig.world.protection[REPO][0]["required_approvals"] = approvals
+        e = only(check(rig, capsys)[1])
+        assert e["class"] == "control-change"
+        assert len(_snapshots(rig)) == 1
+    _publish(rig)
+    assert check(rig, capsys)[1] == []         # refreshes the evidence checkout
+    published = sorted(((rig.tmp / "ev-clone") / "protection" / REPO).iterdir())
+    assert len(published) == 3 and len({p.name for p in published}) == 3
+
+
+def test_a7_an_unchanged_rule_after_a_change_writes_nothing(rig, capsys):
+    prior_report(rig)
+    _clock(rig)
+    check(rig, capsys)
+    _publish(rig)
+    rig.world.protection[REPO][0]["required_approvals"] = 0
+    check(rig, capsys)
+    # not yet published: the spool is read too
+    assert check(rig, capsys)[1] == [] and len(_snapshots(rig)) == 1
+    _publish(rig)
+    assert check(rig, capsys)[1] == [] and _snapshots(rig) == []
+
+
+def test_a7_a_return_to_the_first_rule_is_a_control_change(rig, capsys):
+    prior_report(rig)
+    _clock(rig)
+    check(rig, capsys)
+    _publish(rig)
+    rig.world.protection[REPO][0]["required_approvals"] = 0
+    check(rig, capsys)
+    _publish(rig)
+    rig.world.protection[REPO][0]["required_approvals"] = 2
+    e = only(check(rig, capsys)[1])
+    assert e["class"] == "control-change"
+    assert len(_snapshots(rig)) == 1
+
+
+def test_a7_a_legacy_single_file_baseline_is_read_as_the_last_snapshot(rig, capsys):
+    prior_report(rig)
+    _clock(rig)
+    check(rig, capsys)
+    (path,) = _snapshots(rig)
+    legacy = path.read_text()
+    path.unlink()
+    rig.add_evidence({f"protection/{REPO}.json": legacy})
+    assert check(rig, capsys)[1] == [] and _snapshots(rig) == []
+    rig.world.protection[REPO][0]["required_approvals"] = 0
+    e = only(check(rig, capsys)[1])
+    assert e["class"] == "control-change"
+    assert ((rig.tmp / "ev-clone") / "protection" / f"{REPO}.json").read_text() == legacy
 
 
 # ------------------------------------------------------------------------ A8
@@ -542,6 +676,47 @@ def test_a_disposition_file_marks_the_exception_disposed_and_it_is_not_paged(rig
     rig.add_evidence({f"dispositions/A1-demo--app-{sha[:12]}.md": "owner pushed this\n"})
     excs = check(rig, capsys)[1]
     assert only(excs)["status"] == "disposed" and rig.pages == []
+
+
+def test_a_new_form_disposition_file_disposes_too(rig, capsys):
+    prior_report(rig)
+    sha = rig.app.commit({"bin/sneak": "s\n"}, "direct push")
+    rig.add_evidence({f"dispositions/A1-unrecorded-demo--app-{sha[:12]}.md": "owner\n"})
+    assert only(check(rig, capsys)[1])["status"] == "disposed"
+
+
+def test_the_class_is_in_the_id_so_a_rewritten_tip_and_an_unrecorded_push_differ(rig):
+    m = rig.mod
+    a = m.exc("A1", "unrecorded", REPO, "abcdef012345", "x")
+    b = m.exc("A1", "history-rewritten", REPO, "111111111111..abcdef012345", "y",
+              legacy_key="abcdef012345")
+    assert a["id"] != b["id"] and a["legacy_id"] == b["legacy_id"]
+
+
+def test_an_old_form_disposition_that_matches_two_exceptions_disposes_neither(rig, tmp_path):
+    m = rig.mod
+    a = m.exc("A1", "unrecorded", REPO, "abcdef012345", "x")
+    b = m.exc("A1", "history-rewritten", REPO, "111111111111..abcdef012345", "y",
+              legacy_key="abcdef012345")
+    ev = tmp_path / "ev"
+    (ev / "dispositions").mkdir(parents=True)
+    (ev / "dispositions" / f"{a['legacy_id']}.md").write_text("old\n")
+    m.apply_dispositions(ev, [a, b])
+    assert a["status"] == b["status"] == "open"
+    assert "ambiguous" in a["detail"] and a["legacy_id"] in a["detail"]
+    m.apply_dispositions(ev, [m.exc("A1", "unrecorded", REPO, "abcdef012345", "x")])  # one match
+    one = m.exc("A1", "unrecorded", REPO, "abcdef012345", "x")
+    m.apply_dispositions(ev, [one])
+    assert one["status"] == "disposed"
+
+
+def test_no_start_sha_keeps_one_id_across_tips_and_pages_once(rig, capsys):
+    prior_report(rig, **{REPO: rig.app.base})
+    ids1 = [e["id"] for e in check(rig, capsys)[1] if e["repo"] == OLD]
+    rig.old.commit({"bin/more": "m\n"}, "tip moves")
+    ids2 = [e["id"] for e in check(rig, capsys)[1] if e["repo"] == OLD]
+    assert ids1 == ids2 and len(ids1) == 1 and ids1[0].endswith("-nostart")
+    assert len(rig.pages) == 1
 
 
 def test_check_pages_once_per_run_and_only_for_unseen_exceptions(rig, capsys):
@@ -675,3 +850,77 @@ def test_the_check_table_matches_the_documents_control_table_and_the_schema():
     for cid, mine in attest.CHECKS.items():
         for f in mine["fields"]:
             assert f in rows[cid][1]
+
+
+def test_a_nostart_old_form_file_keyed_to_an_earlier_tip_is_ambiguous_and_disposes_nothing(rig, tmp_path):
+    """An old-form A1 id has no class: a per-commit (unrecorded push) disposition
+    of an ancestor has the same name, so it must not dispose "no start SHA"."""
+    m = rig.mod
+    clone = tmp_path / "clones" / REPO.replace("/", "--")
+    sh("git", "init", "-q", "-b", "main", str(clone))
+    sh("git", "commit", "-q", "--allow-empty", "-m", "one", cwd=clone)
+    old = sh("git", "rev-parse", "HEAD", cwd=clone)
+    sh("git", "commit", "-q", "--allow-empty", "-m", "two", cwd=clone)
+    tip = sh("git", "rev-parse", "HEAD", cwd=clone)
+    m.clones_dir = lambda: tmp_path / "clones"
+    ev = tmp_path / "ev"
+    (ev / "dispositions").mkdir(parents=True)
+    f = ev / "dispositions" / f"{m.legacy_exc_id('A1', REPO, old[:12])}.md"
+    f.write_text("old\n")
+    # an ancestor's file is named only when an earlier report recorded that id
+    # for a lasting condition; otherwise it is plainly a per-commit disposition
+    def nostart():
+        e = m.exc("A1", "rule", REPO, "nostart", "no start SHA", legacy_tip=tip)
+        e["legacy_id"] = None                       # as the walk builds it
+        return e
+    e = nostart()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open" and "ambiguous" not in e["detail"]
+    (rig.spool / "reports").mkdir(parents=True, exist_ok=True)
+    (rig.spool / "reports" / "2026-08.json").write_text(json.dumps({"exceptions": [
+        {"check": "A1", "repo": REPO, "class": "rule", "id": f.stem}]}))
+    e = nostart()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open" and "ambiguous" in e["detail"] and f.name in e["detail"]
+    assert e["id"] + ".md" in e["detail"]          # names the file that would dispose it
+    (rig.spool / "reports" / "2026-08.json").unlink()
+    (ev / "dispositions" / f"{e['id']}.md").write_text("accepted\n")
+    e = nostart()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "disposed"
+    (ev / "dispositions" / f"{e['id']}.md").unlink()
+    f.unlink()
+    (ev / "dispositions" / f"{m.legacy_exc_id('A1', REPO, 'f' * 12)}.md").write_text("x\n")
+    e = nostart()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open"            # a commit that is not in the tip's history
+    # a file keyed to the CURRENT tip may be that commit's own per-commit
+    # disposition: just as ambiguous as one keyed to an earlier tip
+    g = ev / "dispositions" / f"{m.legacy_exc_id('A1', REPO, tip[:12])}.md"
+    g.write_text("tip\n")
+    e = nostart()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open" and "ambiguous" in e["detail"] and g.name in e["detail"]
+
+
+def test_an_old_form_file_of_a_former_nostart_tip_does_not_dispose_that_commit(rig, tmp_path):
+    """The file was written for "no start SHA" at tip X; once --from is supplied X
+    is an unrecorded commit with the same old id, and must stay open."""
+    m = rig.mod
+    ev = tmp_path / "ev"
+    (ev / "dispositions").mkdir(parents=True)
+    x = "c" * 12
+    f = ev / "dispositions" / f"{m.legacy_exc_id('A1', REPO, x)}.md"
+    f.write_text("old\n")
+
+    def unrecorded():
+        return m.exc("A1", "unrecorded", REPO, x, "direct push")
+    e = unrecorded()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "disposed"                # no report says otherwise
+    (rig.spool / "reports").mkdir(parents=True, exist_ok=True)
+    (rig.spool / "reports" / "2026-08.json").write_text(json.dumps({"exceptions": [
+        {"check": "A1", "repo": REPO, "class": "rule", "id": f.stem}]}))
+    e = unrecorded()
+    m.apply_dispositions(ev, [e])
+    assert e["status"] == "open" and "ambiguous" in e["detail"]

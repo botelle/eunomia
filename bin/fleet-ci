@@ -28,14 +28,14 @@ stamp (see fleet-collect's newer-database refusal). To ingest, run the collector
 
 WHAT IS STORED, AND WHY THIS MUCH.
   * every task, as metadata, from Forgejo's task list — `/actions/tasks`;
-  * a BODY only for a task that did not succeed, from cihost's actions_log.
+  * a BODY only for a task that did not succeed, from the forge host's actions_log.
 On the day this was designed the host held 2,679 task logs, 27 MB compressed,
 against a 54 MB fleet.db: storing every body roughly doubles the database to
 carry output for runs that succeeded and that nobody reads. Metadata says what
 ran and what happened; only a failure has a "why".
 
-THE ONE-SSH RULE. The ledger host is opshost and the logs are on cihost, and
-nothing opens an opshost->cihost master. macOS's TIME_WAIT is 30 s against a
+THE ONE-SSH RULE. The ledger host is opshost and the logs are on the forge host, and
+nothing opens a master from opshost to it. macOS's TIME_WAIT is 30 s against a
 120-second cycle, so one dial per cycle is 0.25 sockets in TIME_WAIT on average
 and 720 dials a day; the 2026-08 incident was ~90,000. So `sync` makes exactly
 ONE ssh per cycle, with no master (ControlMaster=no, ControlPath=none — a user's
@@ -43,7 +43,7 @@ ssh_config cannot quietly turn one into a mux), carrying every log it wants over
 that one connection. Needing more than one connection per cycle is a different
 change, not a stretch of this one.
 
-DECOMPRESSION HAPPENS ON CIHOST, by absolute path (/opt/homebrew/bin/zstd), in
+DECOMPRESSION HAPPENS ON THE FORGE HOST, by absolute path (/opt/homebrew/bin/zstd), in
 a small stdlib script sent as the ssh command. `command -v zstd` cannot be
 trusted on either side — launchd and ssh both hand a process a PATH with no brew
 — and the pinned interpreter here is /usr/bin/python3 (3.9), which has no
@@ -101,9 +101,11 @@ FORGEJO_URL = (os.environ.get("FLEET_FORGEJO_URL", "").strip().rstrip("/")
                or "http://forge.example:3000")
 OWNER = os.environ.get("FLEET_FORGE_OWNER", "operator")
 
-# The host that holds Forgejo's actions_log. `local` reads this machine's own
-# tree (a dev box, or the test suite) and dials nothing.
-LOG_HOST = os.environ.get("FLEET_CI_LOG_HOST", "cihost")
+# The host that holds Forgejo's actions_log: an ssh alias for the machine Forgejo
+# runs on (forgehost, 192.0.2.10, since 2026-11-29; cihost before that). Not
+# forge.example, which ssh pins to Forgejo's own git port. `local` reads this
+# machine's own tree (a dev box, or the test suite) and dials nothing.
+LOG_HOST = os.environ.get("FLEET_CI_LOG_HOST", "forgehost")
 LOG_ROOT = os.environ.get("FLEET_CI_LOG_ROOT",
                           "/opt/homebrew/var/forgejo/data/actions_log")
 # By absolute path, on purpose — see the module docstring.
@@ -804,7 +806,7 @@ def _record_sync(con, repo, error, when):
 def sync(con, forge=None, repos=None):
     """One sweep of the CI source. Returns
     {"summary": str, "failures": [str]} and never raises for an environmental
-    reason — Forgejo down, a missing token, cihost unreachable are failures in
+    reason — Forgejo down, a missing token, the forge host unreachable are failures in
     the report, recorded per repo, not exceptions.
 
     `forge` and `repos` are for callers that already have them (the tests);

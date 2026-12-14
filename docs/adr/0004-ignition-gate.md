@@ -259,7 +259,10 @@ TERM the wrong process, two of them the operator's own live session.
   and neither is in scope here.
   *(Closed on autonomous repositories by [ADR-0019](0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md)
   §4, 2026-09-29: the only agent that merges requires both reviewers' approvals at head.
-  In the actors table, step 3 (plan merge) and step 9 (test PRs) stay human everywhere.
+  In the actors table, step 3 (plan merge) stays human everywhere. Step 9 (test PRs) stays
+  human on critical repositories, and on autonomous ones the merger merges a `tests` PR on
+  the same two approvals as code (ADR-0019 §4; corrected 2026-12-10, this note said step 9
+  stayed human everywhere).
   Step 11 stays human on critical repositories, and on autonomous ones becomes mergebot's
   merge. Scheduled auto-merge (the Revision above) stays available to the owner only.)*
 - **A new refusal surface that is not the plan's fault.** An unreadable review list, a

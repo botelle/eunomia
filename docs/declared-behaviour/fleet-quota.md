@@ -13,7 +13,13 @@ subcommand closes. `observe`, `close`, `open`, `check` and `status` read one
 local file and never contact a network service; `probe-review-path` also reads
 the review dispatcher's published call contract (`FLEET_REVIEW_CONTRACT`) and
 execs the pinned programs (`FLEET_REVIEW_PINS`) as subprocesses with the
-token-helper variables removed from their environment. `qualify <repo>
+token-helper variables removed from their environment. It never runs a contract
+call whose argv contains `--launch`, whatever its rule: it checks the program is
+executable and names the call under `not run, --launch` (plan 0237). A
+contract whose only call under a rule the probe knows is a `--launch` call
+reads as "cannot judge", not "ok" (plan 0264 D7): `--launch` is never run,
+so such a contract leaves the probe nothing it can actually execute.
+`qualify <repo>
 <position> <runner> [--json]` (plan 0236) answers whether that seat's
 subscription may take new Auto work now — read-only, from the same cached
 snapshot and the gate rows, with no probe and no write; nothing routes on

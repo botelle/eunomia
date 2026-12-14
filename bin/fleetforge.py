@@ -55,6 +55,7 @@ import http.client
 import importlib.machinery
 import importlib.util
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -116,6 +117,9 @@ def _int_or_none(n):
         return int(n)
     except (TypeError, ValueError):
         return None
+
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _split_repo(repo):
@@ -235,6 +239,9 @@ class _ForgejoBackend:
 
     def get_commit_pull(self, owner, name, sha):
         return "GET", f"/repos/{owner}/{name}/commits/{sha}/pull", None, None
+
+    def compare_commits(self, owner, name, base, head):
+        return "GET", f"/repos/{owner}/{name}/compare/{base}...{head}", None, None
 
     def get_commit_status(self, owner, name, sha):
         return "GET", f"/repos/{owner}/{name}/commits/{sha}/status", None, None
@@ -424,6 +431,9 @@ class _GithubBackend:
         # GitHub's sibling returns a LIST of pulls, not one object.
         return "GET", f"/repos/{owner}/{name}/commits/{sha}/pulls", None, None
 
+    def compare_commits(self, owner, name, base, head):
+        return "GET", f"/repos/{owner}/{name}/compare/{base}...{head}", None, None
+
     def get_commit_status(self, owner, name, sha):
         return "GET", f"/repos/{owner}/{name}/commits/{sha}/status", None, None
 
@@ -466,7 +476,8 @@ _BACKENDS = {"forgejo": _ForgejoBackend, "github": _GithubBackend}
 
 
 class Forge:
-    """Two backends, `forgejo` and `github`, behind the same eleven verbs.
+    """Two backends, `forgejo` and `github`, behind the same verbs (the read verbs, the write verbs
+    below, and `merge_pull`, which `bin/fleet-merge` calls).
     The constructor is the only place `kind` is looked at — every verb below
     just asks `self._backend` to shape its request, so a third backend is a
     third class and nothing else in this module (or, per plan 0052's
@@ -859,7 +870,8 @@ class Forge:
     def create_issue_comment(self, repo, n, body):
         """Post a comment on a PR's issue thread.
 
-        The ONLY write verb this module has besides post_status, and it is here
+        One of this module's write verbs (as are post_status, edit_pull_body,
+        create_pull and merge_pull), and it is here
         because plan 0011's loop must leave its iteration ledger and its failure
         report where a successor process can read them without a local file it
         may not have. It cannot approve anything: Forgejo's review verdicts live
@@ -941,6 +953,21 @@ class Forge:
         owner, name = ow
         return self._dispatch(self._backend.get_commit_pull(
             _quote(owner), _quote(name), _quote(str(sha))))
+
+    def compare_commits(self, repo, base, head):
+        """`(status, body)` of comparing two commits; `body["total_commits"]`
+        is the number of commits in `head` that `base` lacks. Full 40-hex
+        commit ids only: the endpoint also takes branch names, whose answer
+        moves between two reads of one check, so anything else is refused
+        as `(0, None)` before a request is made."""
+        ow = _split_repo(repo)
+        if ow is None or not (isinstance(base, str) and isinstance(head, str)
+                              and _FULL_SHA_RE.match(base)
+                              and _FULL_SHA_RE.match(head)):
+            return 0, None
+        owner, name = ow
+        return self._dispatch(self._backend.compare_commits(
+            _quote(owner), _quote(name), base, head))
 
     def post_status(self, repo, sha, state, description, context):
         ow = _split_repo(repo)

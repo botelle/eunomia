@@ -322,7 +322,7 @@ def test_plan_with_readme_and_screenshots_resolves_plan_reviewer_not_skipped(wor
     "docs/screenshots/x.svg",   # an SVG is XML a browser executes, not a raster
     "docs/x.png",               # a PNG outside docs/screenshots/ is not covered
 ])
-def test_non_screenshot_binary_resolves_code_reviewer_and_is_skipped(world, non_screenshot_path):
+def test_non_screenshot_binary_resolves_code_reviewer_and_is_dispatched(world, non_screenshot_path):
     repo, pr, sha = "operator/x", 102, "102" * 14
     world.forge.set_pull(repo, pr, sha)
     world.forge.set_files(repo, pr, [
@@ -336,8 +336,9 @@ def test_non_screenshot_binary_resolves_code_reviewer_and_is_skipped(world, non_
     job_id = _enqueue(con, repo, pr, sha)
     _claim_and_run(con, job_id)
     state, reason, _ = _state_of(con, job_id)
-    assert state == "skipped" and "not a plan filing" in reason
-    assert world.dispatch_count() == 0
+    # Plan 0258 D1: no longer skipped — judged at code_reviewer and dispatched.
+    assert state == "done"
+    assert world.dispatch_count() == 1
 
 
 def test_png_renamed_out_of_screenshots_is_judged_by_both_names_and_mixed(world):
@@ -569,7 +570,7 @@ def test_unenrolled_repo_is_skipped(world):
     assert world.dispatch_count() == 0
 
 
-def test_mixed_change_is_skipped_as_not_a_plan_filing(world):
+def test_mixed_change_is_judged_at_code_reviewer(world):
     repo, pr, sha = "operator/x", 32, "1" * 40
     world.forge.set_pull(repo, pr, sha)
     world.forge.set_files(repo, pr, [{"filename": "plans/0032-x.md", "status": "added"},
@@ -578,8 +579,9 @@ def test_mixed_change_is_skipped_as_not_a_plan_filing(world):
     job_id = _enqueue(con, repo, pr, sha)
     _claim_and_run(con, job_id)
     state, reason, _ = _state_of(con, job_id)
-    assert state == "skipped" and "not a plan filing" in reason
-    assert world.dispatch_count() == 0
+    # Plan 0258 D1: no longer skipped — judged at code_reviewer and dispatched.
+    assert state == "done"
+    assert world.dispatch_count() == 1
 
 
 # --------------------------------------------------------------------------
@@ -874,7 +876,7 @@ def test_both_seats_already_posted_is_done_with_no_spend(world):
     job_id = _enqueue(con, repo, pr, sha)
     _claim_and_run(con, job_id)
     state, reason, _ = _state_of(con, job_id)
-    assert state == "done" and "every configured plan-reviewer seat" in reason
+    assert state == "done" and "every configured plan_reviewer seat" in reason
     assert world.dispatch_count() == 0
 
 
@@ -1037,11 +1039,21 @@ def test_unsupported_failure_is_bounded_then_failed_with_actionable_detail(world
     con = world.connect()
     job_id = _enqueue(con, repo, pr, sha)
 
+    def age():
+        # a failed attempt is not retried until the backoff has passed
+        con.execute("UPDATE plan_review_job SET updated_at = updated_at - ? WHERE id=?",
+                    (fpr.DISPATCH_RETRY_BACKOFF_SECONDS + 1, job_id))
+        con.commit()
+
     for _ in range(fpr.MAX_DISPATCH_ATTEMPTS - 1):
         jobs = fpr._claim_jobs(con, "w1", limit=5, claim_ttl=1800)
         fpr._dispatch_one(con, jobs[0], "w1")
         state, _reason, _attempts = _state_of(con, job_id)
         assert state == "held"
+        # the very next pass finds nothing: a transient failure cannot burn every
+        # attempt in consecutive passes
+        assert fpr._claim_jobs(con, "w1", limit=5, claim_ttl=1800) == []
+        age()
 
     jobs = fpr._claim_jobs(con, "w1", limit=5, claim_ttl=1800)
     fpr._dispatch_one(con, jobs[0], "w1")
@@ -1122,10 +1134,10 @@ def test_worker_releases_a_job_whose_dispatch_one_raised_and_continues(world, mo
 
     real_dispatch_one = fpr._dispatch_one
 
-    def flaky(con, job, holder):
+    def flaky(con, job, holder, **kw):
         if job["pr"] == 95:
             raise RuntimeError("simulated crash mid-dispatch")
-        return real_dispatch_one(con, job, holder)
+        return real_dispatch_one(con, job, holder, **kw)
 
     monkeypatch.setattr(fpr, "_dispatch_one", flaky)
     assert fpr.cmd_worker(_WorkerArgs(world.db)) == 0

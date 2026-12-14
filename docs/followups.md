@@ -46,8 +46,9 @@ Re-triage of an unchanged issue never displaces a first triage. The tiers read
 comment order, never `updated_at`, which moves on every comment, the owner's
 `keep` included.
 
-Per issue, one read-only session runs on a fresh shallow checkout of `<repo>@main`
-under ADR-0005's reader vector: an empty temp cwd outside any repository,
+Per issue, one read-only session runs. For a Claude-harnessed runner, it runs on a
+fresh shallow checkout of `<repo>@main` under ADR-0005's reader vector: an empty
+temp cwd outside any repository,
 `--add-dir <checkout>`, `--restricted`, `--tools Read,Grep,Glob`,
 `--strict-mcp-config`, a hooks-only `--settings` string re-applying
 `fleet-secret-guard`, and no `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`. There
@@ -61,20 +62,38 @@ explicit override passed in-process (a test seam), then `FLEET_FOLLOWUP_RUNNER`
 `EUNOMIA_IMPL_RUNNER` sits above `implementer`), then the seat itself, then this
 program's own prior default, `sub-sonnet` — so an installation that configures
 neither behaves exactly as it did before the seat existed. A local runner is
-refused outright. A non-Claude runner is refused too: the reader vector above is
-a `claude` CLI session with a pinned `--model`, and a non-Claude runner would
-need its own confined-reader sandbox, which does not exist yet (plan 0185 tried
-to build one for `mediator` and was reverted when review found its confinement
-unmeasured; tracked on eunomia #1271) — refused with that reason rather than run
-unconfined.
+refused outright.
 
-The session authenticates with the vault's Claude token, fetched once per run
-through `bin/orchestrator`'s `claude_token()` (`FLEET_CLAUDE_TOKEN_CMD`, plan
-0116) and put only in the child's environment. There is no Keychain fallback:
-a failed fetch stops the run before any session, and no issue is marked as
-failed for it. A session that fails for any other reason — a timeout, an
-authentication error, a crash — has that reason, not just "no output", in
-`followups.log`.
+A non-Claude runner is Claude's reader vector (above) only if it is Claude —
+otherwise it runs through operator/talos's own confined harness instead, never
+a second sandbox built here (plan 0185 tried that for `mediator` and was
+reverted when review found its confinement unmeasured; tracked on eunomia
+#1271). A codex, muse or antigravity runner is allowed only when talos's own
+`repo_access_state(<harness>)` — the state `dispatch-review.py` computes from
+the owner's filed probe evidence against the installed wrapper, profile,
+broker and CLI (talos `reviewer-uid/README.md` §10) — reports "ok". With no
+evidence filed for that harness yet, or evidence that is filed but does not
+match what is installed, the runner is refused with the reason named above:
+no fallback to a Claude runner, and no silent change-only downgrade. A harness
+becomes eligible only by the owner running talos's probe for it
+(`probe-repo-access.py`) and filing and installing its evidence
+(`reviewer-facts/repo-access-evidence.json`); as of plan 0256, no harness has
+done so. Once one is eligible, the triage sends one job — the same prompt, the
+same JSON-verdict parsing, the same batch and failure handling as a Claude
+session — through talos's `review_subscription_ordinal`, over a full checkout
+placed where talos's wrapper accepts one; `fleet-followups` logs the harness
+it selected, and nothing from the prompt, the issue or a token.
+
+A Claude session authenticates with the vault's Claude token, fetched lazily —
+the first time a picked repo actually resolves to a Claude-harnessed runner, so
+a batch that picks only codex/muse/antigravity repos never fetches it — through
+`bin/orchestrator`'s `claude_token()` (`FLEET_CLAUDE_TOKEN_CMD`, plan 0116) and
+put only in the child's environment. There is no Keychain fallback: a failed
+fetch stops the run before any further Claude session, and no issue is marked
+as failed for it. A codex/muse/antigravity session carries no such token: it
+authenticates as whatever account talos's reviewer-uid wrapper already runs
+as. A session that fails for any other reason — a timeout, an authentication
+error, a crash — has that reason, not just "no output", in `followups.log`.
 
 ## What the wrapper checks
 

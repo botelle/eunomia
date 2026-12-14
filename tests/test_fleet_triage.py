@@ -347,14 +347,23 @@ class World:
                 "rationale": "the document says never; the code reads the forge"}
 
     # ---------------------------------------------------------- fake claude
-    def set_claude(self, doc=None, stdout=None, rc=0, hang=False):
-        if stdout is None:
-            stdout = json.dumps({"type": "result", "is_error": False,
-                                 "result": json.dumps(doc if doc is not None else self.good_doc()),
-                                 "modelUsage": {"claude-opus-4-8": {"outputTokens": 10}},
-                                 "usage": {"output_tokens": 10}}) + "\n"
+    def set_claude(self, doc=None, stdout=None, rc=0, hang=False, stdouts=None, rcs=None):
+        """`stdouts`/`rcs` (plan 0229 D3), each a list indexed by spawn
+        count so far (clamped to the last entry once exhausted) — lets a
+        test give the first attempt a bad answer and a later one a good
+        one, to drive the retry-once path. `stdout`/`rc` stay the single-
+        attempt shorthand every existing test uses."""
+        if stdouts is None:
+            if stdout is None:
+                stdout = json.dumps({"type": "result", "is_error": False,
+                                     "result": json.dumps(doc if doc is not None else self.good_doc()),
+                                     "modelUsage": {"claude-opus-4-8": {"outputTokens": 10}},
+                                     "usage": {"output_tokens": 10}}) + "\n"
+            stdouts = [stdout]
+        if rcs is None:
+            rcs = [rc] * len(stdouts)
         self.claude_cfg.write_text(json.dumps({
-            "stdout": stdout, "rc": rc, "hang": hang, "capture": str(self.capture),
+            "stdouts": stdouts, "rcs": rcs, "hang": hang, "capture": str(self.capture),
             "read": ["impl/bin/mopsus", "lanes/sub-opus/tests/lane/test_x.py",
                      "impl/SENTINEL_OTHER.txt", "impl/docs/outside-link"]}))
 
@@ -391,13 +400,18 @@ for rel in cfg["read"]:
         cap["read"][rel] = open(rel).read()
     except OSError:
         cap["read"][rel] = None
+try:
+    idx = sum(1 for _ in open(cfg["capture"]))
+except OSError:
+    idx = 0
+idx = min(idx, len(cfg["stdouts"]) - 1)
 with open(cfg["capture"], "a") as f:
     f.write(json.dumps(cap) + "\\n")
 if cfg["hang"]:
     import time
     time.sleep(60)
-sys.stdout.write(cfg["stdout"])
-sys.exit(cfg["rc"])
+sys.stdout.write(cfg["stdouts"][idx])
+sys.exit(cfg["rcs"][idx])
 '''
 
 
@@ -597,6 +611,35 @@ def test_gate_zone_control_reads_main_when_public_and_passes(tmp_path):
     orch = lane_mod._orchestrator_module()
     store = _zone_store(tmp_path, main_zone="public", impl_zone="private")
     assert mod.gate_zone(REPO, PLAN, orch, store) == "public"
+
+
+def _shadowed_store(tmp_path, kind):
+    """`main` says private; an `impl` branch says public; a ref named
+    `origin/main` (a tag or a local branch) points at the public commit."""
+    store = _zone_store(tmp_path, main_zone="private", impl_zone="public")
+    sha = _git(["rev-parse", "origin/impl"], store).stdout.strip()
+    if kind == "tag":
+        _git(["tag", "origin/main", sha], store)
+    else:
+        _git(["branch", "origin/main", sha], store)
+    return store
+
+
+@pytest.mark.parametrize("kind,ref", [("tag", "refs/tags/origin/main"),
+                                      ("branch", "refs/heads/origin/main")])
+def test_gate_zone_refuses_a_ref_that_shadows_origin_main(tmp_path, kind, ref):
+    orch = lane_mod._orchestrator_module()
+    store = _shadowed_store(tmp_path, kind)
+    with pytest.raises(mod.Refuse, match=ref):
+        mod.gate_zone(REPO, PLAN, orch, store)
+
+
+def test_gate_zone_without_a_shadowing_ref_reads_private_and_refuses_on_zone(tmp_path):
+    orch = lane_mod._orchestrator_module()
+    store = _zone_store(tmp_path, main_zone="private", impl_zone="public")
+    _git(["fetch", "-q", "origin", "impl:refs/remotes/origin/impl"], store)
+    with pytest.raises(mod.Refuse, match="not 'public'"):
+        mod.gate_zone(REPO, PLAN, orch, store)
 
 
 def test_an_unset_mediator_refuses_and_names_the_owners_command(tmp_path, monkeypatch, pages, capsys):
@@ -1223,7 +1266,7 @@ def test_no_post_prints_the_comment_and_posts_nothing(world, capsys):
 
 
 # =============================================================== failure reports
-def _failure_case(world, capsys, **claude):
+def _failure_case(world, capsys, expect_spawns=1, expect_attempts=None, **claude):
     world.write_findings()
     world.set_claude(**claude)
     rc = triage(world)
@@ -1233,8 +1276,10 @@ def _failure_case(world, capsys, **claude):
     assert mod._cell("::test_fail") in tail and mod._cell("::test_skip") in tail
     assert "### Classified" not in body
     assert "test_ok" not in tail and "test\\_ok" not in tail
-    assert json.loads((world.meet_dir / "triage.json").read_text())["failure"]
-    assert world.spawns() == 1
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert rec["failure"]
+    assert rec["attempts"] == (expect_attempts if expect_attempts is not None else expect_spawns)
+    assert world.spawns() == expect_spawns
     assert_no_status_or_review(world)
     return body
 
@@ -1249,19 +1294,42 @@ def test_a_triager_that_exits_non_zero_still_reports(world, capsys):
 
 
 def test_a_triager_that_returns_a_non_schema_document_still_reports(world, capsys):
+    # D3 (plan 0229): a document that fails the schema is RETRYABLE — a
+    # second, identical spawn, same prompt and directory, before this gives
+    # up — so this one canned bad answer, replayed by the fake claude on
+    # both calls, costs two spawns and `attempts: 2`.
     out = json.dumps({"type": "result", "is_error": False, "result": json.dumps({"verdict": "fine"})}) + "\n"
-    assert "meeting-triage.schema.json" in _failure_case(world, capsys, stdout=out)
+    assert "meeting-triage.schema.json" in _failure_case(world, capsys, stdout=out, expect_spawns=2)
 
 
 def test_a_triager_that_returns_prose_still_reports(world, capsys):
+    # D3: "did not parse" is the other retryable failure.
     out = json.dumps({"type": "result", "is_error": False, "result": "I looked and it seems fine."}) + "\n"
-    assert "did not parse" in _failure_case(world, capsys, stdout=out)
+    assert "did not parse" in _failure_case(world, capsys, stdout=out, expect_spawns=2)
 
 
 def test_a_document_with_a_bad_class_is_a_schema_failure(world, capsys):
     doc = world.good_doc()
     doc["items"][0]["class"] = "probably-fine"
-    assert "meeting-triage.schema.json" in _failure_case(world, capsys, doc=doc)
+    assert "meeting-triage.schema.json" in _failure_case(world, capsys, doc=doc, expect_spawns=2)
+
+
+def test_an_unparseable_output_then_a_valid_one_triages_normally_with_two_attempts(world):
+    # D3: the first attempt's output does not parse; a second, identical
+    # spawn (same prompt, same directory) then succeeds, and the run
+    # triages normally — `attempts: 2` on a run that never reaches exit 3.
+    bad = json.dumps({"type": "result", "is_error": False, "result": "nope, not parseable"}) + "\n"
+    good = json.dumps({"type": "result", "is_error": False, "result": json.dumps(world.good_doc()),
+                       "modelUsage": {"claude-opus-4-8": {"outputTokens": 10}},
+                       "usage": {"output_tokens": 10}}) + "\n"
+    world.set_claude(stdouts=[bad, good])
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.spawns() == 2
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert rec["attempts"] == 2 and not rec["failure"]
+    body = _posted_body(world)
+    assert "### Classified" in body
 
 
 def test_a_triager_that_says_undetermined_is_a_finding_not_a_failure(world):
@@ -1417,12 +1485,19 @@ def test_a_triager_failure_pages_once_and_comments_the_lane_without_closing_or_f
     world.write_findings()
     world.set_claude(rc=1, stdout="boom: the triager crashed\n")
     assert triage(world) == 3
-    assert world.lane_patches == [] and world.issue_creates == []
+    assert world.lane_patches == []
     assert len(world.lane_comments) == 1
     assert len(world.pages) == 1
     assert "undetermined" in world.pages[0][0]
     rec = json.loads((world.meet_dir / "triage.json").read_text())
     assert rec["dispositions"][0]["action"] == "undetermined"
+    # D3: a separate issue from `Lane-defects-for:` — never "filing" a
+    # defect, just recording that this lane needs a person's decision.
+    assert len(world.issue_creates) == 1
+    issue = world.issue_creates[0]
+    assert issue["body"].startswith(f"Lane-undetermined-for: {PLAN}")
+    assert "Lane-defects-for:" not in issue["body"]
+    assert f"<!-- lane={LANE_PR} digest=" in issue["body"]
 
 
 def test_a_hand_rerun_of_a_failed_triage_digest_does_not_repage_or_repost_the_lane_comment(world):
@@ -1622,9 +1697,40 @@ def test_a_refused_lane_with_no_tests_pages_as_undetermined_not_as_all_passed(wo
     assert "could not classify" in world.lane_comments[0]["body"]
     assert len(world.pages) == 1
     assert "undetermined" in world.pages[0][0]
-    assert world.issue_creates == []
+    assert len(world.issue_creates) == 1
+    assert world.issue_creates[0]["body"].startswith(f"Lane-undetermined-for: {PLAN}")
     rec = json.loads((world.meet_dir / "triage.json").read_text())
     assert rec["dispositions"][0]["action"] == "undetermined"
+
+
+def test_undetermined_issue_write_retried_after_failure_without_repaging(world, monkeypatch):
+    """Round-2 finding 4 (plan 0229 D3): the undetermined issue-line write
+    must be retried on a later run even though the "lane(s) undetermined"
+    page for this digest has already gone out once — conflating the two
+    into one `paged` flag meant a write that failed once was abandoned for
+    good, with no second page ever telling anyone to look."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    doc = world.findings(tests=[])
+    doc["lanes"][0]["run"] = {"outcome": "refused", "pytest_exit": None, "duration_s": 0.0,
+                              "reason": "the sandbox denied the lane's working directory"}
+    doc["all_passed"] = False
+    world.write_findings(doc)
+    world.issue_create_status = 500
+    assert triage(world) == 0
+    # The batch "lane(s) undetermined" page, plus the write's own failure
+    # page (the usual D2a shape every other disposition write has).
+    assert len(world.pages) == 2
+    assert world.issue_creates == []
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert "issue" in rec["dispositions"][0]["pending"]
+
+    world.issue_create_status = 201
+    assert triage(world) == 0
+    assert len(world.pages) == 2, "no new page once the retried write succeeds"
+    assert len(world.issue_creates) == 1
+    assert world.issue_creates[0]["body"].startswith(f"Lane-undetermined-for: {PLAN}")
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert "issue" not in rec["dispositions"][0]["pending"]
 
 
 def test_a_meeting_where_no_test_ran_never_sends_the_no_defect_notice(world):
@@ -2066,7 +2172,7 @@ def test_meeting_step_does_not_run_fleet_triage_when_findings_are_current(tmp_pa
 
     def boom(name, args, timeout=0):
         raise AssertionError(f"run_program({name!r}) must not run when findings are current")
-    monkeypatch.setattr(orch, "run_program", boom)
+    monkeypatch.setattr(orch, "start_program", boom)
     orch.meeting_step(REPO, PLAN, IMPL_PR, forge, mod.fleetforge, set())
 
 
@@ -2781,3 +2887,36 @@ def test_live_the_pinned_argv_reads_inside_and_not_outside_and_the_control_reads
     assert "--restricted" in pinned and "--restricted" not in control
     assert "CANARY-outside" in ask(control,
                                    f"Use Read on {outside} and reply with its exact contents.")
+
+
+# ============================================ plan 0278 D12: the document named
+def _prompt_for(impl_dir):
+    return mod.build_prompt("0001-x", "a" * 40, [], {}, [], [], impl_dir=impl_dir)
+
+
+def test_the_prompt_names_the_declared_behaviour_directory_when_that_is_what_exists(tmp_path):
+    (tmp_path / "docs" / "declared-behaviour").mkdir(parents=True)
+    p = _prompt_for(tmp_path)
+    assert "docs/declared-behaviour/" in p and "declared-behaviour.md" not in p
+
+
+def test_the_prompt_names_the_single_file_when_that_is_what_exists(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "declared-behaviour.md").write_text("x")
+    assert "docs/declared-behaviour.md" in _prompt_for(tmp_path)
+
+
+def test_the_prompt_says_there_is_none_when_neither_exists(tmp_path):
+    (tmp_path / "docs").mkdir()
+    assert "no declared-behaviour document in this repository" in _prompt_for(tmp_path)
+
+
+def test_a_document_written_before_the_covers_caps_is_still_triaged(world):
+    """`findings_current` calls such a document current, so it is never re-met;
+    refusing it here would leave it neither triaged nor replaced (plan 0278)."""
+    tests = [world._t("test_ok", "pass", "passed", None)]
+    tests[0]["covers"] = [f"D{i}" for i in range(40)]
+    tests[0]["covers_unknown"] = ["x" * 200]
+    world.write_findings(world.findings(tests=tests))
+    doc, _raw = mod.gate_findings(REPO, PLAN, world.impl_sha, world.meet_dir)
+    assert len(doc["lanes"][0]["tests"][0]["covers"]) == 40

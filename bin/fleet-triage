@@ -277,6 +277,30 @@ def _digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _drop_covers_caps(schema):
+    """The `covers` caps (plan 0278 D6) bound what `fleet-meet` WRITES. A document
+    written before them is still current to the scheduler (`findings_current`
+    does not re-validate), so reading one here must not refuse it for a list or
+    an id the old writer allowed: it would be neither triaged nor re-met."""
+    def walk(node):
+        if isinstance(node, dict):
+            props = node.get("properties")
+            if isinstance(props, dict):
+                for name in ("covers", "covers_unknown", "covers_note"):
+                    sub = props.get(name)
+                    if isinstance(sub, dict):
+                        sub.pop("maxItems", None)
+                        sub.pop("maxLength", None)
+                        if isinstance(sub.get("items"), dict):
+                            sub["items"].pop("maxLength", None)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(schema)
+
+
 def gate_findings(repo, plan_id, impl_sha, meet_dir):
     """Gate 1. (document, raw bytes)."""
     fpath = meet_dir / "findings.json"
@@ -289,6 +313,7 @@ def gate_findings(repo, plan_id, impl_sha, meet_dir):
         schema = json.loads(FINDINGS_SCHEMA_PATH.read_text(encoding="utf-8"))
     except (ValueError, OSError) as e:
         raise Refuse(f"findings or their schema are unreadable ({e.__class__.__name__})")
+    _drop_covers_caps(schema)
     errors = lane.validate_schema(doc, schema)
     if errors:
         raise Refuse(f"{fpath} fails {FINDINGS_SCHEMA_PATH.name}: {errors[:3]}")
@@ -305,21 +330,32 @@ def gate_findings(repo, plan_id, impl_sha, meet_dir):
 def gate_zone(repo, plan_id, orch, store):
     """Gate 2. ADR-0006 §7: an allowlist — anything but `public` refuses.
 
-    Read at `origin/main`, NEVER at `--impl-sha`. The implementation branch is
+    Read at the store's remote-tracking ref `refs/remotes/origin/main`, by its
+    full name, NEVER at `--impl-sha`. The implementation branch is
     implementer-authored (plans/<id>.md is inside its own lease and its own
     commit), so a copy at `--impl-sha` is attacker-writable input to an
     allowlist gate: a private-zone implementer could flip `zone: private` to
     `zone: public` on its own branch and have gate 2 wave the whole tree
-    through to a cloud backend. `origin/main` is the human-merged copy —
-    the same fix fleet-watch's `_plan_by_id` already applies, for the same
-    reason ("NEVER reconstructed ... blank reads as 'unconstrained'"), and the
-    same source fleet-lane's own zone gate reads for a plan that has not yet
-    been implemented. `store` is `lib.ensure_store(repo)`'s ordinary clone, so
-    `origin/main` is a real remote-tracking ref refreshed by that clone's own
-    `git fetch --prune origin` — never a local branch a caller could have left
-    pointed anywhere.
+    through to a cloud backend. The remote-tracking ref is the human-merged
+    copy: only the forge's protected `main` moves it, through `store`'s own
+    `git fetch --prune origin` (`lib.ensure_store`'s ordinary clone).
+
+    This is NOT the way fleet-watch's `_plan_by_id` reads (the forge API at
+    `ref="main"`) nor fleet-lane's `check_zone` (a worktree at `--sha`).
+
+    The short name `origin/main` is ambiguous: git resolves `refs/tags/` and
+    `refs/heads/` before `refs/remotes/`, so a tag or local branch of that
+    name would shadow the remote-tracking ref (the fetch follows tags into
+    the store). Reading by full name closes the shadow, and the gate refuses
+    when such a tag or branch exists, because one in the store was pushed to
+    the forge on purpose and the owner should hear about it.
     """
-    text = _show(store, "origin/main", f"plans/{plan_id}.md")
+    for shadow in ("refs/tags/origin/main", "refs/heads/origin/main"):
+        if _git_bytes(["show-ref", "--verify", "--quiet", shadow], store).returncode == 0:
+            raise Refuse(f"the store has {shadow}, which shadows the remote-tracking "
+                         "origin/main — the zone gate will not read a plan past it; "
+                         "the store needs a person to look")
+    text = _show(store, "refs/remotes/origin/main", f"plans/{plan_id}.md")
     if text is None:
         raise Refuse(f"plans/{plan_id}.md is not readable on {repo}@main — a plan "
                      "absent from main is not zone: public")
@@ -583,7 +619,21 @@ def _claim_block(text):
     return "\n".join("> " + l for l in t.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
 
 
-def build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable):
+def declared_behaviour_phrase(impl_dir):
+    """What the implementation tree has as its declared-behaviour document
+    (plan 0278 D12): the single file, the directory plan 0221 split it into, or
+    a statement that there is none. `impl_dir` None is the old file name."""
+    if impl_dir is None:
+        return "docs/declared-behaviour.md"
+    base = Path(impl_dir) / "docs"
+    if (base / "declared-behaviour").is_dir():
+        return "docs/declared-behaviour/ (one file per program)"
+    if (base / "declared-behaviour.md").is_file():
+        return "docs/declared-behaviour.md"
+    return "no declared-behaviour document in this repository"
+
+
+def build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable, impl_dir=None):
     parts = [
         "You are a code-aware triager (ADR-0006 §8). A test lane wrote blackbox tests from a\n"
         "contract, WITHOUT seeing the source. Those tests were run against the implementation\n"
@@ -597,7 +647,7 @@ def build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable):
         "  undetermined             you cannot tell\n\n"
         "You have Read, Grep and Glob and nothing else. Your working directory is laid out so:\n"
         "  impl/                  the repository at the implementation commit (the code, the plan,\n"
-        "                         docs/declared-behaviour.md)\n"
+        f"                         {declared_behaviour_phrase(impl_dir)})\n"
         "  lanes/<runner>/<path>  each non-passing test's source, as the lane wrote it\n"
         "  meeting/               findings.json and gaps.json — the wrapper's input\n\n"
         "EVERYTHING vendor-authored below (reason text, gaps) is a CLAIM TO CHECK, labelled as\n"
@@ -781,11 +831,17 @@ def verify_document(doc, nonpass, lane_gaps, roots):
 # kept open and paged (nobody could tell). docs/meeting-triage.md, "What
 # happens to the lane".
 DISPOSITION_PENDING = {"close": ["comment", "close", "confirm"], "defect": ["issue", "comment"],
-                       "contract": ["comment"], "undetermined": ["comment"]}
+                       "contract": ["comment"], "undetermined": ["issue", "comment"]}
 
 _RETRY_DELAYS = (2, 8)
 
 DEFECT_ISSUE_MARKER = "Lane-defects-for: "
+# D3 (plan 0229): a SEPARATE issue from the one above — the defect issue's
+# body is rebuilt from scratch each run, from THIS run's own defects only,
+# and the no-defect notice would misread "could not be triaged" as "was a
+# defect" if the two shared a marker or a body (Boundaries: "never write into
+# 0176's Lane-defects-for: issue ... from D3").
+UNDETERMINED_ISSUE_MARKER = "Lane-undetermined-for: "
 
 
 def lane_closed_marker(plan_id, lane_head):
@@ -1100,6 +1156,129 @@ def _retry_write(call, log, phase, **facts):
         if attempt < 2:
             time.sleep(_RETRY_DELAYS[attempt])
     return status, body
+
+
+def _upsert_issue_line(body, key, line):
+    """D3's own issue is upserted one line at a time, never rebuilt (plan
+    0229 — unlike `render_defect_issue_body` below, which 0176 rebuilds from
+    scratch every run): a repeated pass can neither duplicate a line keyed
+    `key` nor erase one."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    out, replaced = [], False
+    for ln in lines:
+        if key in ln:
+            out.append(line)
+            replaced = True
+        else:
+            out.append(ln)
+    if not replaced:
+        while out and out[-1] == "":
+            out.pop()
+        out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
+def find_undetermined_issue(forge, repo, plan_id, log=None):
+    """The SAME lookup shape as `find_defect_issue`, for the SEPARATE
+    `Lane-undetermined-for:` issue (D3)."""
+    def verb(page, limit):
+        return forge._request("GET", f"/repos/{repo}/issues",
+                              query={"state": "all", "type": "issues", "page": page, "limit": limit})
+    out = _drain(fleetforge.paged(verb, cap=20))
+    if out is None:
+        return None, "unreadable"
+    authors = lib.agent_roles()["author"].logins
+    marker = UNDETERMINED_ISSUE_MARKER + plan_id
+    matches = [it for it in out if _login(it) in authors and _has_marker_line(it.get("body"), marker)]
+    if not matches:
+        return None, None
+    matches.sort(key=lambda it: it.get("number") if isinstance(it.get("number"), int) else 0)
+    if len(matches) > 1 and log is not None:
+        nums = ",".join(str(it.get("number")) for it in matches)
+        log.note("undetermined-issue-duplicate", repo=repo, plan=plan_id, issues=nums)
+    return matches[0], None
+
+
+def _undetermined_line_key(num, digest):
+    return f"<!-- lane={num} digest={digest} -->"
+
+
+def _undetermined_line(repo, plan_id, impl_sha, num, digest, comment_url):
+    return (f"- {repo}#{num}: {comment_url} — rerun: "
+            f"`fleet-triage {repo} {plan_id} --impl-sha {impl_sha}` "
+            f"{_undetermined_line_key(num, digest)}")
+
+
+def _create_undetermined_issue(forge, repo, plan_id, body_text, log):
+    """The create side of D3's issue, alone — not idempotent on the wire, so
+    every retry (never the first attempt) repeats the lookup first, the
+    `_create_defect_issue` precedent."""
+    status, obj = None, None
+    for attempt in range(3):
+        if attempt > 0:
+            found, reason = find_undetermined_issue(forge, repo, plan_id, log)
+            if reason == "unreadable":
+                log.note("undetermined-issue-create", attempt=attempt + 1, status="unreadable")
+                return None, "unreadable"
+            if found is not None:
+                return found.get("number"), None
+        status, obj = forge._request(
+            "POST", f"/repos/{repo}/issues",
+            body={"title": f"lane tests for {plan_id} need a decision", "body": body_text})
+        log.note("undetermined-issue-create", attempt=attempt + 1, status=status)
+        number = obj.get("number") if isinstance(obj, dict) else None
+        if status in (200, 201) and isinstance(number, int):
+            return number, None
+        if not _retryable_status(status):
+            return None, None
+        if attempt < 2:
+            time.sleep(_RETRY_DELAYS[attempt])
+    return None, None
+
+
+def _ensure_undetermined_issue_line(forge, repo, plan_id, impl_sha, num, digest, comment_url,
+                                    orch, log, failed=False):
+    """D3: the lane's own line upserted onto the shared
+    `Lane-undetermined-for: <plan>` issue, creating it if needed. A failure
+    anywhere pages once, worded with the retry command, and leaves the issue
+    (and this line) to the next run — the same D2a shape every other write
+    here has. Returns True once the line is confirmed written (this run or
+    an earlier one), False on a failure: the caller tracks that in `d["pending"]`,
+    never in the page-dedup `d["paged"]` list alone (round-2 finding 4) —
+    conflating the two meant a write that failed once was never retried
+    again, even by the owner's own advertised retry command, because the
+    page that command's wording came from had already fired."""
+    found, reason = find_undetermined_issue(forge, repo, plan_id, log)
+    if reason == "unreadable":
+        log.note("undetermined-issue-lookup-unreadable", repo=repo, plan=plan_id)
+        orch.notify(f"meeting triage: could not look up the undetermined issue for {plan_id}",
+                    f"retry: fleet-triage {repo} {plan_id} --impl-sha {impl_sha} ({_retry_hint(failed)})")
+        return False
+    key = _undetermined_line_key(num, digest)
+    line = _undetermined_line(repo, plan_id, impl_sha, num, digest, comment_url)
+    if found is None:
+        base = "\n".join([UNDETERMINED_ISSUE_MARKER + plan_id, "",
+                          "Meeting triage could not reach a confident disposition for one or "
+                          "more lanes of this plan. Closing this issue is the owner's call.", ""])
+        body = _upsert_issue_line(base, key, line)
+        number, reason = _create_undetermined_issue(forge, repo, plan_id, body, log)
+        if number is None:
+            orch.notify(f"meeting triage: creating the undetermined issue failed for {plan_id}",
+                        f"retry: fleet-triage {repo} {plan_id} --impl-sha {impl_sha} "
+                        f"({_retry_hint(failed)})")
+            return False
+        return True
+    number = found.get("number")
+    body = _upsert_issue_line(found.get("body") or "", key, line)
+    status, _obj = _retry_write(
+        lambda: forge._request("PATCH", f"/repos/{repo}/issues/{number}", body={"body": body}),
+        log, "undetermined-issue-edit", repo=repo, plan=plan_id, issue=number)
+    if status not in (200, 201):
+        orch.notify(f"meeting triage: editing the undetermined issue failed for {plan_id}",
+                    f"retry: fleet-triage {repo} {plan_id} --impl-sha {impl_sha} ({_retry_hint(failed)})")
+        return False
+    return True
 
 
 def render_defect_issue_body(plan_id, repo, defect_entries, comment_url):
@@ -1604,13 +1783,28 @@ def execute_dispositions(record, repo, plan_id, impl_sha, forge, orch, log, comm
     for d in active:
         _run_disposition_steps(d, repo, plan_id, impl_sha, forge, orch, log, comment_url, issue_number,
                                failed)
-    undetermined = [d for d in active if d["action"] == "undetermined" and "undetermined" not in d["paged"]]
-    if undetermined:
-        names = ", ".join(f"{repo}#{d['pr']}" for d in undetermined)
+    undetermined_unpaged = [d for d in active
+                           if d["action"] == "undetermined" and "undetermined" not in d["paged"]]
+    if undetermined_unpaged:
+        names = ", ".join(f"{repo}#{d['pr']}" for d in undetermined_unpaged)
         orch.notify(f"meeting triage: lane(s) undetermined for {plan_id}",
                     f"{names}\ntriage comment: {comment_url}")
-        for d in undetermined:
+        for d in undetermined_unpaged:
             d["paged"].append("undetermined")
+    # The issue-line write, in contrast, is retried on every run for as
+    # long as it keeps failing — gated on `d["pending"]`, never on `d["paged"]`
+    # (round-2 finding 4): the page above fires once per batch regardless,
+    # but a write that failed must not be abandoned just because its page
+    # already went out.
+    failed = bool(record.get("failure"))
+    for d in active:
+        if d["action"] == "undetermined" and "issue" in d["pending"]:
+            # D3: a lane's own line on the SEPARATE `Lane-undetermined-for:`
+            # issue — never the `Lane-defects-for:` issue above.
+            if _ensure_undetermined_issue_line(forge, repo, plan_id, impl_sha, d["pr"],
+                                               record.get("findings_digest"), comment_url,
+                                               orch, log, failed):
+                d["pending"].remove("issue")
     _maybe_notify_no_defect(record, repo, plan_id, impl_sha, forge, orch, log, comment_url)
 
 
@@ -1839,7 +2033,11 @@ def _triager_token(orch):
 
 
 def _run_triager(orch, prompt, top, log):
-    """(document or None, failure or None, model, rc). One spawn, no retry."""
+    """(document or None, failure or None, model, rc, retryable). `retryable`
+    (plan 0229 D3) is True only when the failure is that the output did not
+    parse, or did not validate — never a timeout or a usage-limit/exit-error,
+    which a second identical spawn would not fix and which would spend the
+    subscription again for nothing."""
     adapter = lane.build_adapters(orch)["sub-opus"]
     exe = shutil.which(TRIAGE_ARGV[0], path=os.environ.get("PATH", os.defpath))
     if not exe:
@@ -1857,23 +2055,36 @@ def _run_triager(orch, prompt, top, log):
     except Exception:
         model = None
     if timed_out:
-        return None, "the triager timed out and was killed", model, rc
+        return None, "the triager timed out and was killed", model, rc, False
     doc, _ = adapter["parse"](stdout, None)
     if rc != 0 or (doc is None and adapter["is_error"](stdout)):
         quota = adapter["quota"](rc, stdout, None)
         tail = orch.redact_transcript(clean.strip()[-200:])[0]
         return None, (f"the triager hit a usage limit: {quota}" if quota else
-                      f"the triager stopped on an error (exit {rc}): {tail}"), model, rc
+                      f"the triager stopped on an error (exit {rc}): {tail}"), model, rc, False
     if doc is None:
-        return None, "the triager's output did not parse into a JSON document", model, rc
+        return None, "the triager's output did not parse into a JSON document", model, rc, True
     try:
         schema = json.loads(TRIAGE_SCHEMA_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise Refuse(f"{TRIAGE_SCHEMA_PATH} is unreadable ({e.__class__.__name__})")
     errors = lane.validate_schema(doc, schema)
     if errors:
-        return None, f"the triager's document failed {TRIAGE_SCHEMA_PATH.name}: {errors[:3]}", model, rc
-    return doc, None, model, rc
+        return (None, f"the triager's document failed {TRIAGE_SCHEMA_PATH.name}: {errors[:3]}",
+                model, rc, True)
+    return doc, None, model, rc, False
+
+
+def _run_triager_with_attempts(orch, prompt, top, log):
+    """D3: a second, identical spawn — same prompt, same directory — when
+    the first attempt's own output did not parse or did not validate.
+    (document or None, failure or None, model, rc, attempts)."""
+    doc, failure, model, rc, retryable = _run_triager(orch, prompt, top, log)
+    if doc is None and retryable:
+        log.note("retry", reason=failure)
+        doc, failure, model, rc, _retryable = _run_triager(orch, prompt, top, log)
+        return doc, failure, model, rc, 2
+    return doc, failure, model, rc, 1
 
 
 def _ensure_upgraded_dispositions(record, repo, plan_id, findings, nonpass, orch, nothing_ran=False):
@@ -2068,7 +2279,8 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
 
         top, omitted, unavailable = build_directory(repo, findings, raw, impl_sha, nonpass,
                                                     lane_gaps, store)
-        prompt = build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable)
+        prompt = build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable,
+                              impl_dir=top / "impl")
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         (meet_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         log.note("prompt", bytes=len(prompt.encode("utf-8")), sha256=prompt_sha,
@@ -2091,9 +2303,10 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
             doc, failure = prior.get("raw"), prior.get("failure")
             model = prior.get("model")
             prompt_sha = prior.get("prompt_sha256") or prompt_sha
+            attempts = prior.get("attempts") or 1
             log.note("reuse", digest=digest)
         else:
-            doc, failure, model, rc = _run_triager(orch, prompt, top, log)
+            doc, failure, model, rc, attempts = _run_triager_with_attempts(orch, prompt, top, log)
         roots = Roots(top, findings)
         verdict = verify_document(doc, nonpass, lane_gaps, roots) if doc is not None else None
         ctx = {"repo": repo, "plan_id": plan_id, "impl_sha": impl_sha, "findings": findings,
@@ -2108,7 +2321,7 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
             _carry_forward_same_digest(dispositions, prior.get("dispositions"))
         record = {"schema": TRIAGE_SCHEMA_NAME, "findings_digest": digest, "repo": repo,
                   "plan": plan_id, "impl_sha": impl_sha, "runner": runner, "model": model,
-                  "prompt_sha256": prompt_sha, "raw": doc, "failure": failure,
+                  "prompt_sha256": prompt_sha, "raw": doc, "failure": failure, "attempts": attempts,
                   "items": verdict["items"] if verdict else [],
                   "gaps": verdict["gaps"] if verdict else [],
                   "untriaged": verdict["untriaged"] if verdict else [],

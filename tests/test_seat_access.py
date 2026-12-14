@@ -58,8 +58,8 @@ def test_no_rows_every_seat_gets_its_harness_default_or_ceiling(fm, con):
     got = {(s["position"], s["ordinal"]): s for s in fm.access_show(con, REPO)}
     assert got[("plan_reviewer", 1)]["access"] == "repo"
     assert got[("code_reviewer", 1)]["access"] == "repo"
-    assert got[("code_reviewer", 2)]["access"] == "change"
-    assert got[("code_reviewer", 2)]["reason"] == "codex reviews without tools"
+    assert got[("code_reviewer", 2)]["access"] == "repo"
+    assert got[("code_reviewer", 2)]["reason"] is None
     for pos in ("style_reviewer", "lane_reviewer"):
         assert got[(pos, 1)]["access"] == "change"
         assert got[(pos, 1)]["settable"] is False
@@ -77,10 +77,10 @@ def test_a_repo_row_wins_then_the_default_row(fm, con):
 
 
 def test_ceilings_refuse_repo_and_write_nothing(fm, con, fleet):
-    _seat(con, fm, "code_reviewer", "sub-codex")
+    _seat(con, fm, "code_reviewer", "sub-antigravity")
     _seat(con, fm, "lane_reviewer", "sub-fable")
     _seat(con, fm, "style_reviewer", "sub-fable")
-    for pos, word in (("code_reviewer", "codex"), ("lane_reviewer", "0028"),
+    for pos, word in (("code_reviewer", "repository reader"), ("lane_reviewer", "0028"),
                       ("style_reviewer", "0031")):
         with pytest.raises(ValueError, match=word):
             fm.set_access(con, REPO, pos, 1, "repo")
@@ -125,7 +125,7 @@ def test_reviewers_json_carries_access(fm, con, capsys):
     capsys.readouterr()
     assert fm.main(["reviewers", REPO, "code_reviewer", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert [r["access"] for r in out] == ["repo", "change"]
+    assert [r["access"] for r in out] == ["repo", "repo"]
 
 
 def test_reconstruct_restores_every_row_including_a_cleared_one(fleet, monkeypatch):
@@ -184,3 +184,38 @@ def test_a_seat_with_no_runner_is_change_and_not_settable(fm, con):
     assert (access, reason, settable) == ("change", "no runner at this seat", False)
     with pytest.raises(ValueError):
         fm.set_access(con, REPO, "code_reviewer", 1, "repo")
+
+
+@pytest.mark.parametrize("runner,harness", [("sub-codex", "codex"), ("sub-muse", "muse")])
+def test_measured_harnesses_default_to_repo_and_honour_overrides(fm, con, runner, harness):
+    # talos reviewer-facts/repo-access-evidence.json has codex and muse entries (plan 0182)
+    assert harness in fm.REPO_ACCESS_HARNESSES
+    _seat(con, fm, "code_reviewer", runner)
+    assert fm.resolve_access(con, REPO, "code_reviewer", 1) == ("repo", "harness", None, True)
+    assert fm.set_access(con, "default", "code_reviewer", 1, "change")
+    assert fm.resolve_access(con, REPO, "code_reviewer", 1)[:2] == ("change", "default")
+    assert fm.set_access(con, REPO, "code_reviewer", 1, "repo")
+    assert fm.resolve_access(con, REPO, "code_reviewer", 1)[:2] == ("repo", "repo")
+    assert fm.set_access(con, REPO, "code_reviewer", 1, "inherit")
+    assert fm.resolve_access(con, REPO, "code_reviewer", 1)[:2] == ("change", "default")
+
+
+def test_unproven_harness_cannot_claim_repo_and_ceilings_stay(fm, con):
+    _seat(con, fm, "code_reviewer", "sub-antigravity")
+    _seat(con, fm, "style_reviewer", "sub-codex")
+    _seat(con, fm, "lane_reviewer", "sub-muse")
+    for pos in ("code_reviewer", "style_reviewer", "lane_reviewer"):
+        access, _, reason, settable = fm.resolve_access(con, REPO, pos, 1)
+        assert (access, settable) == ("change", False) and reason
+        with pytest.raises(ValueError):
+            fm.set_access(con, REPO, pos, 1, "repo")
+
+
+def test_mixed_seats_resolve_independently(fm, con):
+    _seat(con, fm, "code_reviewer", "sub-fable")
+    _seat(con, fm, "code_reviewer", "sub-codex", ordinal=2)
+    _seat(con, fm, "code_reviewer", "sub-muse", ordinal=3)
+    _seat(con, fm, "code_reviewer", "sub-antigravity", ordinal=4)
+    fm.set_access(con, REPO, "code_reviewer", 2, "change")
+    got = [fm.resolve_access(con, REPO, "code_reviewer", n)[0] for n in (1, 2, 3, 4)]
+    assert got == ["repo", "change", "repo", "change"]

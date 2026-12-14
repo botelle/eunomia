@@ -8,7 +8,11 @@
   autonomous repositories; [ADR-0013](0013-every-repo-is-tested-and-its-reviewer-is-configuration.md)
   §4 (one forge verdict per PR, posted by ordinal 1);
   [ADR-0014](0014-a-pull-request-changes-one-kind-of-thing.md) §6 (a `tests`
-  PR gets no automatic review), for autonomous repositories.
+  PR gets no automatic review), for autonomous repositories;
+  [ADR-0003](0003-adr-track.md) §4 (tests get their own human merge) and
+  [ADR-0006](0006-blackbox-test-lanes.md) §5 (a different human approves the
+  test PR), for autonomous repositories (recorded 2026-12-10; §4 here already
+  let the merger merge a `tests` PR).
 - **Amended by:** [ADR-0031](0031-a-model-policy-may-scope-a-repository-group-to-paths.md) — §1, §4: a path group may be critical inside an autonomous repository, and the model policy is an enforcing file
 - **Amended by:** [ADR-0024](0024-no-review-requires-a-named-model.md) — §3's
   two reviewers need not run different models; §4's merger check names no

@@ -454,6 +454,9 @@ def test_one_ssh_per_sweep_with_no_master_and_paths_on_stdin_not_argv(env, tmp_p
 def test_the_real_ssh_argv_names_no_master_and_the_absolute_zstd(env, monkeypatch):
     monkeypatch.setattr(env.ci, "LOG_HOST", "cihost")
     defaults = _load("fleet-ci")                     # the constants, before any test patches them
+    # Forgejo left cihost on 2026-11-29. A default of "cihost" answers `absent` for
+    # every log, which reads as "nothing to show" rather than "wrong host".
+    assert defaults.LOG_HOST == "forgehost"
     assert defaults.ZSTD == "/opt/homebrew/bin/zstd"
     assert defaults.REMOTE_PYTHON == "/usr/bin/python3"
     argv = env.ci._log_argv()

@@ -1,5 +1,12 @@
 # A plan-filing PR's review survives the filing session
 
+> **Plan 0258: the queue now takes every open pull request in an enrolled
+> repository** — code pull requests, test lanes and plan filings — not only
+> plan filings. The rest of this page was written for plan filings; read
+> "plan-only" below as "the `plan_reviewer` case of a position resolved per
+> claim". The section "What the queue takes (plan 0258)" at the end of this
+> page is the current rule where the two differ.
+
 A plan is filed as a pull request carrying nothing but prose — the plan
 document itself, maybe an ADR, maybe a line in another plan's `depends_on`.
 Before plan 0188, that review happened only two ways: the filing session
@@ -27,6 +34,9 @@ A sweep claims least-recently-touched jobs first (`updated_at`, not
 after sweep — CI permanently red, a quota drain that never resolves —
 sinks behind every job this worker has not looked at since, instead of
 keeping the front of the line forever just because it was filed first.
+A held job that has spent a dispatch attempt is also not ready for
+`DISPATCH_RETRY_BACKOFF_SECONDS` (300), so a transient failure cannot use
+all `MAX_DISPATCH_ATTEMPTS` in consecutive passes.
 `created_at` orders a tie between two untouched jobs, so a worker running
 against an otherwise-idle queue still claims oldest-first.
 
@@ -54,13 +64,18 @@ second writer to drift from it.
 
 ### States
 
-- **queued** — filed, never yet claimed.
+- **queued** — filed, never yet claimed, or waiting for a review slot (plan
+  0320): a job that passed every check and only found a pool full, a fresh
+  "mopsus wants this pool" marker, or an older job waiting for the same pool
+  goes back to `queued` with action `wait` and the reason `waiting for a review
+  slot: <blocked pools>; needs <every pool it needs>`. It keeps its place by
+  arrival (`created_at`), is never made `held`, and spends no attempt.
 - **held** — claimed at least once, found not ready: CI still running, CI
   red (rechecked, not abandoned — the usual fix is a second push's status on
   the SAME head, and a job is only ever keyed by head when a push actually
   moves it; `eunomia/deps` is dropped from this check before it runs — see
   "The dependency exception" below), the changed-file list unreadable or
-  incomplete, the forge unreadable, mopsus's review-retry slot busy, or a
+  incomplete, the forge unreadable, or a
   stop mopsus's own retry policy already owns (see "Quota and other stops"
   below). Re-read on the next sweep; nothing here acts on how long it has
   been held (SPEC Principle 4 — a held entry ages in view, never
@@ -105,11 +120,10 @@ second writer to drift from it.
   replacement committed (the guard that files one only runs when a new sha
   actually exists), silently dropping the review.
 - **skipped** — terminal, and never retried by THIS worker's own `_claim_jobs`:
-  closed, merged, a draft, the repo is not enrolled (`config/repos.conf`,
-  through `bin/fleet-repo`'s own `read_conf()` — the one registry, never a
-  second list), or the change is not plan-only (talos's own
-  `reviewer_position` would hand it to `code_reviewer`, and a reviewer this
-  queue exists for is the wrong one for that change). A row at exactly this
+  closed, merged, a draft that is not a test lane, or the repo is not
+  enrolled (`config/repos.conf`, through `bin/fleet-repo`'s own `read_conf()`
+  — the one registry, never a second list). A change that is not plan-only
+  is no longer skipped (plan 0258): it is judged at `code_reviewer`. A row at exactly this
   state and head is the one case `bin/fleet-depsd` reaches back INTO this
   queue to revive rather than leave alone — both its `pull_request` webhook
   handler and its reconciliation sweep share the one `_enqueue_or_revive`
@@ -118,10 +132,7 @@ second writer to drift from it.
   enrollment are attributes that can flip at the same head with no new
   commit, and `_enqueue()`'s idempotence on `(repo, pr, head_sha)` would
   otherwise make a later, now-eligible delivery or sweep pass for that
-  identical head find this same row again, forever. A row skipped for "not
-  plan-only" is never revived this way — the change at a fixed head cannot
-  become plan-only without a new commit, which this worker's own supersede
-  handling above answers with a fresh row, not a revival of this one.
+  identical head find this same row again, forever.
 - **failed** — a genuine dispatch failure, after `MAX_DISPATCH_ATTEMPTS`
   (3) of this worker's own attempts, with the dispatcher's own detail text
   as the reason.
@@ -201,12 +212,12 @@ off this worker's `con` — no subprocess, so no risk of resolving a different
 reclaimed, abandoned one recovering from a crash between `post-review.py`
 publishing a review and a worker recording it.
 
-That same reconciliation runs a SECOND time, immediately after mopsus's
-review-retry slot is actually taken and immediately before the dispatch call
-below — not merely before and after the whole claim, which is too early and
-too late to close the gap a caller who ALSO takes that slot (mopsus's own
+That same reconciliation runs a SECOND time, immediately after the review pool
+slots are actually taken and immediately before the dispatch call below — not
+merely before and after the whole claim, which is too early and too late to
+close the gap a caller who ALSO takes slots in those pools (mopsus's own
 `kind="session"` retry) could otherwise slip through between this worker's
-first read and its own turn at the lock. And it runs a THIRD time immediately
+first read and its own turn at them. And it runs a THIRD time immediately
 AFTER a dispatch that exits 0: an exit code is never read as a verdict (only
 a review at the head is), which is the exact failure measured on `epeius#1`,
 2026-09-07 — three rounds reported as APPROVE from terminal output while the
@@ -253,9 +264,9 @@ the same shapes `docs/depsd.md`'s reconciliation section and
 
 | group | states | meaning |
 |---|---|---|
-| **waiting** | `queued` | filed, not yet claimed by any worker pass |
-| **reviewing** | `claimed` | a worker holds it now (a dispatch, if one is running, can take several minutes — `DISPATCH_TIMEOUT`, 2400s) |
-| **blocked** | `held` | claimed at least once, found not ready yet (CI, the changed-file list, a busy retry slot, or a stop Mopsus's own retry policy owns) — re-read on the next sweep, with `reason` naming the exact check |
+| **waiting** | `queued` | filed, not yet claimed by any worker pass, or waiting for a review slot (its `reason` says which pools) |
+| **reviewing** | `claimed` | a worker holds it now (a dispatch, if one is running, can take up to 6,000 s, or 9,600 s for a cihost seat — `orchestrator._review_dispatch_timeout`) |
+| **blocked** | `held` | claimed at least once, found not ready yet (CI, the changed-file list, or a stop Mopsus's own retry policy owns) — re-read on the next sweep, with `reason` naming the exact check |
 | **stopped** | `done`, `superseded`, `skipped`, `failed` | terminal for this row: reviewed, replaced by a fresher head's row, not this queue's business, or out of attempts |
 
 ## Automatic triggers (plan 0189)
@@ -315,14 +326,18 @@ ships as an on-demand, bounded command with no scheduler.
 
 What DOES coordinate, checked against the actual source:
 
-- **Mopsus's one-at-a-time slot** (`bin/mopsus`'s `_review_slot`, ADR-0016
-  §4) — a fleet-wide, non-blocking `fcntl` lock at
-  `lib.fleet_dir()/"locks"/"review-retry.lock"`. This worker takes the exact
-  same lock, by loading `bin/mopsus` and calling its `_review_slot()`
-  directly, before every dispatch, and re-checks `reviews_at()` again once
-  inside it (above). So this worker and mopsus's own `kind="session"` retry
-  (`_dispatch_session_retry`, called from inside that SAME slot) can never
-  both spend at once.
+- **The review pools** (`bin/reviewslots.py`, plan 0320, ADR-0038, which
+  replaced mopsus's one-at-a-time `review-retry.lock` of ADR-0016 §4) — one pool
+  per vendor account, each `review_slots` slot files held by a non-blocking
+  `flock` under `lib.fleet_dir()/"locks"/"review-slots"/`. This worker takes one
+  slot in the pool of every account its seats may spend (every active ordinal
+  of the position, resolved as `orchestrator.seat_spend` does), all or none,
+  before every dispatch, and re-checks `reviews_at()` again once inside them
+  (above). mopsus's retries, resumes and probes take slots in the same pools. So
+  this worker and mopsus's own `kind="session"` retry (`_dispatch_session_retry`,
+  called from a child holding the slots) can never both spend in one account
+  beyond that account's pool size. A drain (plan 0169) takes no slot: it stays
+  outside the pools, as it stayed outside the one lock.
 - `dispatch-review.py`'s OWN pre-post check — `standing_ordinals()`, which
   skips an ordinal already approved and exits before posting anything if
   every configured ordinal already stands (above). Real, but a single
@@ -332,14 +347,14 @@ What DOES coordinate, checked against the actual source:
   pays to review a head that already carries a live review, whichever
   process posted it.
 
-What does NOT coordinate — three callers, none of which take mopsus's slot,
+What does NOT coordinate — three callers, none of which take pool slots,
 any other lock, or wait for this worker's own re-reads:
 
 - a **hand-run** `dispatch-review.py --post` on the same PR;
 - the **orchestrator's own first-attempt review loop** (`dispatch_review()`,
   called with no lock at all, for a PR it owns); and
 - a **resumed orchestrator session reached through mopsus's `kind="plan"`
-  retry.** `bin/mopsus`'s `_resume_review_path` takes the slot only to decide
+  retry.** `bin/mopsus`'s `_resume_review_path` takes its pool slots only to decide
   whether to retry and to write a `resume_request` row
   (`_write_resume_request`) — unlike the `kind="session"` case, it never
   dispatches inside that slot. The actual spend happens LATER, in a
@@ -392,8 +407,8 @@ not of how many jobs `fleet-depsd` claims.
 
 **For whoever actually closes the gap:** either the convention above needs
 to become a code contract (`dispatch-review.py` checking `reviews_at()`
-itself under a lock keyed by `(repo, pr, head)` rather than Mopsus's single
-global slot, and a resumed orchestrator session doing the same before it
+itself under a lock keyed by `(repo, pr, head)` rather than Mopsus's
+pool slots, and a resumed orchestrator session doing the same before it
 ever reaches its own review loop), or the race needs to be shown not to
 matter in practice. Until then, this is a documented, accepted residual
 risk, not a solved one — this paragraph is where a future change updates
@@ -412,3 +427,60 @@ that is not satisfied yet ("CI is still running on …", "CI is red on …: …"
 this worker"), so the queue answers "why hasn't this been reviewed" the same
 way `fleet-reviewq list` (the sibling, unbuilt, general-purpose queue in plan
 0026) would.
+
+## What the queue takes (plan 0258)
+
+**Every open pull request** in an enrolled repository gets a review at each new
+head, except a draft that is not a test lane (not ready to review) and a pull
+request whose orchestrator is still running (that orchestrator reviews it).
+Enrollment in `config/repos.conf` is the only switch; there is no per-author or
+per-repository opt-out.
+
+- **The lane rule.** A pull request is a test lane when its head branch is
+  `agent/tests/<plan>/<runner>` and `bin/fleet-meet`'s `lane_problem` is clean
+  for that plan: author in the author role, that branch, and `Tests-for: <plan>`
+  in the body's header block (the check `review_opened_lanes` makes). One rule,
+  read from the forge's own pull body everywhere in the queue.
+- **Why a lane draft is taken.** Every lane opens as a draft: `bin/fleet-lane`
+  titles it `WIP: tests: ...`, which Forgejo reports as `draft: true`, and
+  `bin/fleet-merge` drops the prefix itself as the last step before landing. So
+  the draft skip is "a draft that is not a lane", in the webhook enqueue, the
+  reconcile pass and the claim.
+- **How the position is chosen**, at claim time, never stored: a lane at
+  `_lane_review_seat(repo)` even when every path is prose; else every changed
+  path prose, `plan_reviewer`; else `code_reviewer`. The required seats, the
+  "already stands" check and the mopsus-owned-outcome check all use that
+  position, and an ordinal's account is mopsus's order-based
+  `account_for_ordinal`, so the queue and mopsus agree. The quota hold is asked
+  with that position, before any spend. The dispatch timeout is
+  `_review_dispatch_timeout(repo, position)`.
+- **The live-lease hold.** A job is `held` while `fleet-watch`'s
+  `dispatch_leases()` has a live (not orphaned) lease for the pull request's
+  plan: the plan in a lane's branch name, or the `Plan:` line of a pull request
+  an author-role account wrote. A `Plan:` line from anyone else holds nothing.
+  Checked before the slots and again inside them. This **narrows** the race with an
+  orchestrator's own review loop; it does not close it — a resumed orchestrator
+  can take the lease after the second check, while the dispatch is running, and
+  both then spend. No lock is added to the orchestrator or talos.
+- **CI.** `eunomia/meeting` is ignored beside `eunomia/deps`: `fleet-meet` waits
+  on the lane's approval, so counting it would hold the review it waits for.
+- **Tool-less lanes.** While `FLEET_REVIEW_CMD` is set, a lane, a pull request
+  on `agent/tests/...`, or one changing a `tests/lane/` path is `held`: only
+  talos's default dispatcher reviews lane code with no tools.
+- **Waiting on mopsus.** Just before taking the slots, a fresh "mopsus wants
+  a pool" marker (`reviewslots.wanted_pools()`, which owns the file name and the
+  freshness bound; the marker's JSON names the pools mopsus's waiting work
+  needs, and one with no `pools` key names every pool) that names any pool this
+  job needs leaves the job `queued` with the slot-wait reason, and no slot is
+  taken. mopsus waits at most the rest of the queue reviews running when it first
+  asks, plus one sweep. A stale marker is ignored. A job needing only pools the
+  marker does not name is not held back.
+- **Waiting on an older job.** Within a pass, the pools an older waiting job
+  needs are reserved: a younger job that needs one of them waits without taking a
+  slot, so an older two-pool job is not starved by younger one-pool jobs. This
+  is the trade ADR-0038 §4 names: a younger job that needs a free pool still
+  waits behind an older job that needs that pool too. It holds nothing against
+  mopsus, which only the marker steers.
+- **A backlog on first deploy.** Reconcile enqueues every open pull request it
+  has never seen; heads already carrying every required review finish `done`
+  with no spend.

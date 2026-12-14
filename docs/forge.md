@@ -45,6 +45,7 @@ must pass or how a caller must read what comes back:
 | `edit_pull_body(repo, n, body)` | `PATCH /repos/{owner}/{repo}/pulls/{n}` | `PATCH /repos/{owner}/{repo}/pulls/{n}` |
 | `create_pull(repo, title, head, base, body)` | `POST /repos/{owner}/{repo}/pulls` | `POST /repos/{owner}/{repo}/pulls` |
 | `get_commit_status(repo, sha)` | `GET /repos/{owner}/{repo}/commits/{sha}/status` | `GET /repos/{owner}/{repo}/commits/{sha}/status` |
+| `compare_commits(repo, base, head)` | `GET /repos/{owner}/{repo}/compare/{base}...{head}` | `GET /repos/{owner}/{repo}/compare/{base}...{head}` — both bodies carry `total_commits`, the number of commits in `head` that `base` lacks. Full 40-hex commit ids only: anything else (a branch name) is `(0, None)` with no request made, because a branch moves between two reads of one check (plan 0268) |
 | `get_repo(repo)` | `GET /repos/{owner}/{repo}` | `GET /repos/{owner}/{repo}` |
 | `list_branches(repo, page=1, limit=50)` | `GET /repos/{owner}/{repo}/branches?page=&limit=` | `GET /repos/{owner}/{repo}/branches?page=&per_page=` |
 | `list_commits(repo, sha=None, path=None, page=1, limit=50, stat=None, verification=None, files=None)` | `GET /repos/{owner}/{repo}/commits?sha=&path=&limit=&page=[&stat=&verification=&files=]` | `GET /repos/{owner}/{repo}/commits?sha=&path=&per_page=&page=` — the three switches send nothing; `files=True` is **unsupported**, `(0, None)` with no request made |
@@ -181,8 +182,10 @@ request it has already proven is its own.
 `Tests-for: <plan>` pull request a test lane's result lands as. It never sends
 a `draft` field — Forgejo's create-pull API has none, so the caller marks a
 draft the way both platforms honour, a `WIP: ` title prefix — and it never
-approves or merges anything; that capability does not exist anywhere in this
-module (plan 0011 §3, still true).
+approves anything: no approval code path exists anywhere in this module (plan
+0011 §3, still true). Merging does exist: `merge_pull` merges a pull request
+only if its head is still the SHA the caller checked, and `bin/fleet-merge` is its
+caller.
 
 ## The contract
 
@@ -364,10 +367,15 @@ wrong; the test, not this table, is authoritative.
 | `bin/fleet-watch:333` | `_broker_get("/health")` call site | never migrates — see below |
 | `bin/fleet-watch:364` | `_broker_get(f"/forgejo/protection/{owner_repo}")` call site | never migrates — see below |
 | `bin/fleet-watch:1246` | `urlopen()` — an **ntfy** notification POST, not a forge call | non-forge; stays open-coded regardless |
+| `bin/fleet-alarm:52` | `build_opener()` — an **angelia** push, redirects refused (plan 0301), not a forge call | non-forge; stays open-coded |
 | `bin/fleet-leak-watch:127` | `urlopen()` — an **ntfy** notification POST, not a forge call | non-forge; stays open-coded |
 | `bin/orchestrator:169` | `urlopen()` — an **ntfy** notification POST, not a forge call | non-forge; stays open-coded |
 | `bin/fleet-orphans:586` | `urlopen()` — an **ntfy** notification POST, not a forge call | non-forge; stays open-coded |
 | `bin/fleet-drift:159` | `urlopen()` — a service's own **health URL** poll, not a forge call | non-forge; stays open-coded |
+| `bin/fleet-cloud-review:196` | `build_opener().open()` — a **GitHub** read, not a forge call | non-forge; stays open-coded |
+| `bin/fleet-deploy:454` | `build_opener().open()` — a service's own **health URL** probe, not a forge call | non-forge; stays open-coded |
+| `bin/fleet-record:166` | `build_opener()` — the recorder's **Uptime Kuma push heartbeat** (no proxy: the URL carries the push token), not a forge call | non-forge; stays open-coded |
+| `bin/orchestrator:3276` | `build_opener()` — the local **ollama** endpoint, not a forge call | non-forge; stays open-coded |
 
 `bin/fleet-watch` is migrated: plan 0051 replaced its own `_api()` and the six
 call sites through it (`get_branch_protections`, `list_contents`,

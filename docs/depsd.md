@@ -82,7 +82,7 @@ failed delivery.
 | push to `main` of a listed, non-`dispatch` repository; pin wake written, dirty flag untouched | 202 |
 | push to `main` of a `dispatch` repository; pin wake written, dirty flag set | 202 |
 | `pull_request` accepted; a `plan_review_job` row is persisted | 202 |
-| `pull_request` action matched an enrolled repo, but the pull request is currently draft, closed, or merged, or its change is not plan-only | 204 |
+| `pull_request` action matched an enrolled repo, but the pull request is currently a draft that is not a test lane, closed, or merged | 204 |
 | `pull_request` action matched, but the pull request, its changed-file list, or the queue database could not be read | 503 |
 
 Only the delivery id, the repository and the outcome code are logged — never
@@ -128,18 +128,14 @@ above is silent otherwise, which is why it is the one that pages.
 entry, not only a `dispatch` one — the same registry `bin/fleet-plan-review`'s
 own `_enrolled()` reads), reads that pull request's CURRENT head from the
 forge — **never trusted from the delivery's own `head` field**. If that
-read shows the pull request currently draft, closed, or merged, or its
-changed-file list is not plan-only (`changed_paths_for_position`/
-`reviewer_position`, the same classification `_reconcile_plan_reviews`
-below and `bin/fleet-plan-review` itself both use), nothing is written and
-the delivery answers `204`. The plan-only check exists because this
-delivery fires for EVERY pull request in an enrolled repository, code
-changes included — without it, every lifecycle event on a code PR would
-queue a job that only spends one of the worker's bounded per-pass claims on
-`_dispatch_one` terminal-fencing it `skipped` for "not a plan filing" the
-moment it is claimed.
+read shows the pull request currently a draft that is not a test lane,
+closed, or merged, nothing is written and the delivery answers `204`. Since
+plan 0258 every other open pull request is enqueued — a code change, a test
+lane or a plan filing — because this delivery fires for EVERY pull request in
+an enrolled repository and each one gets its review; the reviewer position is
+resolved when the job is claimed, never here.
 
-Writing a row that `_dispatch_one` would only terminal-fence `skipped` a
+Writing a row that the check step would only terminal-fence `skipped` a
 moment later would otherwise plant a dead end at that exact head, since
 plan 0188's `_enqueue()` is idempotent on `(repo, pr, head_sha)` — a LATER
 delivery for the identical head (the same PR taken out of draft, or
@@ -151,8 +147,7 @@ review`'s own worker re-checking eligibility at claim time, already left
 `skipped`) and the PR is now confirmed eligible, `bin/fleet-depsd`'s own
 `_enqueue_or_revive` revives that row to `queued` itself — see its
 docstring — rather than leaving it unchanged. Reviving is always correct at
-that point, never merely convenient: draft/open/closed, enrollment, and the
-changed-file position are exactly the attributes that can flip at a FIXED
+that point, never merely convenient: draft/open/closed and enrollment are exactly the attributes that can flip at a FIXED
 head with no new commit, and every one of them has just been re-checked,
 fresh, immediately before — a row found `skipped` here was always skipped
 for one of those, never for a change whose position cannot change without a
@@ -217,6 +212,19 @@ Before subscribing a production hook to `pull_request`:
 
 Until step 4, this path runs on the reconciliation sweep alone.
 
+## Mergebot's checks on a delivery (plan 0267)
+
+A verified `pull_request` delivery whose action is in `_PR_LIFECYCLE_ACTIONS`,
+for an enrolled repository, records `(repo, number)` as wanting its statuses.
+`serve`'s third worker thread (`_deps_loop`, beside the recompute loop and
+`_review_loop`) runs `fleet-deps pr <repo> <number>` as a subprocess for each
+recorded pair, one at a time, with a 300 s timeout. A repeat of a pair that is
+still waiting collapses into the one run. A run that exits non-zero or times
+out is logged with the repository, number and exit code and is not retried:
+the `fleet-deps once` sweep is the backstop. `fleet-depsd` never reads or
+passes mergebot's token; only `fleet-deps` posts as mergebot. See
+docs/deps-status.md.
+
 ## Reconciling, and the bounded worker wake (plan 0189)
 
 `serve` (resident) runs a second loop, on its own thread — deliberately
@@ -232,8 +240,9 @@ waiting review can never delay dependency processing. Each pass:
    enough to cover any realistic backlog in one pass, and a `WARN` if even
    that is not enough, rather than a silent ceiling that quietly never
    revisits a plan PR sorted past the first page. Each pull request's
-   changed-file list is classified the same way `bin/fleet-plan-review`
-   itself does (`reviewer_position`); only a plan-only one is enqueued.
+   draft state is checked the way the webhook handler checks it: every open,
+   non-draft pull request is enqueued, test lanes (drafts) included, and its
+   reviewer position is resolved at claim time.
    `_enqueue`'s own idempotence on `(repo, pr, head_sha)` means a pull
    request whose current head already has any row — done, held, queued,
    whatever — costs one no-op write, which is what "exclude completed
@@ -243,12 +252,21 @@ waiting review can never delay dependency processing. Each pass:
    "PR lifecycle deliveries" above) — so a plan PR the worker once correctly
    skipped as a draft or closed, and has since become eligible again with no
    webhook ever confirming it, is still recovered by the sweep alone.
-2. **Drains a bounded worker pass**: `bin/fleet-plan-review`'s own
-   `_claim_jobs()`/`_dispatch_one()`, claiming at most three ready jobs, one
-   at a time, each immediately before dispatching it. This is the same
-   claim and dispatch path `fleet-plan-review worker` itself runs — never a
-   restated one — including Mopsus's retry-slot coordination and Talos's
-   standing-review check described in `docs/plan-review-dispatch.md`.
+2. **Runs a worker pass** (plan 0320): `bin/fleet-plan-review`'s own
+   `_claim_jobs()`, `_check_one()` and `_spend_one()` (the two halves of what
+   `_dispatch_one` runs inline for a hand-run `fleet-plan-review worker`) — never
+   a restated claim or dispatch path. The pass claims one job at a time,
+   immediately before that job's own check step, so each `claimed_at` is fresh
+   relative to its own dispatch. The check step takes one slot in each vendor
+   account pool the job's seats may spend (`bin/reviewslots.py`, sized by the
+   `review_slots` fleet key), all or none; a job that gets its slots has its spend
+   step started on a thread of its own (with its own `sqlite3` connection), and
+   the pass moves on, so reviews run in parallel up to the pools' sizes. A job
+   that only lacks a slot goes back to `queued` (action `wait`), never `held`,
+   and keeps its place by arrival. When a spend ends it sets `review_dirty`, so
+   the slot it freed is filled at once. The pass ends when every pool is full,
+   when no candidate is left, or after `_REVIEW_WORKER_CLAIMS_PER_PASS` (24)
+   claims, a bound on forge reads and not on concurrency.
    Resolves `bin/fleet-plan-review`'s own `_forge()` BEFORE claiming
    anything, the same ordering `cmd_worker` itself uses and for the same
    reason: a token-helper failure there is a `sys.exit()`, raised as
@@ -257,19 +275,24 @@ waiting review can never delay dependency processing. Each pass:
    `WARN`, not a daemon thread that dies mid-claim and never runs again
    while the service keeps reporting healthy.
 
-   Two things only THIS wake does, neither inside `_dispatch_one` itself:
-   it takes `bin/orchestrator`'s `review_quota_hold` right after claiming,
-   before any forge read, holding (no attempt spent) while the owner's
-   session/weekly/model gates are closed — the gate the orchestrator's own
-   first-attempt review loop already takes before ITS OWN dispatch, which
-   this one needs for the same reason that loop does: nobody is watching
-   an unattended wake the way a hand-run `fleet-plan-review worker` is. And
-   it never reclaims the one job still ready after holding it, within the
-   SAME pass: with nothing else in the queue, claiming immediately hands
-   the identical row straight back, and reclaiming it up to the pass's own
-   limit would spend every one of `MAX_DISPATCH_ATTEMPTS` back to back in
-   the same few seconds, for a failure a later pass, minutes apart, might
-   not have seen at all.
+   Two things only THIS wake does, neither inside the check step itself:
+   it takes `bin/orchestrator`'s `review_quota_hold`, once the job's own
+   position is resolved and before the pools and any spend, holding (no attempt
+   spent) while the owner's session/weekly/model gates are closed — the gate the
+   orchestrator's own first-attempt review loop already takes before ITS OWN
+   dispatch. A free slot is never permission to spend: a closed gate holds the
+   job whatever the pools hold. And it never selects a job twice in one pass:
+   the ids it has claimed or skipped are excluded in the SQL, so a job held by
+   a transient failure is not handed straight back to burn every one of
+   `MAX_DISPATCH_ATTEMPTS` in the same few seconds.
+
+   Which job a pass takes next: it peeks the next candidate and its reason. A
+   waiting job whose blocked pools are all still full (or marked by mopsus) is
+   skipped without a claim and its needs are *reserved*; a job that needs a
+   reserved pool waits without taking a slot. That is how an older two-pool job
+   is not starved by younger one-pool jobs (ADR-0038 §4's trade: a younger job
+   that needs a free pool still waits behind an older job that needs that pool
+   too). It holds nothing against mopsus, which only the marker steers.
 
 The pass runs when `review_dirty` is set (a persisted `pull_request`
 delivery, or start-up) or `FLEET_DEPSD_POLL` has elapsed since the last
@@ -277,10 +300,9 @@ one — the same cadence and the same "a trigger only sets a flag" shape
 `recompute()` already uses, so this alone recovers a missed delivery
 eventually, with no webhook installed at all.
 
-A dispatch inside this pass can run for several minutes
-(`bin/fleet-plan-review`'s own `DISPATCH_TIMEOUT`, 2400s). Because this runs
-on its own thread, that time never delays the recompute loop's own push
-processing or lease heartbeat.
+A dispatch started by this pass can run for several minutes (the review
+dispatch timeout). It runs on a spend thread, so that time never delays the
+recompute loop's own push processing or lease heartbeat, nor the next claim.
 
 **What this does not newly solve.** `bin/fleet-plan-review`'s own module
 docstring ("Automatic dispatch") proved its coordination contracts safe for
@@ -298,7 +320,7 @@ keeps running rather than only for the few minutes a hand-run `worker`
 takes — doubling the review spend on that head, not merely risking a race.
 This is an accepted cost of running the worker unattended, not something
 `bin/fleet-depsd` (this plan's own lane) can close: the claim-fencing, the
-retry-slot, and the pre/post-dispatch reconciliation `_dispatch_one`
+review pools, and the pre/post-dispatch reconciliation the check and spend steps
 already does, in `bin/fleet-plan-review`, are the only protection against
 them, same as before plan 0189 — a lease or other coordination across
 those three callers and this one would mean touching `bin/fleet-plan-
@@ -460,6 +482,40 @@ same "payload is a trigger, never a fact" shape the push handling above
 uses. Always the same file name (`advance`), so a burst of merges to
 different repositories coalesces into one wake holding the latest one, and
 two deliveries in a row leave exactly one file on disk.
+
+## Loading merged code (plan 0282)
+
+Everything this service runs — its handlers, `fleet-watch`,
+`fleet-plan-review`, `fleet-followups`, `fleetlib` — was imported from the
+eunomia pin at start, and `fleet-pin-advance` restarts nothing. So the
+service ends its own loop when that pin moves, as SPEC's 2026-12-06 revision
+allows:
+
+- It records the worktree and commit it loaded from (`_watcher_worktree()`)
+  and compares `git rev-parse HEAD` when `pin-advanced` changes and every
+  `FLEET_DEPSD_POLL` seconds (a hand-moved pin writes no `pin-advanced`).
+  If the worktree cannot be resolved it warns once and keeps serving.
+- On a move it calls `fleet-watch`'s `_restart_check`, at its backoff, even
+  while a review is in flight. `"declined"` (`dirty`, `attached`, `not-a-repo`,
+  `missing`, `unfetchable`) is a warning, retried with a doubling backoff capped
+  at 8 polls, and reviews keep running for as long as it stays declined.
+  `"restart"` makes the review pass claim no job and start no spend (so
+  overlapping parallel spends cannot hold the restart off forever); the restart
+  then waits until neither the review pass nor any of its spend threads nor the
+  `fleet-deps pr` worker is running and no child process of its own is running
+  (waiting is not a decline), re-checks `_restart_check` and proceeds.
+- It then sets the same stop flag SIGTERM sets, so the lease and lock file
+  release as for a signal, and exits **75**.
+
+The exit is 75, not 0, because the unit's `KeepAlive` is
+`{SuccessfulExit: false}`: launchd relaunches only after a non-zero exit. 0
+stays "a signal stop that stays stopped" and 1 "refused to start". Do not
+change `KeepAlive` to `true`.
+
+Until launchd relaunches (at least `ThrottleInterval`, 60 s, from the last
+start) webhook deliveries are lost. The start-up recompute and the review
+reconcile sweep recover holds and plan reviews; a lost pin wake waits for
+`fleet-pin-advance`'s fallback timer.
 
 ## Install order
 

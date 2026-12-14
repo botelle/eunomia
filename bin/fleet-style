@@ -53,6 +53,7 @@ import os
 import re
 import struct
 import subprocess
+import tempfile
 import sys
 import zlib
 from functools import lru_cache
@@ -177,6 +178,9 @@ def _pattern_problem(pat, evidence_dir, command, binary):
     for probe in _probes(evidence_dir, command):
         if match(pat, probe):
             return f"pattern {pat!r} matches {probe!r}, which may never be style"
+    if last != "**" and _seg_re(last).match(".gitattributes"):
+        return (f"pattern {pat!r} can name a .gitattributes file, which changes how "
+                "git diffs every path below it and is never style")
     return None
 
 
@@ -309,10 +313,10 @@ class Git:
     def __init__(self, git_dir):
         self.git_dir = str(git_dir)
 
-    def run(self, *args):
+    def run(self, *args, cwd=None, global_args=()):
         try:
-            r = subprocess.run(["git", f"--git-dir={self.git_dir}", *args],
-                               capture_output=True, timeout=120)
+            r = subprocess.run(["git", *global_args, f"--git-dir={self.git_dir}", *args],
+                               capture_output=True, timeout=120, cwd=cwd)
         except (OSError, subprocess.SubprocessError) as e:
             raise Undecided(f"git {args[0]}: {e}") from None
         if r.returncode != 0:
@@ -342,15 +346,73 @@ class Git:
         args = ["ls-tree", "-z", "--name-only"] + (["-r"] if recursive else []) + [rev, "--", prefix]
         return [n for n in self.run(*args).decode().split("\0") if n]
 
-    def numstat_binary(self, base, head):
-        """Paths git reports as binary (`-`) between base and head."""
-        out = self.run("diff", "--numstat", "--no-renames", "-z", base, head).decode(errors="replace")
-        binary = set()
+    def numstat(self, base, head):
+        """`{path: git says binary}` for every path that differs between base
+        and head, decided with attributes neutralised (plan 0277 D5).
+
+        The diff runs with no work tree (`--git-dir` only, `cwd` a fresh empty
+        directory), `core.attributesFile=/dev/null`, and `--attr-source` set to
+        the empty tree where git supports it: a `.gitattributes` the pull
+        request itself adds (`* diff`) must not make a binary print as text.
+        `--attr-source` is probed once per process (`_attr_args`); probed on git
+        2.54.0 (Apple Git-157), it is supported. The blob test in `is_binary`
+        does not depend on it, and is what the route trusts."""
+        with tempfile.TemporaryDirectory(prefix="fleet-style-") as empty:
+            out = self.run("diff", "--numstat", "--no-renames", "-z", base, head,
+                           cwd=empty, global_args=_attr_args()).decode(errors="replace")
+        records = {}
         for rec in out.split("\0"):
             m = re.match(r"(-|\d+)\t(-|\d+)\t(.*)\Z", rec, re.S)
-            if m and m.group(1) == "-" and m.group(2) == "-":
-                binary.add(m.group(3))
-        return binary
+            if m:
+                records[m.group(3)] = m.group(1) == "-" and m.group(2) == "-"
+        return records
+
+    def _side(self, rev, path):
+        """The first 8000 bytes of `path`'s blob at `rev`, or None when that
+        side has no entry. A gitlink or any non-blob entry, or a failing git
+        call, is `Undecided`."""
+        out = self.run("ls-tree", "-z", rev, "--", path).decode(errors="replace")
+        for rec in out.split("\0"):
+            meta, _, name = rec.partition("\t")
+            if not rec or name != path:
+                continue
+            fields = meta.split()
+            if len(fields) != 3 or fields[1] != "blob" or fields[0] == "160000":
+                raise Undecided(f"{path} at {rev[:12]} is not a regular blob ({meta.strip()!r})")
+            return self.run("cat-file", "blob", fields[2])[:8000]
+        return None
+
+    def is_binary(self, base, head, path, numstat_binary=False):
+        """Binary on any signal: git's own numstat answer, a binary suffix, or a
+        NUL in the first 8000 bytes of the blob on either side that has one. A
+        path absent on both sides is `Undecided`."""
+        sides = [self._side(rev, path) for rev in (base, head)]
+        if sides[0] is None and sides[1] is None:
+            raise Undecided(f"{path} is on neither side of the diff")
+        return (numstat_binary or path.lower().endswith(BINARY_SUFFIXES)
+                or any(b is not None and b"\0" in b for b in sides))
+
+
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_ATTR_ARGS = None
+
+
+def _attr_args():
+    """Global git arguments that neutralise attributes; `--attr-source` only when
+    this git accepts it (probed once)."""
+    global _ATTR_ARGS
+    if _ATTR_ARGS is None:
+        args = ["-c", "core.attributesFile=/dev/null"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="fleet-style-") as d:
+                r = subprocess.run(["git", f"--attr-source={_EMPTY_TREE}", "version"],
+                                   capture_output=True, timeout=30, cwd=d)
+            if r.returncode == 0:
+                args.append(f"--attr-source={_EMPTY_TREE}")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _ATTR_ARGS = tuple(args)
+    return _ATTR_ARGS
 
 
 # --------------------------------------------------------------------- route
@@ -461,7 +523,16 @@ def _check_changes(entry, ident, has_plan, changes, git, base, head, reasons):
     """Append a reason per failed diff condition; return the evidence folder path."""
     ed, shot = entry["evidence_dir"], entry["screenshot"]
     plan_file = f"plans/{ident}.md"
-    binary = git.numstat_binary(base, head)
+    numstat = git.numstat(base, head)
+    for ch in changes:
+        for p in (ch["filename"], ch.get("previous_filename")):
+            if p and p not in numstat:
+                raise Undecided(f"{p} is in the forge's change list but git reports no "
+                                "change to it")
+        for p in (ch["filename"], ch.get("previous_filename")):
+            if p and p.rsplit("/", 1)[-1] == ".gitattributes":
+                reasons.append(f"{p} is a .gitattributes file; it changes how git "
+                               "diffs the paths below it and is never style")
     ed_segs = ed.split("/")
     n = len(ed_segs)
     folders, evidence, rest = set(), [], []
@@ -480,7 +551,7 @@ def _check_changes(entry, ident, has_plan, changes, git, base, head, reasons):
         if p in seen:
             continue
         seen.add(p)
-        if p in binary:
+        if git.is_binary(base, head, p, numstat.get(p, False)):
             if not matches_any(entry["binary_paths"], p):
                 reasons.append(f"{p} is a binary file outside binary_paths")
         elif not matches_any(entry["paths"], p):

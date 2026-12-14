@@ -53,6 +53,9 @@ def _wire(mp, monkeypatch, tmp_path):
     monkeypatch.setattr(mp.fwatch, "_token", lambda: ("test-token", ""))
     monkeypatch.setattr(mp.fwatch, "marked_pr",
                         lambda repo, plan_id, token, dry_run=False: None)
+    # ... and no pushed branch (eunomia#719): the branch read is its own seam.
+    monkeypatch.setattr(mp.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: False)
     return calls
 
 
@@ -572,6 +575,30 @@ def test_transport_failure_is_requeued_without_a_page(mp, fc, tmp_path, _wire, r
     assert mp.sweep(conf_path=conf, db=db) == (0, 0)
     assert len(_ledger(tmp_path, "plan-requeued")) == 1
     assert _wire == []
+
+
+def test_a_pushed_branch_without_a_pr_is_not_requeued(mp, fc, tmp_path, _wire,
+                                                       monkeypatch, release_spy):
+    lease, db, conf = _mech(mp, fc, tmp_path)
+    monkeypatch.setattr(mp.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: True)
+    assert mp.sweep(conf_path=conf, db=db) == (1, 0)
+    assert mp.lib.read_lease(lease)["state"] == "active"
+    assert _ledger(tmp_path, "plan-requeued") == []
+    brief = mp._read_brief(mp._load_state()["leases"][lease]["handle"])
+    assert "requeue:    skipped" in brief and "already on origin" in brief
+    assert "as implbot" in brief and "`respawn`" in brief
+
+
+def test_an_unreadable_branch_read_is_not_requeued(mp, fc, tmp_path, _wire,
+                                                    monkeypatch):
+    lease, db, conf = _mech(mp, fc, tmp_path)
+    monkeypatch.setattr(mp.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: None)
+    assert mp.sweep(conf_path=conf, db=db) == (1, 0)
+    assert mp.lib.read_lease(lease)["state"] == "active"
+    brief = mp._read_brief(mp._load_state()["leases"][lease]["handle"])
+    assert "could not read the forge for" in brief
 
 
 def test_limit_reached_escalates_with_the_attempts_in_the_brief(mp, fc, tmp_path, _wire):

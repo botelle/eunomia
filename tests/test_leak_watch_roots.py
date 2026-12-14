@@ -31,7 +31,7 @@ def _watch(tmp_path, monkeypatch, alerts):
     mod = _load("fleet-leak-watch")
     monkeypatch.setattr(mod, "PROJECTS", tmp_path / "projects")
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path / "fleet"))
-    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append((rel, ln, f)))
+    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append((rel, ln, f)) or True)
     monkeypatch.setattr(mod, "_record_page", lambda *a, **k: None)
     return mod
 

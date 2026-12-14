@@ -1,11 +1,17 @@
 # Synthetic tokens in test fixtures. Each line is a gitleaks fingerprint.
+tests/lane/test_0244_tester_fleet_token.py:generic-api-key:49
+tests/lane/test_0244_tester_fleet_token.py:generic-api-key:50
+tests/lane/test_0256_followups_runner_cli.py:generic-api-key:17
 tests/test_declared_behaviour.py:github-pat:273
-tests/test_hosted_runners.py:generic-api-key:15
-tests/test_forge_backends.py:generic-api-key:41
-tests/test_orchestrator_review.py:generic-api-key:27
-tests/test_writer_said.py:generic-api-key:50
-tests/test_writer_said.py:generic-api-key:160
-tests/test_fleetforge.py:generic-api-key:36
+tests/test_fleet_attest.py:generic-api-key:692
+tests/test_fleet_attest.py:generic-api-key:700
 tests/test_fleet_collect.py:curl-auth-header:164
-tests/test_orchestrator_session.py:generic-api-key:44
-tests/test_secret_guard.py:private-key:886
+tests/test_fleetforge.py:generic-api-key:36
+tests/test_forge_backends.py:generic-api-key:41
+tests/test_hosted_runners.py:generic-api-key:15
+tests/test_lane_covers.py:generic-api-key:166
+tests/test_orchestrator_review.py:generic-api-key:27
+tests/test_orchestrator_session.py:generic-api-key:46
+tests/test_secret_guard.py:private-key:907
+tests/test_writer_said.py:generic-api-key:160
+tests/test_writer_said.py:generic-api-key:50

@@ -2,6 +2,7 @@
 """fleet-deps — keep the `eunomia/deps` status on every open PR (plan 0107).
 
   fleet-deps once
+  fleet-deps pr <owner/repo> <number>
 
 One pass over the repositories the watcher scans (`conf_repos()`'s dispatch
 list), for every open PR targeting `main`. Each head gets one state under the
@@ -9,8 +10,11 @@ context `eunomia/deps`, as ADR-0019 §5 defines it:
 
   failure  the PR carries `Plan: <id>` and `plans/<id>.md` is not on main at
            `ready` or `done`, or that plan's `depends_on` is unmet
-  pending  this program cannot decide (an unreadable PR list, plan file or
-           dependency check). It pages once per episode and never guesses.
+  pending  this program cannot decide (an unreadable plan file or dependency
+           check). It pages once per episode and never guesses. An unreadable
+           PR list posts nothing: those heads are unknown, so a PR it did not
+           list keeps the status it had, possibly an earlier `success`; the
+           owner is paged once.
   success  everything else, including a PR that names no plan (plans, ADRs,
            docs, reverts): ADR-0019 §2 leaves those to the owner's merge.
 
@@ -25,8 +29,12 @@ reaches the implbot token. Before anything is posted, `GET /user` must return
 the `agent_merger` login; any other login refuses the whole run and pages.
 
 A status is posted only when the state or description differs from the latest
-`eunomia/deps` status mergebot itself created on that head. Another account's
-status in the same context is ignored.
+`eunomia/deps` status mergebot itself created on that head. When the NEWEST status
+in the context on that head was created by another account, it is posted again
+(Forgejo takes the newest per context, whoever made it) and the owner is paged
+once per head and context. A failed post pages once per repository episode
+(`fleet-deps cannot post`). A same-repository dependency plan the plans index
+skipped is re-read directly: a 404 is `failure`, anything else `pending`.
 
 Plan 0145 adds a second context, `eunomia/meeting`, on the same heads, under the
 same identity and the same post-only-on-change rule:
@@ -63,6 +71,11 @@ eunomia):
   pending  the files could not be read. Pages once per episode.
   success  0 problems.
   (no status)  the PR changes no file under `plans/`.
+
+Plan 0212 adds a fourth, `eunomia/plan-status`, on every open PR into `main`:
+red when the PR carries `Plan: <id>` but neither sets that plan `done` nor
+says (`Plan-partial: <id>` and `Remainder:`) that the build is partial. See
+docs/plan-status.md.
 
 Plan 0216: `plans/` and `governance.yaml` are read through the git trees and
 blobs API (`fleetforge.Forge.get_git_tree`/`get_git_blob`), not the contents
@@ -121,6 +134,7 @@ UNIT = "org.eunomia.fleet-deps"
 CONTEXT = "eunomia/deps"
 MEETING_CONTEXT = "eunomia/meeting"
 LINT_CONTEXT = "eunomia/plan-lint"
+STATUS_CONTEXT = "eunomia/plan-status"
 NOT_LANE = "not a lane pull request"
 LANE_DIR = "tests/lane/"
 FORGEJO_URL = os.environ.get("FLEET_FORGEJO_URL", "http://forge.example:3000")
@@ -263,6 +277,14 @@ def _decide_plan(forge, token, repo, plan_id, index):
         block = watch._plan_dependency_block(repo, deps, index[0], token)
     except Exception:                                    # noqa: BLE001
         return "pending", "dependency check failed"
+    if block and block[1] == "plan" and block[2] == "dangling" \
+            and not block[0].startswith("plan:") and _ID_OK.match(block[0]):
+        # `watch.plan_files` skips a plan file it cannot read, so the index
+        # reports that dependency as missing. Read it directly: only a 404 is
+        # absent (plan 0274 D5).
+        dep_text, dep_why = _plan_text(forge, repo, block[0])
+        if dep_why != "absent":
+            return "pending", f"cannot read plan {block[0]}"
     if block:
         return "failure", _waits_on_desc(plan_id, block[0], block[3])
     return "success", f"plan {plan_id} is {status}, its dependencies are met"
@@ -296,26 +318,37 @@ def _open_prs(forge, repo):
     return out, False
 
 
-def _own_latest_read(forge, repo, sha, login, context=CONTEXT):
-    """(status | None, read_ok). `read_ok` False means the list could not be
-    read, which is not the same as there being no status."""
-    best = None
+def _status_read(forge, repo, sha, login, context=CONTEXT):
+    """(own, newest, read_ok): the latest `context` status created by `login`,
+    the latest by anyone, and whether the list could be read. `read_ok` False
+    means the list could not be read, which is not the same as there being no
+    status."""
+    best = newest = None
     for page in range(1, STATUS_PAGE_CAP + 1):
         st, body = forge.list_statuses(repo, sha, page=page, limit=PAGE_SIZE)
         if st != 200 or not isinstance(body, list):
-            return None, False
+            return None, None, False
         if not body:
             break
         for s in body:
             if s.get("context") != context:
                 continue
-            if ((s.get("creator") or {}).get("login")) != login:
-                continue
             key = (s.get("id") if isinstance(s.get("id"), int) else -1,
                    s.get("created_at") or "")
+            if newest is None or key > newest[0]:
+                newest = (key, s)
+            if ((s.get("creator") or {}).get("login")) != login:
+                continue
             if best is None or key > best[0]:
                 best = (key, s)
-    return (best[1] if best else None), True
+    return (best[1] if best else None), (newest[1] if newest else None), True
+
+
+def _own_latest_read(forge, repo, sha, login, context=CONTEXT):
+    """(status | None, read_ok). `read_ok` False means the list could not be
+    read, which is not the same as there being no status."""
+    own, _newest, ok = _status_read(forge, repo, sha, login, context)
+    return own, ok
 
 
 def _own_latest(forge, repo, sha, login, context=CONTEXT):
@@ -343,15 +376,45 @@ def pr_hold(forge, repo, sha):
     return None
 
 
-def _post(forge, repo, sha, state, desc, login, context=CONTEXT):
+def _post(forge, repo, sha, state, desc, login, context=CONTEXT, strict=False,
+          keep=None):
+    """Post only on change. `strict`: an unreadable status list posts nothing
+    (plan 0212) rather than reading as "no status yet".
+
+    Forgejo's combined and required-context checks take the newest status per
+    context, whoever created it. So when the newest one on this head is not
+    `login`'s, this posts again even if `login`'s own latest matches, and pages
+    once per head and context (plan 0274 D5). A failed post pages once per
+    repository episode, which ends at the first successful post there. `keep`
+    is the pass's set of markers to survive `_clear_stale`."""
     desc = desc[:DESC_MAX]
-    prev = _own_latest(forge, repo, sha, login, context)
-    if prev and prev.get("status") == state and prev.get("description") == desc:
+    slug = repo.replace("/", "-")
+    override_key = f"{slug}--override--{context}--{sha[:12]}"
+    if keep is not None and _marker(override_key).exists():
+        keep.add(_marker(override_key).name)
+    prev, newest, read_ok = _status_read(forge, repo, sha, login, context)
+    if strict and not read_ok:
+        _log(f"{repo}@{sha[:8]}: {context} statuses unreadable; nothing posted")
+        return False
+    overridden = bool(newest) and ((newest.get("creator") or {}).get("login")) != login
+    if overridden:
+        if keep is not None:
+            keep.add(_marker(override_key).name)
+        _page_once(override_key, "eunomia status overridden",
+                   f"{repo}@{sha[:8]}: another account's newer {context} status "
+                   f"({newest.get('status')}) sits over mergebot's; re-asserting {state}")
+    elif prev and prev.get("status") == state and prev.get("description") == desc:
         return False
     st, _ = forge.post_status(repo, sha, state, desc, context)
+    fail_key = f"{slug}--cannot-post"
     if st not in (200, 201):
         _log(f"{repo}@{sha[:8]}: posting {context} {state} failed (HTTP {st})")
+        if keep is not None:
+            keep.add(_marker(fail_key).name)
+        _page_once(fail_key, "fleet-deps cannot post",
+                   f"{repo}: posting {context} failed (HTTP {st})")
         return False
+    _clear(fail_key)
     _log(f"{repo}@{sha[:8]}: {state} — {desc}")
     return True
 
@@ -419,6 +482,9 @@ def _documents(plan_id):
         schema = json.loads(meet.SCHEMA_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, str(meet.SCHEMA_PATH)
+    # plan 0278 D6: a document written before the `covers` caps is still a
+    # meeting result; reading it must not fail on a cap it never had.
+    meet.drop_covers_caps(schema)
     docs = []
     for p in paths:
         try:
@@ -777,14 +843,23 @@ def _read_plan_dir(forge, repo, sha):
     return plans_dir, None
 
 
-def decide_plan_lint(forge, repo, pull):
+def decide_plan_lint(forge, repo, pull, changed=False):
     """(state, description) or `None` — no status — when the PR changes no
-    file under `plans/`."""
+    file under `plans/`. `changed` is the already-read `_changed_plan_files`
+    result, passed by `once()` so the file list is read once per PR."""
     num, sha = pull.get("number"), (pull.get("head") or {}).get("sha")
-    changed = _changed_plan_files(forge, repo, num)
+    if changed is False:
+        changed = _changed_plan_files(forge, repo, num)
     if changed is None:
         return "pending", "plans/ changed-file list unreadable"
-    changed = {c for c in changed if c}
+    # Only a file fleet-watch would treat as a plan is linted: its own
+    # `PLAN_NAME_RE` (`dddd-slug.md`), the rule that keeps plans/README.md
+    # from ever igniting. A README beside the plans has no front matter by
+    # design, and linting it failed every PR that edited it (eunomia#1809,
+    # seen on ares#182). The filter is applied here and not in
+    # `_changed_plan_files`, whose set `plan_status` also reads unfiltered.
+    changed = {c for c in changed
+               if c and watch.PLAN_NAME_RE.match(c[len(watch.PLAN_DIR):])}
     if not changed:
         return None
     plans_dir, err = _read_plan_dir(forge, repo, sha)
@@ -803,12 +878,160 @@ def decide_plan_lint(forge, repo, pull):
     return "success", "0 problems"
 
 
-def once():
+# ------------------------------------------------------------- plan-status
+def _plan_entries(forge, repo, sha, cache):
+    """(entries of `plans/` at `sha`, None) | (None, why). A repository with no
+    `plans` entry yields `[]`. Cached per `sha` for one PR's decision."""
+    if sha in cache:
+        return cache[sha]
+    out = None, "no sha"
+    if sha:
+        root, err = _tree_lookup(forge, repo, sha, "root tree")
+        if err:
+            out = None, err
+        else:
+            pe = next((e for e in root if isinstance(e, dict)
+                       and e.get("path") == "plans" and e.get("type") == "tree"), None)
+            out = ([], None) if pe is None else _tree_lookup(
+                forge, repo, pe.get("sha"), "plans/ tree")
+    cache[sha] = out
+    return out
+
+
+def _plan_reader(forge, repo, head_sha, base_sha):
+    """`read_plan(which, plan_id, name=None) -> (text, err)` for `plan_status`.
+    `which` is "head" or "base". `text` None with no `err` means no such plan
+    there. Reads through `_tree_lookup` and `_blob_text` (plan 0216), never
+    `get_contents`. A plan is a `plans/<id>*.md` blob whose front matter says
+    `id: <plan_id>`."""
+    cache = {}
+
+    def read_plan(which, plan_id, name=None):
+        sha = head_sha if which == "head" else base_sha
+        entries, err = _plan_entries(forge, repo, sha, cache)
+        if err:
+            return None, err
+        for e in entries:
+            fn = e.get("path") if isinstance(e, dict) else None
+            if not fn or e.get("type") != "blob" or not fn.endswith(".md"):
+                continue
+            if name is not None:
+                if fn != name:
+                    continue
+            elif not fn.startswith(plan_id):
+                continue
+            text, err = _blob_text(forge, repo, e.get("sha"), f"plans/{fn}")
+            if err:
+                return None, err
+            if watch.front_matter(text).get("id") == plan_id:
+                return text, None
+        return None, None
+
+    return read_plan
+
+
+def plan_status(pr, files, read_plan):
+    """(state, description) | None — `None` is undecidable or not this check's
+    business (base is not `main`), and posts nothing. `files` is the PR's
+    changed filenames, or None when the list was unreadable."""
+    if (pr.get("base") or {}).get("ref") != "main":
+        return None
+    body = pr.get("body") or ""
+    ids = [i.strip() for i in _PLAN_LINE.findall(body)]
+    if not ids:
+        return "success", "no Plan: line"
+    if files is None:
+        return None
+    oks = []
+    for pid in ids:
+        name = next((f[len(watch.PLAN_DIR):] for f in files
+                     if f and f.startswith(f"{watch.PLAN_DIR}{pid}") and f.endswith(".md")
+                     and f.count("/") == 1), None)
+        head_status = None
+        if name is not None:
+            text, err = read_plan("head", pid, name)
+            if err:
+                return None
+            if text is not None:
+                head_status = watch.front_matter(text).get("status")
+                if head_status == "done":
+                    oks.append(f"plan {pid}: ready → done in this PR")
+                    continue
+        btext, err = read_plan("base", pid)
+        if err:
+            return None
+        base_status = watch.front_matter(btext).get("status") if btext is not None else None
+        if base_status in ("done", "abandoned"):
+            oks.append(f"plan {pid} is already {base_status} on main")
+            continue
+        rem = watch.partial_remainder(body, pid)
+        if rem:
+            oks.append(f"plan {pid} partial — remainder: {rem}")
+            continue
+        if rem is not None:
+            return "failure", f"Plan-partial: {pid} needs a Remainder: line"
+        if btext is None and head_status is None:
+            return "failure", f"plan {pid} is not on main"
+        return "failure", (f"plan {pid} stays {head_status or base_status}: set it done, "
+                           f"or add Plan-partial: {pid} and Remainder:")
+    return "success", oks[0]
+
+
+def _judge(forge, token, repo, slug, pr, login, ctx):
+    """Decide and post every context for one open PR. `once()` and
+    `once_pr()` both call this and nothing else decides (plan 0267): a second
+    copy of the rule could read `success` from one caller and `failure` from
+    the other. `ctx` carries what is read once per repository: `index`,
+    `roles`, `plans`, `impl_cache`, `open_plan_ids`, `keep` and `complete`.
+    Returns True when the PR was judged, False when it was skipped."""
+    index, roles, plans, impl_cache = ctx["index"], ctx["roles"], ctx["plans"], ctx["impl_cache"]
+    open_plan_ids, keep, complete = ctx["open_plan_ids"], ctx["keep"], ctx["complete"]
+    if (pr.get("base") or {}).get("ref") != "main":
+        return False
+    sha = (pr.get("head") or {}).get("sha")
+    num = pr.get("number")
+    if not sha or num is None:
+        return False
+    state, desc = decide(forge, token, repo, pr.get("body"), index)
+    key = f"{slug}--{num}"
+    if state == "pending":
+        keep.add(_marker(key).name)
+        _page_once(key, "eunomia/deps pending",
+                   f"{repo}#{num}: {desc}")
+    _post(forge, repo, sha, state, desc, login, keep=keep)
+    got_m, reason_m, plan_m = decide_meeting(forge, repo, pr, roles, plans, impl_cache)
+    if got_m:
+        _post(forge, repo, sha, got_m[0], got_m[1], login, MEETING_CONTEXT, keep=keep)
+    if complete:
+        _handle_meeting(repo, slug, num, sha, got_m, reason_m, plan_m, open_plan_ids, keep)
+    changed = _changed_plan_files(forge, repo, num)
+    got_l = decide_plan_lint(forge, repo, pr, changed)
+    if got_l:
+        lstate, ldesc = got_l
+        if lstate == "pending":
+            lkey = f"{slug}--{num}--lint"
+            keep.add(_marker(lkey).name)
+            _page_once(lkey, "eunomia/plan-lint pending",
+                       f"{repo}#{num}: {ldesc}")
+        _post(forge, repo, sha, lstate, ldesc, login, LINT_CONTEXT, keep=keep)
+    base = pr.get("base") or {}
+    got_s = plan_status(
+        pr, None if changed is None else sorted(c for c in changed if c),
+        _plan_reader(forge, repo, sha, base.get("sha") or base.get("ref")))
+    if got_s:
+        _post(forge, repo, sha, got_s[0], got_s[1], login, STATUS_CONTEXT,
+              strict=True, keep=keep)
+    return True
+
+
+def _identity():
+    """(forge, token, login, rc). rc is None when mergebot's identity checks
+    out; otherwise nothing may be posted and rc is the exit code."""
     token, err = _token()
     if token is None:
         _page_once("identity", "fleet-deps refused", f"no mergebot token: {err}")
         _log(f"refused: {err}")
-        return 2
+        return None, None, None, 2
     forge = _forge(token)
     want = lib.agent_roles()["agent_merger"].account
     st, me = forge.get_user()
@@ -818,8 +1041,31 @@ def once():
         _page_once("identity", "fleet-deps refused",
                    f"GET /user is {who} (expected {want}); nothing posted")
         _log(f"refused: GET /user is {who}")
-        return 2
+        return None, None, None, 2
     _clear("identity")
+    return forge, token, login, None
+
+
+def _repo_ctx(prs, complete):
+    """What a judgement reads once per repository (plan 0267: shared by
+    `once()` and `once_pr()`)."""
+    # D2: whether an implementation PR for plan `id` is open right now —
+    # read once per repository from the listing this pass already has,
+    # never a second forge read (Boundaries).
+    return {
+        "index": [], "roles": lib.agent_roles(), "plans": {}, "impl_cache": {},
+        "keep": set(), "complete": complete,
+        "open_plan_ids": {pid.strip() for p in prs
+                          if (p.get("base") or {}).get("ref") == "main"
+                          for pid in _PLAN_LINE.findall(p.get("body") or "")},
+    }
+
+
+def once():
+    t0 = time.monotonic()
+    forge, token, login, rc = _identity()
+    if rc is not None:
+        return rc
     _prune_blob_cache()
 
     got = watch.conf_repos()
@@ -828,47 +1074,16 @@ def once():
                    "no repository was checked")
         return 0
     _clear("conf")
+    walked = judged = 0
     for repo in got[0]:
         slug = repo.replace("/", "-")
-        keep = set()
+        walked += 1
         prs, complete = _open_prs(forge, repo)
-        index = []
-        roles = lib.agent_roles()
-        plans, impl_cache = {}, {}
-        # D2: whether an implementation PR for plan `id` is open right now —
-        # read once per repository from the listing this pass already has,
-        # never a second forge read (Boundaries).
-        open_plan_ids = {pid.strip() for p in prs
-                        if (p.get("base") or {}).get("ref") == "main"
-                        for pid in _PLAN_LINE.findall(p.get("body") or "")}
+        ctx = _repo_ctx(prs, complete)
+        keep = ctx["keep"]
         for pr in prs:
-            if (pr.get("base") or {}).get("ref") != "main":
-                continue
-            sha = (pr.get("head") or {}).get("sha")
-            num = pr.get("number")
-            if not sha or num is None:
-                continue
-            state, desc = decide(forge, token, repo, pr.get("body"), index)
-            key = f"{slug}--{num}"
-            if state == "pending":
-                keep.add(_marker(key).name)
-                _page_once(key, "eunomia/deps pending",
-                           f"{repo}#{num}: {desc}")
-            _post(forge, repo, sha, state, desc, login)
-            got_m, reason_m, plan_m = decide_meeting(forge, repo, pr, roles, plans, impl_cache)
-            if got_m:
-                _post(forge, repo, sha, got_m[0], got_m[1], login, MEETING_CONTEXT)
-            if complete:
-                _handle_meeting(repo, slug, num, sha, got_m, reason_m, plan_m, open_plan_ids, keep)
-            got_l = decide_plan_lint(forge, repo, pr)
-            if got_l:
-                lstate, ldesc = got_l
-                if lstate == "pending":
-                    lkey = f"{slug}--{num}--lint"
-                    keep.add(_marker(lkey).name)
-                    _page_once(lkey, "eunomia/plan-lint pending",
-                               f"{repo}#{num}: {ldesc}")
-                _post(forge, repo, sha, lstate, ldesc, login, LINT_CONTEXT)
+            if _judge(forge, token, repo, slug, pr, login, ctx):
+                judged += 1
         if not complete:
             key = f"{slug}--list"
             keep.add(_marker(key).name)
@@ -879,15 +1094,51 @@ def once():
             # the D2 clock on a flaky listing (Boundaries).
             for m in _markers_dir().glob(f"{slug}--*--meeting*.pending"):
                 keep.add(m.name)
+        # An episode of failed posts runs across passes until a post succeeds.
+        keep.add(_marker(f"{slug}--cannot-post").name)
         _clear_stale(slug, keep)
+    _log(f"pass done: {time.monotonic() - t0:.1f}s, "
+         f"{walked} repositories walked, {judged} pull requests judged")
+    return 0
+
+
+def once_pr(repo, number):
+    """Plan 0267: judge one open PR into `main` — what a delivery asks for.
+    Posts nothing for a repository `conf_repos()` does not list, a PR that is
+    not open, or one whose base is not `main`. Never clears another PR's
+    markers: `_clear_stale` belongs to `once()` alone."""
+    t0 = time.monotonic()
+    forge, token, login, rc = _identity()
+    if rc is not None:
+        return rc
+    got = watch.conf_repos()
+    if got is None:
+        _log(f"pr {repo}#{number}: cannot read repos.conf; nothing posted")
+        return 0
+    if repo not in got[0]:
+        _log(f"pr {repo}#{number}: repository not listed; nothing posted")
+        return 0
+    st, pr = forge.get_pull(repo, number)
+    if st != 200 or not isinstance(pr, dict):
+        _log(f"pr {repo}#{number}: cannot read the PR (HTTP {st}); nothing posted")
+        return 1
+    if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != "main":
+        _log(f"pr {repo}#{number}: not an open PR into main; nothing posted")
+        return 0
+    prs, complete = _open_prs(forge, repo)
+    ctx = _repo_ctx(prs, complete)
+    _judge(forge, token, repo, repo.replace("/", "-"), pr, login, ctx)
+    _log(f"pr {repo}#{number} done: {time.monotonic() - t0:.1f}s")
     return 0
 
 
 def main(argv):
-    if argv != ["once"]:
-        print(__doc__, file=sys.stderr)
-        return 2
-    return once()
+    if argv == ["once"]:
+        return once()
+    if len(argv) == 3 and argv[0] == "pr" and argv[2].isdigit():
+        return once_pr(argv[1], int(argv[2]))
+    print(__doc__, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

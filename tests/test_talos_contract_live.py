@@ -41,14 +41,24 @@ offline. With it, a contract that cannot be trusted (wrong `v`, no calls, an
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+import importlib.machinery
+import importlib.util
 
 import pytest
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
+_spec = importlib.util.spec_from_loader(
+    "fleetlib_for_talos_contract",
+    importlib.machinery.SourceFileLoader("fleetlib_for_talos_contract", str(BIN / "fleetlib.py")))
+_fleetlib = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_fleetlib)
 REPO = "operator/eunomia"
 CONTRACT = os.environ.get("EUNOMIA_TALOS_CONTRACT")
 
@@ -100,6 +110,25 @@ def _style_route(out, entry):
     assert isinstance(data.get("reasons"), list), "`reasons` is not a list"
 
 
+def _held_entry_ok(entry):
+    return (isinstance(entry, dict)
+            and all(k in entry for k in ("position", "ordinal", "tier", "reasons",
+                                         "next_check")))
+
+
+def _list_first_ordinal_1_or_held(out, entry):
+    """eunomia plan 0237: a reviewer launch call (`--launch`) answers either
+    the ordinary list, or, on a hold, a `held` object naming every held slot."""
+    data = json.loads(out)
+    if isinstance(data, list):
+        return _list_first_ordinal_1(out, entry)
+    assert isinstance(data, dict), f"expected a JSON list or object, got {out[:100]!r}"
+    held = data.get("held")
+    assert isinstance(held, list) and held, f"`held` is {held!r}, not a non-empty list"
+    for h in held:
+        assert _held_entry_ok(h), f"held entry missing a key: {h!r}"
+
+
 def _evidence_verdict(out, entry):
     """talos plan 0031's rule for `fleet-style verify`: a boolean `ok` and a list
     of `problems` (plan 0150 D7)."""
@@ -109,25 +138,54 @@ def _evidence_verdict(out, entry):
     assert isinstance(data.get("problems"), list), "`problems` is not a list"
 
 
+def _families_previous(out, entry):
+    """talos plan 0074 D6's rule for `fleet-families previous` (operator/talos
+    04a017a): one line, a Claude model id. The other accepted answer, exit 1 with
+    nothing on stdout (no predecessor recorded), is judged in `judge`."""
+    assert re.fullmatch(r"claude-[a-z0-9-]+\n?", out), f"not one Claude model id: {out[:100]!r}"
+
+
+def _no_predecessor(entry, r):
+    """True for the non-zero answer that rule accepts. A crash also exits 1 with an
+    empty stdout, so a traceback on stderr is never accepted."""
+    return (_rule_name(entry) == "families-previous" and r.returncode == 1
+            and not r.stdout and "Traceback" not in r.stderr)
+
+
 RULES = {
+    "families-previous": _families_previous,
     "json-style-route": _style_route,
     "json-evidence-verdict": _evidence_verdict,
     "exit-zero": _exit_zero,
     "json-list-first-ordinal-1": _list_first_ordinal_1,
+    "json-list-first-ordinal-1-or-held": _list_first_ordinal_1_or_held,
     "json-object-value-in": _object_value_in,
     "json-credits-decision": _credits_decision,
 }
 
 # talos contract v2 (plan 0029): named placeholders beyond {repo} and {position}, filled
-# with fixed values. The calls run against a temporary FLEET_DB and write nothing that
-# matters; `record` with no reservation still writes its row (window_id NULL).
+# with fixed values. The calls run against the FLEET_DB the caller names, and
+# `_refuse_a_live_database` fails the module before any call when that is unset or is the
+# fleet's own database, so nothing here writes to the live ledger; `record` with no
+# reservation still writes its row (window_id NULL).
 # talos contract v3 (talos plan 0034, 6c38522): adds the lane_reviewer position to
 # fleet-models-reviewers, which this plan (0163) gives fleet-models. talos#205 took
 # the position back out of the probed list until 0163 is pinned; v stays 3.
 # talos contract v4 (talos 3218185, eunomia plan 0178): fleet-models-reviewers may
 # carry an optional `access` key (repo | change). json-list-first-ordinal-1 reads
 # only `ordinal`, so nothing here changes but the version.
-SUPPORTED_VERSIONS = (1, 2, 3, 4)
+# talos contract v5 (talos plan 0074, 04a017a): `fleet-families previous {model}`
+# under the rule `families-previous`, and `fleet-credits record ... --estimated`.
+# talos contract v6 (talos plan 0058, eunomia plan 0237; 0058 was written as v5,
+# which 0074 took first): a
+# `fleet-models-reviewers-launch` entry (`reviewers {repo} {position} --json
+# --launch`) under the new rule `json-list-first-ordinal-1-or-held`, holding
+# the dispatcher's own ability to retry a held Auto reviewer seat. Any call
+# whose argv carries `--launch` must use that rule and no other: eunomia's
+# review-path probe (`bin/fleet-quota`) never runs a `--launch` call, so a
+# contract that filed one under a rule the probe does run would close
+# `review-path:<repo>` for every repository the moment that pin runs it.
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6)
 PLACEHOLDERS = {"{pr}": "1", "{model}": "claude-opus-5-5", "{usd}": "0.01",
                 "{session}": "contract-check"}
 
@@ -184,6 +242,10 @@ def _load(path=None):
         if _rule_name(entry) not in RULES:
             raise AssertionError(
                 f"{entry.get('id')}: accept rule {_rule_name(entry)!r} is not implemented here")
+        if "--launch" in entry.get("argv", []) and _rule_name(entry) != "json-list-first-ordinal-1-or-held":
+            raise AssertionError(
+                f"{entry.get('id')}: a --launch call must use "
+                f"json-list-first-ordinal-1-or-held, not {_rule_name(entry)!r}")
         for position in entry.get("positions") or [None]:
             cases.append((entry, position))
     return cases
@@ -264,7 +326,7 @@ class Baseline:
         if not self.head_sha:
             raise BaselineError("determine: GITHUB_SHA is unset")
         if not self.source:
-            raise BaselineError("clone: no eunomia source (FORGEJO_REPOS_ROOT is unset)")
+            raise BaselineError("clone: no eunomia source (FORGE_GIT_BASE is unset)")
         clone = self.workdir / "eunomia-baseline"
         self.clones += 1
         # full history: merge-base needs it. clone is read-only against the source.
@@ -325,6 +387,8 @@ def judge(entry, position, head_bin, baseline, talos_sha="unknown"):
         why = _accepts(r.stdout, entry)
         assert why is None, f"{where}: {why}"
         return None
+    if _no_predecessor(entry, r):
+        return None
     try:
         sha, base_bin, env = baseline.get()
     except BaselineError as e:
@@ -349,8 +413,36 @@ _ran = []
 _tolerated = []
 
 
+def _guard_live_db():
+    """Plan 0277 D2: with EUNOMIA_TALOS_CONTRACT set, `fleet-credits-record` writes a
+    spend row, so `FLEET_DB` must name a database that is not the fleet's own: unset,
+    empty, the default, anything under the fleet dir, or anything under the literal
+    `~/dev/.fleet` (a redirected EUNOMIA_FLEET_DIR does not unguard the real ledger).
+    CI names `$RUNNER_TEMP/...`, which is none of those; it need not be under /tmp."""
+    if not CONTRACT:
+        return
+    raw = os.environ.get("FLEET_DB", "").strip()
+    if not raw:
+        pytest.fail("EUNOMIA_TALOS_CONTRACT is set but FLEET_DB is not: the contract "
+                    "calls would write to the live fleet database. Point FLEET_DB at "
+                    "a database of your own.", pytrace=False)
+    db = Path(raw).expanduser().resolve()
+    live = [_fleetlib.fleet_dir().expanduser().resolve(),
+            (Path.home() / "dev" / ".fleet").resolve()]
+    for root in live:
+        if db == root / "fleet.db" or db == root or root in db.parents:
+            pytest.fail(f"EUNOMIA_TALOS_CONTRACT is set and FLEET_DB={raw} is under "
+                        f"{root}, the live fleet tree: refusing to run the contract "
+                        "calls against it.", pytrace=False)
+
+
 @pytest.fixture(scope="module", autouse=True)
-def _seed_style_reviewer():
+def _refuse_a_live_database():
+    _guard_live_db()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _seed_style_reviewer(_refuse_a_live_database):
     """`ci.yml` seeds only `code_reviewer` and `plan_reviewer`, so without this a
     `style_reviewer` call would exit 3 at head and at baseline and pass with a
     warning, never tested. Only against a database CI named: never the live one."""
@@ -368,9 +460,9 @@ def _seed_style_reviewer():
 
 @pytest.fixture(scope="module")
 def baseline():
-    root = os.environ.get("FORGEJO_REPOS_ROOT")
+    base = os.environ.get("FORGE_GIT_BASE")
     with tempfile.TemporaryDirectory(prefix="talos-contract-baseline-") as d:
-        yield Baseline(f"file://{root}/operator/eunomia.git" if root else None,
+        yield Baseline(f"{base}/operator/eunomia.git" if base else None,
                        os.environ.get("GITHUB_SHA"), d, os.environ.get("SEED_RUNNER"))
 
 
@@ -420,8 +512,8 @@ def test_a_v1_file_loads_unchanged(tmp_path):
 
 
 def test_an_unknown_version_is_refused(tmp_path):
-    with pytest.raises(AssertionError, match="v 1, 2, 3, 4"):
-        _load(_contract_file(tmp_path, 5, [_V1_CALL]))
+    with pytest.raises(AssertionError, match="v 1, 2, 3, 4, 5, 6"):
+        _load(_contract_file(tmp_path, 7, [_V1_CALL]))
 
 
 # talos's v4 entry for fleet-models-reviewers, verbatim from contracts/eunomia-calls.json
@@ -533,3 +625,121 @@ def test_a_v2_file_carries_the_two_style_entries_and_runs_them(tmp_path, monkeyp
     route, verify = (e for e, _ in cases)
     assert judge(route, None, BIN, None) is None
     assert judge(verify, None, BIN, None) is None
+
+
+# ---- plan 0237: the --launch rule and its version gate --------------------------------
+
+_REVIEWERS_LAUNCH_V6 = {"id": "fleet-models-reviewers-launch", "program": "fleet-models",
+                        "argv": ["reviewers", "{repo}", "{position}", "--json", "--launch"],
+                        "positions": ["code_reviewer"],
+                        "accept": {"rule": "json-list-first-ordinal-1-or-held"}}
+
+
+@pytest.mark.parametrize("out,ok", [
+    ('[{"ordinal": 1}]', True),
+    ('[]', False),
+    ('{"held": [{"position": "code_reviewer", "ordinal": 1, "tier": "complex", '
+     '"reasons": {}, "next_check": "2026-11-20T00:00:00Z"}]}', True),
+    ('{"held": []}', False),
+    ('{"held": [{"position": "code_reviewer", "ordinal": 1}]}', False),
+    ('{}', False),
+])
+def test_the_list_first_ordinal_1_or_held_rule(out, ok):
+    assert (_accepts(out, _REVIEWERS_LAUNCH_V6) is None) is ok
+
+
+def test_a_launch_call_must_use_the_held_rule(tmp_path):
+    bad = dict(_REVIEWERS_LAUNCH_V6, accept={"rule": "json-list-first-ordinal-1"})
+    with pytest.raises(AssertionError, match="json-list-first-ordinal-1-or-held"):
+        _load(_contract_file(tmp_path, 6, [bad]))
+
+
+def test_a_launch_call_loads_under_the_held_rule(tmp_path):
+    cases = _load(_contract_file(tmp_path, 6, [_REVIEWERS_LAUNCH_V6]))
+    assert [(e["id"], pos) for e, pos in cases] == \
+        [("fleet-models-reviewers-launch", "code_reviewer")]
+
+
+# talos's v5 entry for fleet-families, verbatim from contracts/eunomia-calls.json.
+_FAMILIES_PREVIOUS_V5 = {"id": "fleet-families-previous", "program": "fleet-families",
+                         "argv": ["previous", "{model}"],
+                         "accept": {"rule": "families-previous"}, "source": "seat_budget"}
+
+
+def test_a_v5_families_entry_loads_and_accepts_one_model_id(tmp_path):
+    assert len(_load(_contract_file(tmp_path, 5, [_FAMILIES_PREVIOUS_V5]))) == 1
+    assert _accepts("claude-fable-5-1\n", _FAMILIES_PREVIOUS_V5) is None
+    for bad in ("", "fable\n", "not an id\n", "claude-fable-5-0\nclaude-x\n"):
+        assert _accepts(bad, _FAMILIES_PREVIOUS_V5) is not None, bad
+
+
+@pytest.mark.parametrize("code,out,err,ok", [
+    (1, "", "", True), (1, "", "Traceback (most recent call last):", False),
+    (1, "claude-x\n", "", False), (2, "", "", False)])
+def test_only_a_clean_exit_1_means_no_predecessor(code, out, err, ok):
+    r = subprocess.CompletedProcess([], code, out, err)
+    assert _no_predecessor(_FAMILIES_PREVIOUS_V5, r) is ok
+    assert _no_predecessor(_V1_CALL, r) is False
+
+
+# ---- offline: the live-database guard (plan 0277 D2) ----------------------------------
+
+
+@pytest.fixture
+def _guarded(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path / "fleet"))
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "ci" / "talos.db"))
+    monkeypatch.setattr(sys.modules[__name__], "CONTRACT", str(tmp_path / "stub-contract.json"))
+    return tmp_path
+
+
+def test_the_guard_passes_for_a_path_outside_the_fleet_tree(_guarded):
+    _guard_live_db()
+
+
+def test_the_guard_fails_when_fleet_db_is_unset(_guarded, monkeypatch):
+    monkeypatch.delenv("FLEET_DB")
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_fails_when_fleet_db_is_empty(_guarded, monkeypatch):
+    monkeypatch.setenv("FLEET_DB", "")
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_fails_for_the_default_path(_guarded, monkeypatch):
+    monkeypatch.setenv("FLEET_DB", str(_guarded / "fleet" / "fleet.db"))
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_fails_for_a_path_under_the_fleet_dir(_guarded, monkeypatch):
+    monkeypatch.setenv("FLEET_DB", str(_guarded / "fleet" / "sub" / "x.db"))
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_fails_for_a_path_under_the_literal_dev_fleet(_guarded, monkeypatch):
+    monkeypatch.setenv("FLEET_DB", "~/dev/.fleet/fleet.db")
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_resolves_symlinks(_guarded, monkeypatch):
+    (_guarded / "fleet").mkdir()
+    link = _guarded / "link"
+    link.symlink_to(_guarded / "fleet")
+    monkeypatch.setenv("FLEET_DB", str(link / "x.db"))
+    with pytest.raises(pytest.fail.Exception, match="FLEET_DB"):
+        _guard_live_db()
+
+
+def test_the_guard_does_nothing_without_the_contract(_guarded, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "CONTRACT", None)
+    monkeypatch.delenv("FLEET_DB")
+    _guard_live_db()

@@ -26,10 +26,12 @@ never used again. Nothing of a lane is imported before that holds.
 Exit codes:
     0   a document was written (a document full of failures is still 0:
         findings are output, not failure — ADR-0006 §4)
-    1   a host-level failure — no `sandbox-exec`, the start-up probe failed, a
-        forge read was incomplete, the store could not fetch, or the
-        implementation PR / a named lane PR is refused. No document is written
+    1   a refusal: the implementation PR / a named lane PR is not what it was
+        named as. Permanent for that head. No document is written
     2   a usage error
+    4   a host-level failure — no `sandbox-exec`, the start-up probe failed, a
+        forge read ended on an HTTP error, the store could not fetch. Not a
+        refusal: the caller retries. No document is written
     75  no lane met the read precondition (the human's approval, or on an
         autonomous repository the two reviewers'), or a forge read failed in
         transport (timeout, connection refused or reset, DNS): "later,
@@ -79,6 +81,7 @@ SCHEMA_PATH = ROOT / "config" / "meeting-findings.schema.json"
 PROFILE_PATH = ROOT / "config" / "meeting-runner.sb"
 
 EXIT_LATER = 75
+EXIT_HOST = 4        # plan 0278 D3: a host-level failure, which is not a refusal
 BASE_BRANCH = "main"
 LANE_ROOT = "tests/lane"
 
@@ -99,7 +102,7 @@ _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class HostError(Exception):
-    """A host-level failure: exit 1, no document (D1 step 7). A broken sandbox
+    """A host-level failure: exit 4, no document (D1 step 7; plan 0278 D3). A broken sandbox
     recorded as a finished meeting would never be retried until a head moved."""
 
 
@@ -323,10 +326,29 @@ def provenance_trailer(body):
     return fields, None
 
 
+# Plan 0278 D2. The trailer is written by operator/talos, `dispatch-review.py`,
+# the provenance-block builder (`Review-provenance-role: {role}` after the
+# `Review-provenance-ordinal:` line; read at talos origin/main, file last changed
+# in a82b2d9), and a withholding verdict is posted in COMMENT state
+# (`"APPROVED" if approve else "COMMENT"`). Not a copy of that code: this only
+# recognises the line. A talos change to the line or the state must be followed
+# here (file-a-plan check 5), or a withholding COMMENT silently stops
+# withdrawing the approval.
+_VERDICT_ROLE = re.compile(r"^Review-provenance-role: verdict[ \t]*$", re.M)
+
+
+def _is_verdict_comment(review):
+    """A dispatcher's withholding verdict is posted in COMMENT state and marked
+    by this trailer line (plan 0278 D2). A plain COMMENT, an owner's remark or an
+    annotation, carries none and never replaces a verdict."""
+    return bool(_VERDICT_ROLE.search(review.get("body") or ""))
+
+
 def _reviewer_verdict(reviews, account, head_sha):
     """(review, None) or (None, reason): `account`'s latest verdict, checked."""
     mine = [r for r in reviews if isinstance(r, dict) and _login(r.get("user")) == account
-            and r.get("state") in ("APPROVED", "REQUEST_CHANGES")]
+            and (r.get("state") in ("APPROVED", "REQUEST_CHANGES")
+                 or (r.get("state") == "COMMENT" and _is_verdict_comment(r)))]
     if not mine:
         return None, f"{account}: no approval"
     r = max(mine, key=lambda x: ((x.get("submitted_at") or ""), x.get("id") or 0))
@@ -518,24 +540,40 @@ def test_files(files):
 
 
 # --------------------------------------------------------------- prompt hash
-def _lane_run_hash(repo, plan_id, runner, pr):
-    """0100's `lane_run` row for this lane, or None. Read-only; an unreadable
-    database is 'no row', which can only make a hash LESS verified."""
+def _lane_run_fields(repo, plan_id, runner, pr):
+    """0100's `lane_run` row for this lane as (prompt_sha256 or None,
+    second_turn), read-only. `second_turn` is 1 or 0 as recorded (plan 0277 D4),
+    and None for a NULL (a row from before the column), a missing column, no row
+    or an unreadable database: None means "not recorded", never "none sent". An
+    unreadable database is 'no row', which can only make a lane LESS
+    comparable."""
     try:
         db = lane._config_module().DB
         if not os.path.exists(db):
-            return None
+            return None, None
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
         try:
-            row = con.execute(
-                "SELECT prompt_sha256 FROM lane_run WHERE repo=? AND plan=? AND runner=? "
-                "AND pr=? ORDER BY started_at DESC LIMIT 1",
-                (repo, plan_id, runner, pr)).fetchone()
+            where = ("FROM lane_run WHERE repo=? AND plan=? AND runner=? "
+                     "AND pr=? ORDER BY started_at DESC LIMIT 1")
+            args = (repo, plan_id, runner, pr)
+            try:
+                row = con.execute(f"SELECT prompt_sha256, second_turn {where}", args).fetchone()
+            except sqlite3.OperationalError:
+                row = con.execute(f"SELECT prompt_sha256 {where}", args).fetchone()
+                row = (row[0], None) if row else None
         finally:
             con.close()
-        return row[0] if row and row[0] else None
+        if not row:
+            return None, None
+        turn = row[1] if row[1] in (0, 1) and not isinstance(row[1], bool) else None
+        return (row[0] if row[0] else None), turn
     except (sqlite3.Error, OSError, Exception):          # noqa: BLE001
-        return None
+        return None, None
+
+
+def _lane_run_hash(repo, plan_id, runner, pr):
+    """The hash half of `_lane_run_fields`."""
+    return _lane_run_fields(repo, plan_id, runner, pr)[0]
 
 
 def prompt_hash(repo, plan_id, runner, pr, body):
@@ -562,7 +600,7 @@ def prompt_hash(repo, plan_id, runner, pr, body):
     dispatch = values.get("sha")
     if dispatch is not None and not _SHA_RE.match(dispatch):
         dispatch = None
-    row_hash = _lane_run_hash(repo, plan_id, runner, pr)
+    row_hash, second_turn = _lane_run_fields(repo, plan_id, runner, pr)
     if row_hash is not None and not _HASH_RE.match(row_hash):
         row_hash = None
     if body_hash is not None:
@@ -579,15 +617,28 @@ def prompt_hash(repo, plan_id, runner, pr, body):
     return ({"prompt_sha256": chosen, "prompt_sha256_source": source,
              "prompt_sha256_verified": verified,
              "prompt_sha256_reason": "; ".join(reasons) or None,
-             "prompt_sha256_lane_run": row_hash}, dispatch)
+             "prompt_sha256_lane_run": row_hash,
+             "_second_turn": second_turn}, dispatch)
 
 
 def compare(lanes):
     """(comparable, comparability). Lanes are comparable only when their VERIFIED
     prompt hashes are equal: the same sha can make different prompts, so neither
-    the sha, the runner nor the branch counts."""
+    the sha, the runner nor the branch counts. The hash covers the first prompt
+    only, so a lane that was sent a second turn (plan 0277 D4), or whose row does
+    not say, is not comparable either."""
     if len(lanes) < 2:
         return None, "one lane: nothing to compare"
+    for l in lanes:
+        if l.get("_second_turn") == 1:
+            return False, (f"lane {l['pr']} ({l['runner']}) was sent a second turn, so its "
+                           "input went past the hashed prompt: the lanes did not see "
+                           "byte-identical input (ADR-0006 §3).")
+    for l in lanes:
+        if l.get("_second_turn") != 0:
+            return False, (f"lane {l['pr']} ({l['runner']}) has no recorded second_turn, so "
+                           "whether its input went past the hashed prompt is unknown: its "
+                           "second turn was not recorded (ADR-0006 §3).")
     hashes = [l["prompt_sha256"] for l in lanes]
     if all(l["prompt_sha256_verified"] for l in lanes) and len(set(hashes)) == 1:
         return True, None
@@ -664,7 +715,9 @@ def _verdict(per_lane):
         return "agree-pass"
     if all(failed):
         return "agree-fail"
-    if any(clean):
+    # Plan 0278 D5: a disagreement is one lane all-pass and another failing.
+    # All-pass against skip-only, or any other mix, proves nothing either way.
+    if any(clean) and any(failed):
         return "disagree"
     return "inconclusive"
 
@@ -676,6 +729,12 @@ def build_comparison(lanes, items, not_run, dispatched, gaps):
     if items is None:
         named = sorted({c for l in lanes for t in l["tests"] for c in t.get("covers") or []})
         items = [(c, "") for c in named]
+    # A lane that did not run (refused, timeout, collection-error) has no tests
+    # to compare: it is listed as missing, not read as a lane with no coverage.
+    def _ran(l):
+        return (l.get("run") or {}).get("outcome", "ran") == "ran"
+    not_ran = [l for l in lanes if not _ran(l)]
+    lanes = [l for l in lanes if _ran(l)]
     out_items = []
     for item_id, text in items:
         per = {}
@@ -687,6 +746,10 @@ def build_comparison(lanes, items, not_run, dispatched, gaps):
                               for t in l["tests"] if not t.get("covers")] for l in lanes}
     present = {l["runner"] for l in lanes}
     missing, seen = [], set()
+    for l in not_ran:
+        seen.add(l["runner"])
+        missing.append({"runner": l["runner"], "pr": l["pr"],
+                        "reason": l["run"].get("reason") or l["run"]["outcome"]})
     for x in not_run:
         runner = x.get("runner")
         if runner:
@@ -732,8 +795,13 @@ def pytest_configure(config):
 
 def pytest_collection_modifyitems(items):
     for item in items:
-        ids = [a for m in item.iter_markers("covers") for a in m.args if isinstance(a, str)]
-        _F.write(json.dumps({"kind": "covers", "nodeid": item.nodeid, "covers": ids}) + "\\n")
+        ids, other = [], []
+        for m in item.iter_markers("covers"):
+            for a in m.args:
+                (ids if isinstance(a, str) else other).append(a if isinstance(a, str) else str(a)[:1024])
+            other.extend(("%%s=%%s" %% (k, v))[:1024] for k, v in m.kwargs.items())
+        _F.write(json.dumps({"kind": "covers", "nodeid": item.nodeid, "covers": ids[:200],
+                             "other": other[:200]}) + "\\n")
 
 
 def pytest_runtest_logreport(report):
@@ -973,6 +1041,32 @@ def _classify(r):
     return None
 
 
+COVERS_MAX = 32      # entries kept per test in `covers` and in `covers_unknown`
+COVERS_LEN = 64      # characters kept of one entry
+
+
+def _bound_covers(rec, redact=None):
+    """(ids, other, note) for one `covers` record (plan 0278 D6). `ids` are the
+    string markers, `other` the bounded str() of anything else (a nested list,
+    a keyword arg, a number), so a vendor's marker can never fail the schema."""
+    ids, notes = [], []
+    # A marker's argument is a runtime value (it can be read from the
+    # environment), so every entry is redacted WHOLE before it is cut, like a
+    # reason: a token is never split across the cut and never persisted.
+    if redact is None and (rec.get("covers") or rec.get("other")):
+        redact = _orch().redact_transcript
+    raw = [redact(c)[0] for c in rec.get("covers") or [] if isinstance(c, str)]
+    other = [redact(str(c))[0][:COVERS_LEN] for c in rec.get("other") or []]
+    if other:
+        notes.append("a malformed `covers` marker (not a string id)")
+    if any(len(c) > COVERS_LEN for c in raw):
+        notes.append(f"an id over {COVERS_LEN} characters was cut")
+    ids = [c[:COVERS_LEN] for c in raw]
+    if len(ids) > COVERS_MAX or len(other) > COVERS_MAX:
+        notes.append(f"more than {COVERS_MAX} entries; the rest dropped")
+    return ids[:COVERS_MAX], other[:COVERS_MAX], "; ".join(notes) or None
+
+
 def map_reports(records, files_run, ran, plan_ids=None):
     """One entry per test from pytest's own report fields (never JUnit, never
     `-rA` text). The first non-pass phase decides a test; a pass needs its call
@@ -980,8 +1074,10 @@ def map_reports(records, files_run, ran, plan_ids=None):
     is one `error` entry (its id is the file path), and a lane file that
     yielded no tests at all is one `error` entry, `no tests collected`."""
     per, order = {}, []
-    covers = {r["nodeid"]: [c for c in r.get("covers") or [] if isinstance(c, str)]
-              for r in records if r.get("kind") == "covers"}
+    marks = [r for r in records if r.get("kind") == "covers"]
+    redact = (_orch().redact_transcript           # one load, not one per test
+              if any(r.get("covers") or r.get("other") for r in marks) else None)
+    covers = {r["nodeid"]: _bound_covers(r, redact) for r in marks}
     for r in records:
         if r.get("kind") == "covers":
             continue
@@ -1010,12 +1106,17 @@ def map_reports(records, files_run, ran, plan_ids=None):
         e = per[key]
         text, shapes = clean_reason(e["reason"], tail=e["outcome"] in ("fail", "error")) \
             if e["reason"] is not None else (None, [])
+        ids, other, note = covers.get(e["id"], ([], [], None))
         entry = {"id": e["id"], "outcome": e["outcome"], "pytest_outcome": e["pytest_outcome"],
                  "reason": text, "reason_redacted": shapes,
                  "source_path": e["source_path"], "duration_s": round(e["duration_s"], 4),
-                 "covers": covers.get(e["id"], [])}
-        if plan_ids is not None:
-            entry["covers_unknown"] = [c for c in entry["covers"] if c not in plan_ids]
+                 "covers": ids}
+        if plan_ids is not None or other:
+            entry["covers_unknown"] = ([c for c in ids if c not in plan_ids]
+                                       if plan_ids is not None else [])
+            entry["covers_unknown"] = (entry["covers_unknown"] + other)[:COVERS_MAX]
+        if note:
+            entry["covers_note"] = f"{e['id'][:100]}: {note}"[:200]
         tests.append(entry)
     if ran:
         seen = {t["id"].split("::")[0] for t in tests}
@@ -1066,6 +1167,7 @@ def run_lane(repo, plan_id, impl_sha, ln, store, pysite):
     worktree = None
     scratch = _new_scratch()
     nonce = os.urandom(16).hex()
+    spawned = swept = False
     try:
         worktree = lib.add_worktree(repo, key, impl_sha)
         wt_real = Path(os.path.realpath(worktree))
@@ -1093,22 +1195,45 @@ def run_lane(repo, plan_id, impl_sha, ln, store, pysite):
         started = time.monotonic()
         timed_out = False
         with open(scratch / "stdout.txt", "wb") as out:
-            proc = subprocess.Popen(cmd, cwd=str(wt_real), env=env, stdin=subprocess.DEVNULL,
-                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            # Recorded HERE, at spawn: `start_new_session=True` makes this
-            # child its own process group leader, so its pgid equals its pid.
-            # Read again later, via `getpgid(proc.pid)` after `proc.wait()`
-            # has reaped it, that lookup raises ESRCH and silently skips the
-            # kill on the very path (a normal exit) most likely to leave a
-            # stray group member behind.
-            pgid = proc.pid
+            # SIGTERM is deferred from before the spawn until the guarded try
+            # below is entered: a `Cancelled` raised between `Popen` returning
+            # and the `finally` would leave the runner (its own session, so the
+            # steward's group kill misses it) neither killed nor swept. The
+            # handler is swapped for one that only records the signal, and the
+            # signal is replayed inside the try. A signal MASK would be wrong:
+            # it is inherited across exec, so the runner and every process a lane
+            # test starts would run with SIGTERM blocked and ignore terminate().
+            pending = []
+            prior = signal.signal(signal.SIGTERM, lambda signum, frame: pending.append(signum))
             try:
+                proc = subprocess.Popen(cmd, cwd=str(wt_real), env=env, stdin=subprocess.DEVNULL,
+                                        stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                spawned = True
+                # Recorded HERE, at spawn: `start_new_session=True` makes this
+                # child its own process group leader, so its pgid equals its pid.
+                # Read again later, via `getpgid(proc.pid)` after `proc.wait()`
+                # has reaped it, that lookup raises ESRCH and silently skips the
+                # kill on the very path (a normal exit) most likely to leave a
+                # stray group member behind.
+                pgid = proc.pid
+            except BaseException:
+                signal.signal(signal.SIGTERM, prior)
+                raise
+            try:
+                signal.signal(signal.SIGTERM, prior)
+                if pending:
+                    os.kill(os.getpid(), signal.SIGTERM)
                 rc = proc.wait(timeout=MEET_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 rc = None
-            _kill_group(pgid)
+            finally:
+                # Also when the steward cancels this run (SIGTERM, `Cancelled`):
+                # pytest is in its own session, which the steward's group kill
+                # does not reach.
+                _kill_group(pgid)
         # No process outlives the run: sweep by nonce, on success and on timeout.
+        swept = True
         sweep(nonce)
         duration = round(time.monotonic() - started, 3)
         records = _read_report(scratch / "report.jsonl")
@@ -1128,6 +1253,11 @@ def run_lane(repo, plan_id, impl_sha, ln, store, pysite):
         return {"outcome": outcome, "pytest_exit": rc, "duration_s": duration,
                 "reason": reason}, tests
     finally:
+        if spawned and not swept:              # cancelled or failed mid-run
+            try:
+                sweep(nonce)
+            except Exception:                  # noqa: BLE001 — the run is failing anyway
+                pass
         if worktree is not None:
             lib.remove_worktree(repo, key)
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1140,6 +1270,29 @@ def _utc_now():
 
 def findings_path(plan_id, impl_sha):
     return lib.work_root() / "meetings" / plan_id / impl_sha[:12] / "findings.json"
+
+
+def drop_covers_caps(schema):
+    """Remove the `covers` caps (plan 0278 D6) from a loaded schema. The caps
+    bound what this program WRITES; a reader of a document an older writer made
+    (more than 32 covers, an id over 64 characters) must not refuse it for them,
+    or its whole plan would be treated as having no meeting. `fleet-triage` and
+    `fleet-deps` read with the caps dropped."""
+    if isinstance(schema, dict):
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for name in ("covers", "covers_unknown", "covers_note"):
+                sub = props.get(name)
+                if isinstance(sub, dict):
+                    sub.pop("maxItems", None)
+                    sub.pop("maxLength", None)
+                    if isinstance(sub.get("items"), dict):
+                        sub["items"].pop("maxLength", None)
+        for v in schema.values():
+            drop_covers_caps(v)
+    elif isinstance(schema, list):
+        for v in schema:
+            drop_covers_caps(v)
 
 
 def write_document(doc, path):
@@ -1186,7 +1339,7 @@ def discover(forge, repo, plan_id, roles, impl_pr):
                   and int(p["number"]) != impl_pr and lane_problem(p, plan_id, roles) is None)
 
 
-def run(repo, plan_id, impl_pr, lane_prs, dry_run=False):
+def run(repo, plan_id, impl_pr, lane_prs, dry_run=False, expect_head=None):
     orch = _orch()
     forge = _forge(orch)
     roles = lib.agent_roles()
@@ -1199,6 +1352,12 @@ def run(repo, plan_id, impl_pr, lane_prs, dry_run=False):
         raise Refused(f"{repo}#{impl_pr} is not authored by the author role")
     if not _marker_needle(plan_id).search(impl.get("body") or ""):
         raise Refused(f"{repo}#{impl_pr} carries no `Plan: {plan_id}` line of its own")
+
+    if expect_head and impl_sha != expect_head:
+        # The caller (the steward) is about to triage `expect_head`; a document
+        # written for a newer head would leave that head untriaged.
+        raise ForgeLater(f"{repo}#{impl_pr} moved from {expect_head[:12]} to "
+                         f"{impl_sha[:12]} since the caller read it")
 
     # 2. the lanes.
     if lane_prs:
@@ -1322,13 +1481,27 @@ def run(repo, plan_id, impl_pr, lane_prs, dry_run=False):
     return 0
 
 
+class Cancelled(BaseException):
+    """SIGTERM from the steward cancelling this run (plan 0278 D3). A
+    BaseException, so no `except Exception` on the way out swallows it and every
+    `finally` (the lane runner's group kill and nonce sweep, the worktree's
+    removal) runs before the process ends."""
+
+
+def _on_sigterm(signum, frame):
+    raise Cancelled()
+
+
 def main(argv=None):
+    signal.signal(signal.SIGTERM, _on_sigterm)
     ap = argparse.ArgumentParser(prog="fleet-meet")
     ap.add_argument("repo")
     ap.add_argument("plan_id")
     ap.add_argument("--impl", required=True, type=int, help="the implementation pull request")
     ap.add_argument("--lane", action="append", type=int, default=[],
                     help="a lane pull request (repeatable); default: every lane of the plan")
+    ap.add_argument("--head", default=None,
+                    help="the implementation head the caller read; exit 75 if it moved")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     if "/" in args.plan_id or args.plan_id in (".", "..") or not args.plan_id:
@@ -1340,7 +1513,11 @@ def main(argv=None):
         print(f"fleet-meet: {args.repo!r} is not owner/repo", file=sys.stderr)
         return 2
     try:
-        return run(args.repo, args.plan_id, args.impl, args.lane, dry_run=args.dry_run)
+        return run(args.repo, args.plan_id, args.impl, args.lane, dry_run=args.dry_run,
+                   expect_head=args.head)
+    except Cancelled:
+        print("fleet-meet: cancelled (SIGTERM)", file=sys.stderr)
+        return EXIT_HOST
     except Refused as e:
         print(f"fleet-meet: refused: {e}", file=sys.stderr)
         return 1
@@ -1349,10 +1526,15 @@ def main(argv=None):
         return EXIT_LATER
     except HostError as e:
         print(f"fleet-meet: {e}", file=sys.stderr)
-        return 1
-    except (lane.Stop, _orch().Stop) as e:
-        print(f"fleet-meet: {e}", file=sys.stderr)
-        return 1
+        return EXIT_HOST
+    except Exception as e:                       # noqa: BLE001 — an uncaught host failure
+        # A Stop out of the worktree, the store or the runner is the host's, not a
+        # property of the pull request: exit 4, retried (plan 0278 D3), never the
+        # permanent refusal exit 1. Every host failure lands here; nothing is
+        # evaluated in the clause itself, so an orchestrator that will not load
+        # cannot escape it.
+        print(f"fleet-meet: {e.__class__.__name__}: {e}", file=sys.stderr)
+        return EXIT_HOST
 
 
 if __name__ == "__main__":

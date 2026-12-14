@@ -38,6 +38,8 @@ _ORCH_ENV = ("EUNOMIA_SESSION", "EUNOMIA_PLAN_ID", "EUNOMIA_PLAN_ZONE",
              "FLEET_REVIEWER_ACCOUNT", "FLEET_MERGER_ACCOUNT",
              "FLEET_AGENT_ACCOUNTS")
 
+NO_AUTHOR_TOKEN_STUB = "echo 'no authoring token in this test' >&2; exit 1"
+
 # A 40-hex Forgejo PAT is the credential an implementer session actually holds,
 # and it is the shape no pattern in FINDINGS matches — `long-hex`, in the
 # PARANOID set, is the only one that does. Not a git SHA of anything.
@@ -152,6 +154,9 @@ def _mod(tmp_path, plan_text=PLAN, path_extra=None, **env):
     helper.chmod(0o755)
     defaults = {"FLEET_WORK_ROOT": str(tmp_path / "work"),
                 "FLEET_CLAUDE_TOKEN_CMD": str(helper),
+                # plan 0277: a run that reaches an unstubbed forge read fails on
+                # this helper, never on the host's real authoring one.
+                "FLEET_AUTHOR_TOKEN_CMD": NO_AUTHOR_TOKEN_STUB,
                 "FLEET_GIT_SSH_BASE": ssh, "EUNOMIA_SESSION": "orch-test",
                 "EUNOMIA_TRANSCRIPT_DIR": str(tmp_path / "transcripts"),
                 "PATH": path}
@@ -1429,7 +1434,7 @@ def test_the_group_is_reaped_on_a_normal_exit_too(tmp_path, monkeypatch):
     exits 0 leaves that child able to push AFTER the verdict is read."""
     mod = _mod(tmp_path)
     src = (BIN / "orchestrator").read_text()
-    i = src.index("rc = proc.wait(timeout=mins * 60)")
+    i = src.index("rc = _wait_supervised(proc, mins * 60)")
     window = src[i:i + 1400]
     assert window.count("_kill_group(proc)") == 2, \
         "the group is still reaped on only one of the two exit paths"
@@ -1509,11 +1514,13 @@ def test_an_undelivered_page_is_still_recorded(tmp_path):
     undelivered page vanished without trace — which is how this fleet ran for
     weeks with FLEET_NTFY_URL empty on every unit and nobody noticing."""
     mod = _mod(tmp_path)
-    assert mod.notify("Orchestrator stopped", "something broke") is False
+    # A `page`-class title: plan 0283 classes `Orchestrator stopped` as a log
+    # line, which is recorded as held back and returns True.
+    assert mod.notify("Plan question unanswered", "something broke") is False
     rows = _pages(mod)
     assert len(rows) == 1
     assert rows[0]["delivered"] is False
-    assert rows[0]["title"] == "Orchestrator stopped"
+    assert rows[0]["title"] == "Plan question unanswered"
     assert rows[0]["detail"] == "no channel configured"
 
 

@@ -9,6 +9,12 @@ python3 docs/diagrams/gen-plan-dispatch-flow.py     # writes the .svg beside it
 python3 docs/diagrams/check-svg-layout.py docs/diagrams/plan-dispatch-flow.svg
 ```
 
+The step boxes come from `config/dispatch-steps.json`, the list of the dispatch's
+steps (`docs/plan-steps.md`): each box's title and actor mark are read from its
+entry by step `id`, and its rect carries `data-step`. To add a step, add the
+entry and add the box with the same `id`; the generator stops, naming the step,
+if the two disagree.
+
 Text is escaped by `x()` before it reaches a text node. A label containing
 `~/dev/<repo>` is otherwise parsed as an element and the document fails to load
 entirely — at which point the geometry checker never runs, because there is no
@@ -153,14 +159,14 @@ python3 docs/diagrams/gen-system-view.py
 python3 docs/diagrams/check-svg-layout.py docs/diagrams/system-view.svg
 ```
 
-It follows three rules the reference figure does not:
+It follows two rules the reference figure does not:
 
 - **Plain English.** `worktree`, `lease`, `seat` and `bakeoff arm` do not appear.
   A reader who has never seen this repo has to be able to follow it, and a term
   of art stops them dead.
 - **One colour axis.** Colour encodes who acts (agent, mechanical, human) and
   nothing else. A badge repeats it in text, so the figure survives greyscale.
-- **No third-party or client names**, as for every figure here. A stacked card means
-many of these run at once. Box heights are computed from their text, so a
-longer label grows its box instead of overflowing it. Checked by eye rasterised
-at 880px, the width the README shows it.
+
+A stacked card means many of these run at once. Box heights are computed from
+their text, so a longer label grows its box instead of overflowing it. Checked
+by eye rasterised at 880px, the width the README shows it.

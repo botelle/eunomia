@@ -58,6 +58,7 @@ degradation:
 | Forgejo token helper fails (keyvault sealed or down) | no repo scanned, one page |
 | The PAT **the broker holds on vaulthost** is rejected (401 expired/rotated, 403 not admin) | every repo **UNDETERMINED**, one page, cleared on the next clean scan — fix the PAT on vaulthost, not here |
 | `plans/` unreadable | repo skipped this cycle |
+| no `plans/` on a readable `main` (404 for `plans/`, 200 for `main`) | no plans: nothing to dispatch, not unreadable |
 | a single plan file unreadable | that plan skipped, with a warning; the repo's other plans still dispatch |
 | dedupe scan unreadable or truncated | **never spawn** (cannot prove undispatched) |
 | no Forgejo token | not a single API call |
@@ -207,7 +208,8 @@ other death still waits for the owner's comment.
 something the work depends on may stop with a structured question instead of guessing.
 The orchestrator posts it on the marked PR, or on an issue when no PR exists, records
 `plan-question`, and holds the lease. The recorded event's `detail` carries `why` and
-`options` beside the question — the same strings the implementer gave — so a reader of
+`options` beside the question — the implementer's strings after redaction (a 40-hex commit id reads
+`[redacted:long-hex]`; the event is not verbatim, plan 0271) — so a reader of
 the event alone (plan 0222), never only the thread, can show why the question matters
 and offer one button per option. An `Answer: <question id>` comment from the
 owner's uid, or the intakebot gateway's, resumes the plan once with the question and the
@@ -1238,6 +1240,16 @@ authorised on the git-ssh daemon since 2026-09-22; the implementer inherits that
 remote rather than being told about it. Transport identity is not authorship:
 the pull request is still implbot's, because authorship is the commit author
 plus the API token that opens it (`forgejo-open-pr.sh`, `verify_marked_pr`).
+
+The same arrangement has a push side. The implementer session holds
+`SSH_AUTH_SOCK` and inherits the store's `operator@` remote, so it can push with the
+key the git-ssh daemon accepts for `operator`. Whether that reaches `main` directly
+depends on whether that key authenticates as the forge principal `operator` and
+whether main's push whitelist names `operator`; the fleet-watch protection check
+refuses only agent accounts, so it cannot see this. These are statements of the
+arrangement and the condition, not a measurement: the daemon's key mapping has not
+been checked from this repository. The durable fix is the per-dispatch deploy key
+named above `_ENV_ALLOW` in `bin/orchestrator`.
 
 ### No approval code path
 

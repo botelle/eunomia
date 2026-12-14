@@ -47,7 +47,7 @@ class MainForge:
         return sha
 
     def get_branch(self, repo, name):
-        if not self.line:
+        if name.startswith("feat/") or not self.line:    # no feature branch is on origin
             return 404, None
         return 200, {"commit": {"id": self.line[0]}}
 
@@ -483,7 +483,9 @@ def test_a_page_falls_back_to_ntfy_when_angelia_delivers_nobody(tmp_path, monkey
     rows = []
     mod._record_page = lambda title, body, ok, detail, label: rows.append((ok, detail))
     assert mod.notify("t", "b") is True
-    assert posted == ["http://n/topic"] and rows == [(True, "")]
+    # delivered by the fallback, and the record keeps why angelia did not
+    assert posted == ["http://n/topic"] and rows == [
+        (True, "ntfy after angelia: no device registered for this app and user")]
 
 
 def test_angelia_that_delivers_nobody_with_no_fallback_is_a_failed_page(tmp_path):

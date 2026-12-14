@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""fleet-families — which full Claude version each family name resolves to,
+right now, on this host's installed CLI (plan 0261, ADR-0026 §5 as amended
+2026-11-30).
+
+A family name (`fable`, `opus`, `sonnet`, `haiku`) is compiled into a Claude
+Code build, not looked up anywhere live — so it moves only when the CLI
+itself is upgraded. This program asks the CLI directly (never the Anthropic
+API, never the binary's own strings) and stores the answer:
+
+  fleet-families refresh                       re-probe; store; page on change
+  fleet-families status [--json]                every family's current state
+  fleet-families model <family>                 the version in force; exit 1
+                                                 if the family has no row
+  fleet-families previous <full-id>             the version <full-id> replaced
+  fleet-families bridge <family> <full-id>      owner only (needs a terminal)
+  fleet-families unbridge <family>              owner only (needs a terminal)
+
+Nothing here hands a family name to anything that spawns a model — a runner
+still names a full version everywhere else on this fleet (Boundaries). This
+plan only proves the lookup; plan 0262 wires a runner to read it.
+
+THE VERSION IN FORCE for a family is `bridge_model` when the owner has set
+one, otherwise the CLI's own `cli_model`. A bridge holds only while the CLI's
+own answer for that family still equals `bridge_cli_model` — the answer the
+CLI gave at the moment the bridge was set. The moment `refresh` sees the CLI
+answer differently, the bridge is cleared (source `bridge-expired`) and the
+CLI's new answer takes over — there is no owner action to "re-arm" a bridge
+across a CLI upgrade, by design: the owner bridged a specific CLI's gap, not
+a standing override.
+
+`refresh` probes a family by starting `claude -p --model <family>
+--output-format stream-json --verbose` with a one-line prompt on stdin, and
+reading only as far as the `{"type":"system","subtype":"init",...}` event —
+the full model id is in `init.model`, and the run is killed there. The CLI
+echoes an id back even for a name it does not recognise (it does not prove a
+model exists), so an accepted answer must also match
+`claude-<family>-<digits>(-<digits>)*`; anything else is a refusal, not a
+version. `bridge`'s own proof is stronger: one real one-turn call, accepted
+only once the *result* event's `modelUsage` names the exact id asked for —
+the thing the init event cannot show, because it echoed an id the CLI did
+not recognize in exactly this file's own measurement (plan 0261 §2).
+
+`refresh` runs with no spawn at all when every family's stored row already
+carries the CLI's current real path and `--version` string — the four names
+are compiled in, so an unchanged build can only answer what it already told
+this table. Plan 0262 wires `refresh` in on a five-minute timer; nothing here
+schedules it.
+
+One page per change, sent through `bin/orchestrator`'s own `notify` and
+stamped on the `claude_family_change` row it came from (`paged_at`) so a
+crash between the write and the page, or a second `refresh` of the same
+state, never sends it twice. The first fill of an empty table is not a
+"change" — it has nothing to have moved from — and pages nothing.
+
+`FLEET_DB` overrides the database path, as it does for every other owner.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+_lib_loader = importlib.machinery.SourceFileLoader("fleetlib", str(BIN / "fleetlib.py"))
+_lib_spec = importlib.util.spec_from_loader("fleetlib", _lib_loader)
+lib = importlib.util.module_from_spec(_lib_spec)
+_lib_loader.exec_module(lib)
+
+DB = os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
+
+# The four Claude families this plan bridges (Boundaries: "every other
+# vendor's runner names its full version in the runner table").
+FAMILIES = ("fable", "opus", "sonnet", "haiku")
+
+PROBE_TIMEOUT_SECONDS = 30
+BRIDGE_PROVE_TIMEOUT_SECONDS = 180
+PROBE_PROMPT = "reply with a single word"
+
+# `source` values a `claude_family_change` row may carry — never a fourth.
+SOURCES = ("cli", "bridge", "bridge-expired")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS claude_family (
+  family            TEXT    NOT NULL PRIMARY KEY,
+  cli_model         TEXT    NOT NULL,
+  cli_version       TEXT    NOT NULL,
+  cli_path          TEXT    NOT NULL,
+  bridge_model      TEXT,
+  bridge_cli_model  TEXT,
+  created_at        REAL    NOT NULL,
+  updated_at        REAL    NOT NULL,
+  CHECK (family IN ('fable', 'opus', 'sonnet', 'haiku'))
+);
+
+CREATE TABLE IF NOT EXISTS claude_family_change (
+  family       TEXT NOT NULL,
+  old_model    TEXT,
+  new_model    TEXT NOT NULL,
+  source       TEXT NOT NULL CHECK (source IN ('cli', 'bridge', 'bridge-expired')),
+  cli_version  TEXT NOT NULL,
+  paged_at     REAL,
+  created_at   REAL NOT NULL,
+  updated_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS claude_family_change_family
+  ON claude_family_change(family, created_at);
+CREATE INDEX IF NOT EXISTS claude_family_change_unpaged
+  ON claude_family_change(paged_at);
+"""
+
+CATALOG_PATH = BIN.parent / "config" / "model-catalog.json"
+PRICES_PATH = BIN.parent / "config" / "model-prices.json"
+
+
+def warn(msg):
+    print(f"fleet-families: WARN {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------- store
+def _enable_wal(con):
+    """Same shape and reasoning as `bin/fleet-config`'s own `_enable_wal`: a
+    refusal here is a warning, never a failed write."""
+    try:
+        mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+    except sqlite3.OperationalError as e:
+        warn(f"could not switch to WAL ({e}) — continuing in the current journal mode")
+        return None
+    if mode not in ("wal", "memory"):
+        warn(f"journal_mode is {mode!r}, not 'wal'")
+    return mode
+
+
+def connect_db(db_path=None):
+    path = db_path or DB
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    con = sqlite3.connect(path)
+    _enable_wal(con)
+    con.executescript(SCHEMA)
+    return con
+
+
+def _connect_ro(db_path=None):
+    """A read-only connection, or `None` when the database or either of this
+    module's own tables does not exist yet — D5's readers return `None`
+    rather than raising, unlike `fleet-depsd`'s `StoreUnreadable`: nothing
+    downstream of this plan exists yet to catch an exception, and the plan
+    asks for `None`, not a refusal."""
+    path = db_path or DB
+    if not os.path.exists(path):
+        return None
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    have = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "claude_family" not in have or "claude_family_change" not in have:
+        con.close()
+        return None
+    return con
+
+
+_FAMILY_COLS = ("family", "cli_model", "cli_version", "cli_path",
+                "bridge_model", "bridge_cli_model", "created_at", "updated_at")
+
+
+def _get_family(con, family):
+    row = con.execute(
+        "SELECT family, cli_model, cli_version, cli_path, bridge_model, "
+        "bridge_cli_model, created_at, updated_at FROM claude_family "
+        "WHERE family=?", (family,)).fetchone()
+    return dict(zip(_FAMILY_COLS, row)) if row else None
+
+
+def _write_family(con, family, cli_model, cli_version, cli_path,
+                   bridge_model, bridge_cli_model, source, now):
+    """The one writer of `claude_family` / `claude_family_change` (D1 —
+    "every insert and update goes through one helper in this file"). Upserts
+    the current-state row and appends a change row iff the version IN FORCE
+    moved — never on the row's first fill (D2 step 6's "first fill ...
+    inserts no change row").
+
+    Returns the new in-force model when a change row was written, else
+    `None` — the caller's signal for whether a page is owed."""
+    existing = _get_family(con, family)
+    new_in_force = bridge_model or cli_model
+    if existing is None:
+        con.execute(
+            "INSERT INTO claude_family (family, cli_model, cli_version, cli_path, "
+            "bridge_model, bridge_cli_model, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (family, cli_model, cli_version, cli_path, bridge_model,
+             bridge_cli_model, now, now))
+        return None
+    old_in_force = existing["bridge_model"] or existing["cli_model"]
+    con.execute(
+        "UPDATE claude_family SET cli_model=?, cli_version=?, cli_path=?, "
+        "bridge_model=?, bridge_cli_model=?, updated_at=? WHERE family=?",
+        (cli_model, cli_version, cli_path, bridge_model, bridge_cli_model,
+         now, family))
+    if new_in_force == old_in_force:
+        return None
+    con.execute(
+        "INSERT INTO claude_family_change (family, old_model, new_model, source, "
+        "cli_version, paged_at, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+        (family, old_in_force, new_in_force, source, cli_version, now, now))
+    return new_in_force
+
+
+def _prior_cli_version(con, family, created_at, rowid):
+    row = con.execute(
+        "SELECT cli_version FROM claude_family_change WHERE family=? AND "
+        "(created_at < ? OR (created_at = ? AND rowid < ?)) "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (family, created_at, created_at, rowid)).fetchone()
+    return row[0] if row else None
+
+
+def _catalog_has(model):
+    try:
+        data = json.loads(CATALOG_PATH.read_text())
+    except (OSError, ValueError):
+        return False
+    return model in data.get("models", {})
+
+
+def _price_has(model):
+    try:
+        data = json.loads(PRICES_PATH.read_text())
+    except (OSError, ValueError):
+        return False
+    return any(isinstance(row, dict) and row.get("model") == model for row in data)
+
+
+def _page_body(family, old_model, new_model, old_cli_version, new_cli_version):
+    old_v = old_cli_version if old_cli_version is not None else "unknown"
+    catalog_note = ("in config/model-catalog.json" if _catalog_has(new_model)
+                    else "NOT in config/model-catalog.json")
+    price_note = ("has a config/model-prices.json row" if _price_has(new_model)
+                  else "has NO config/model-prices.json row")
+    return (f"{family}: {old_model} -> {new_model} (CLI {old_v} -> {new_cli_version}). "
+            f"{new_model} {catalog_note}; {price_note}.")
+
+
+def _send_pending_pages(con, orch_mod, now=None):
+    """Every unpaged `claude_family_change` row gets exactly one page, then
+    is stamped — so a crash between the write and the page, or a second call
+    with nothing new, never sends a second one (D3)."""
+    now = now if now is not None else time.time()
+    rows = con.execute(
+        "SELECT rowid, family, old_model, new_model, cli_version, created_at "
+        "FROM claude_family_change WHERE paged_at IS NULL "
+        "ORDER BY created_at, rowid").fetchall()
+    for rowid, family, old_model, new_model, cli_version, created_at in rows:
+        old_cli_version = _prior_cli_version(con, family, created_at, rowid)
+        orch_mod.notify(f"fleet-families: {family} moved",
+                        _page_body(family, old_model, new_model,
+                                   old_cli_version, cli_version))
+        con.execute("UPDATE claude_family_change SET paged_at=?, updated_at=? "
+                   "WHERE rowid=?", (now, now, rowid))
+    con.commit()
+
+
+# ------------------------------------------------------------------- probing
+def _kill_group(proc):
+    """SIGTERM then SIGKILL to the process group — the same shape as
+    `bin/orchestrator._kill_group`, restated locally for the same reason
+    `bin/fleet-lane` restates it: that function is private to orchestrator."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        return
+    if pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _family_model_re(family):
+    return re.compile(rf"^claude-{re.escape(family)}-\d+(-\d+)*$")
+
+
+def _read_until_init(proc, timeout):
+    """(model, timed_out, saw_eof, reader_thread). Reads stdout line by line
+    on a background thread so a hung child cannot block the deadline check;
+    only the init event's `model` is ever taken, and reading stops the
+    moment it arrives — the rest of the turn is never read (Boundaries: "do
+    not let the probe run past the init event").
+
+    Does NOT join `reader_thread` before returning: the thread's `for raw in
+    proc.stdout` only sees EOF once the pipe closes, which — on the path
+    this function is for — happens only once the CALLER kills the process
+    after getting its answer back. Joining here, before that kill, would
+    make this function block for the child's full natural run every time,
+    silently defeating "the run is killed there" (measured while building
+    this file: a 0.3s stub still took ~0.45s end to end before this was
+    fixed, because the join waited out the child's own sleep first)."""
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for raw in proc.stdout:
+                q.put(raw)
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    deadline = time.monotonic() + timeout
+    model, timed_out, saw_eof = None, False, False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            line = q.get(timeout=remaining)
+        except queue.Empty:
+            timed_out = True
+            break
+        if line is None:
+            saw_eof = True
+            break
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            model = event.get("model")
+            break
+    return model, timed_out, saw_eof, t
+
+
+def _probe_family(claude_path, family, timeout=PROBE_TIMEOUT_SECONDS,
+                   prompt=PROBE_PROMPT):
+    """(model, reason). `model` is `None` on any refusal, with `reason`
+    naming which one — a bad pattern, a missing init event, or a timeout
+    (D2 step 4)."""
+    argv = [claude_path, "-p", "--model", family, "--output-format",
+            "stream-json", "--verbose"]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True,
+                                bufsize=1, start_new_session=True)
+    except OSError as e:
+        return None, f"could not start claude ({e.__class__.__name__})"
+    try:
+        proc.stdin.write(prompt + "\n")
+        proc.stdin.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+    model, timed_out, _saw_eof, reader_thread = _read_until_init(proc, timeout)
+    _kill_group(proc)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    reader_thread.join(timeout=5)
+    if model is not None:
+        if not _family_model_re(family).match(model):
+            return None, f"CLI answered {model!r}, which does not look like a {family} version"
+        return model, None
+    if timed_out:
+        return None, f"timed out after {timeout}s waiting for the init event"
+    return None, "exited with no init event"
+
+
+def _prove_runs(claude_path, full_id, timeout=BRIDGE_PROVE_TIMEOUT_SECONDS,
+                prompt=PROBE_PROMPT):
+    """(ok, reason). One real one-turn call, accepted only once the result
+    event's `modelUsage` names `full_id` exactly — the init event alone
+    cannot show this (Boundaries, D4)."""
+    argv = [claude_path, "-p", "--model", full_id, "--output-format",
+            "stream-json", "--verbose"]
+    try:
+        r = subprocess.run(argv, input=prompt + "\n", capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout}s waiting for a result"
+    except OSError as e:
+        return False, f"could not start claude ({e.__class__.__name__})"
+    model_usage = None
+    for raw in r.stdout.splitlines():
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if event.get("type") == "result":
+            model_usage = event.get("modelUsage")
+    if not isinstance(model_usage, dict) or full_id not in model_usage:
+        got = sorted(model_usage) if isinstance(model_usage, dict) else model_usage
+        return False, f"modelUsage named {got!r}, not {full_id!r}"
+    return True, None
+
+
+def _find_claude():
+    """(real path, version string) or (None, None) — the same lookup
+    `bin/orchestrator.harness_argv` does at spawn (D2 step 1)."""
+    exe = shutil.which("claude", path=os.environ.get("PATH", os.defpath))
+    if not exe:
+        return None, None
+    real = os.path.realpath(exe)
+    try:
+        r = subprocess.run([real, "--version"], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return real, None
+    version = (r.stdout.strip() or r.stderr.strip()) or None
+    return real, version
+
+
+# ------------------------------------------------------------------- refresh
+def _apply_refresh(con, family, cli_model, cli_version, cli_path, now):
+    existing = _get_family(con, family)
+    bridge_model, bridge_cli_model, source = None, None, "cli"
+    if existing is not None and existing["bridge_model"] is not None:
+        if existing["bridge_cli_model"] == cli_model:
+            bridge_model = existing["bridge_model"]
+            bridge_cli_model = existing["bridge_cli_model"]
+        else:
+            source = "bridge-expired"
+    _write_family(con, family, cli_model, cli_version, cli_path,
+                  bridge_model, bridge_cli_model, source, now)
+
+
+def refresh(con, orch_mod, probe_timeout=PROBE_TIMEOUT_SECONDS, now=None):
+    now = now if now is not None else time.time()
+    claude_path, claude_version = _find_claude()
+    if claude_path is None:
+        print("fleet-families: no claude on PATH", file=sys.stderr)
+        _send_pending_pages(con, orch_mod, now)
+        return 1
+    if claude_version is None:
+        print(f"fleet-families: {claude_path} --version produced nothing",
+              file=sys.stderr)
+        _send_pending_pages(con, orch_mod, now)
+        return 1
+
+    unchanged = all(
+        (row := _get_family(con, family)) is not None
+        and row["cli_path"] == claude_path and row["cli_version"] == claude_version
+        for family in FAMILIES)
+    if unchanged:
+        _send_pending_pages(con, orch_mod, now)
+        return 0
+
+    failed = False
+    for family in FAMILIES:
+        model, reason = _probe_family(claude_path, family, timeout=probe_timeout)
+        if model is None:
+            failed = True
+            orch_mod.notify(f"fleet-families: {family} refresh problem",
+                            f"{family}: {reason}")
+            print(f"fleet-families: {family}: {reason}", file=sys.stderr)
+            continue
+        _apply_refresh(con, family, model, claude_version, claude_path, now)
+    con.commit()
+    _send_pending_pages(con, orch_mod, now)
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------- owner
+def _ownerchannel_module():
+    """`bin/ownerchannel.py`, loaded on demand — the same `SourceFileLoader`
+    shape this file already uses for `orchestrator` (plan 0265)."""
+    loader = importlib.machinery.SourceFileLoader("ownerchannel", str(BIN / "ownerchannel.py"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ownerchannel", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def _require_owner(what):
+    """Cooperative guard, not a security boundary — the same shape and the
+    same no-override-flag rule `bin/fleet-credits._require_owner` states.
+
+    Once the terminal check passes, borrow the installed watcher's page
+    channel (plan 0265) so a bridge or unbridge run by hand can still page."""
+    if not sys.stdin.isatty():
+        sys.stderr.write(f"fleet-families: {what} is the owner's command and needs a terminal\n")
+        return False
+    _ownerchannel_module().adopt()
+    return True
+
+
+def cmd_bridge(con, orch_mod, family, full_id, now=None):
+    now = now if now is not None else time.time()
+    if not _require_owner("bridge"):
+        return 1
+    if family not in FAMILIES:
+        print(f"fleet-families: unknown family {family!r} (know: {', '.join(FAMILIES)})",
+              file=sys.stderr)
+        return 1
+    if not _family_model_re(family).match(full_id):
+        print(f"fleet-families: {full_id!r} does not look like a {family} version",
+              file=sys.stderr)
+        return 1
+    existing = _get_family(con, family)
+    if existing is None:
+        print(f"fleet-families: {family} has no row yet — run refresh first",
+              file=sys.stderr)
+        return 1
+    ok, reason = _prove_runs(existing["cli_path"], full_id)
+    if not ok:
+        print(f"fleet-families: {full_id} refused: {reason}", file=sys.stderr)
+        return 1
+    _write_family(con, family, existing["cli_model"], existing["cli_version"],
+                 existing["cli_path"], full_id, existing["cli_model"], "bridge", now)
+    con.commit()
+    _send_pending_pages(con, orch_mod, now)
+    print(f"{family}: bridged to {full_id}")
+    return 0
+
+
+def cmd_unbridge(con, orch_mod, family, now=None):
+    now = now if now is not None else time.time()
+    if not _require_owner("unbridge"):
+        return 1
+    existing = _get_family(con, family)
+    if existing is None or existing["bridge_model"] is None:
+        print(f"{family}: no bridge set")
+        return 0
+    _write_family(con, family, existing["cli_model"], existing["cli_version"],
+                 existing["cli_path"], None, None, "bridge", now)
+    con.commit()
+    _send_pending_pages(con, orch_mod, now)
+    print(f"{family}: bridge cleared")
+    return 0
+
+
+# --------------------------------------------------------------------- reads
+def status_rows(db_path=None):
+    """[{"family", "model", "source", "cli_model", "cli_version", "cli_path",
+    "changed_at", "updated_at"}, ...] ordered by family, or `None` when the
+    database or either table is absent (D5)."""
+    con = _connect_ro(db_path)
+    if con is None:
+        return None
+    try:
+        rows = con.execute(
+            "SELECT family, cli_model, cli_version, cli_path, bridge_model, "
+            "bridge_cli_model, updated_at FROM claude_family ORDER BY family"
+        ).fetchall()
+        changed_at = dict(con.execute(
+            "SELECT family, MAX(created_at) FROM claude_family_change GROUP BY family"))
+    finally:
+        con.close()
+    out = []
+    for family, cli_model, cli_version, cli_path, bridge_model, bridge_cli_model, updated_at in rows:
+        out.append({
+            "family": family,
+            "model": bridge_model or cli_model,
+            "source": "bridge" if bridge_model else "cli",
+            "cli_model": cli_model,
+            "cli_version": cli_version,
+            "cli_path": cli_path,
+            "changed_at": changed_at.get(family),
+            "updated_at": updated_at,
+        })
+    return out
+
+
+def model_for(family, db_path=None):
+    """The version in force for `family`, or `None` when the store, the
+    table, or the row is missing (D5)."""
+    con = _connect_ro(db_path)
+    if con is None:
+        return None
+    try:
+        row = con.execute(
+            "SELECT bridge_model, cli_model FROM claude_family WHERE family=?",
+            (family,)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return None
+    bridge_model, cli_model = row
+    return bridge_model or cli_model
+
+
+def previous_for(full_id, db_path=None):
+    """The `old_model` of the most recent change row whose `new_model` is
+    `full_id`, or `None` (D5)."""
+    con = _connect_ro(db_path)
+    if con is None:
+        return None
+    try:
+        row = con.execute(
+            "SELECT old_model FROM claude_family_change WHERE new_model=? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (full_id,)).fetchone()
+    finally:
+        con.close()
+    return row[0] if row else None
+
+
+def cmd_status(args):
+    rows = status_rows(args.db)
+    if rows is None:
+        print("fleet-families: no claude_family table yet — run fleet-db-migrate",
+              file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(rows))
+        return 0
+    for row in rows:
+        print(f"{row['family']}: {row['model']} ({row['source']}) — CLI reports "
+              f"{row['cli_model']} on {row['cli_version']} at {row['cli_path']}, "
+              f"changed {row['changed_at']}")
+    return 0
+
+
+def cmd_model(args):
+    model = model_for(args.family, args.db)
+    if model is None:
+        return 1
+    print(model)
+    return 0
+
+
+def cmd_previous(args):
+    model = previous_for(args.full_id, args.db)
+    if model is None:
+        return 1
+    print(model)
+    return 0
+
+
+# ------------------------------------------------------------------- loader
+def _orchestrator_module():
+    """`bin/orchestrator`, loaded on demand for its `notify`/`record_page`
+    (plan 0058) — the same SourceFileLoader shape `bin/fleet-lane` and
+    `bin/fleet-depsd` use, and for the same reason: one declaration, never
+    restated here."""
+    loader = importlib.machinery.SourceFileLoader("orchestrator", str(BIN / "orchestrator"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("orchestrator", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-families", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("refresh")
+    p.add_argument("--db", default=None)
+
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", default=None)
+
+    p = sub.add_parser("model")
+    p.add_argument("family")
+    p.add_argument("--db", default=None)
+
+    p = sub.add_parser("previous")
+    p.add_argument("full_id")
+    p.add_argument("--db", default=None)
+
+    p = sub.add_parser("bridge")
+    p.add_argument("family")
+    p.add_argument("full_id")
+    p.add_argument("--db", default=None)
+
+    p = sub.add_parser("unbridge")
+    p.add_argument("family")
+    p.add_argument("--db", default=None)
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "model":
+        return cmd_model(args)
+    if args.cmd == "previous":
+        return cmd_previous(args)
+
+    con = connect_db(args.db)
+    try:
+        orch_mod = _orchestrator_module()
+        if args.cmd == "refresh":
+            return refresh(con, orch_mod)
+        if args.cmd == "bridge":
+            return cmd_bridge(con, orch_mod, args.family, args.full_id)
+        if args.cmd == "unbridge":
+            return cmd_unbridge(con, orch_mod, args.family)
+    finally:
+        con.close()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

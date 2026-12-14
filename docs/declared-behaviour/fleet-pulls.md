@@ -53,3 +53,10 @@ written to any column — see this file's own module docstring and
 docs/fleet-db.md's "Pull requests" section for what that derivation does
 and does not allow a reader to conclude about who filed something.
 
+**Plan 0278 (windows).** An incremental window records its own start in
+`pull_request_sync.window_started_at` when it begins and clears it when it
+finishes; a finished window sets `complete_through` to that start, not to the
+start of the sweep that happened to finish it, so a pull request updated while
+the window was cut short is read by the next window. A window left pending by a
+sweep before plan 0278 has no recorded start; when it finishes, `complete_through`
+stays where it was, so the next window re-reads from the old watermark.

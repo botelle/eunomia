@@ -264,13 +264,14 @@ def test_argon_weekly_60_on_gemini(env, fq, fc):
     _set_sub(fc, "model_use_limit_percent", "gemini", "argon-weekly=60")
     _snapshot(env, {"gemini": {"dataAsOf": _ago(0),
                                "quotas": {"session": 10, "weekly": 10, "argon-weekly": 60}}})
-    result, code = fq.qualify(REPO, "implementer", "sub-antigravity")
-    assert (result["qualifies"], code) == (False, fq.EX_CLOSED)
-    result, code = fq.qualify(REPO, "implementer", "sub-antigravity-flash")
-    assert (result["qualifies"], code) == (True, 0)
+    # no seat runs argon since antigravity 1.5.20 (2026-11-30): its own
+    # limit at 60 holds neither Gemini seat
+    for runner in ("sub-antigravity", "sub-antigravity-flash"):
+        result, code = fq.qualify(REPO, "implementer", runner)
+        assert (result["qualifies"], code) == (True, 0)
 
 
-def test_gemini_3p_and_argon_at_100_leave_flash_qualifying_argon_holds_argon(env, fq):
+def test_gemini_3p_and_argon_at_100_hold_no_gemini_seat(env, fq):
     _snapshot(env, {"gemini": {"dataAsOf": _ago(0),
                                "quotas": {"session": 10, "weekly": 10,
                                          "argon-weekly": 100, "3p-weekly": 100,
@@ -279,7 +280,7 @@ def test_gemini_3p_and_argon_at_100_leave_flash_qualifying_argon_holds_argon(env
     assert (result["qualifies"], code) == (True, 0)
     assert result["inventory_gap"] == []
     result, code = fq.qualify(REPO, "implementer", "sub-antigravity")
-    assert (result["qualifies"], code) == (False, fq.EX_CLOSED)
+    assert (result["qualifies"], code) == (True, 0)
 
 
 # ------------------------------------------------------------- gates

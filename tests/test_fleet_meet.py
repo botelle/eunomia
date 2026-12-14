@@ -454,13 +454,13 @@ def test_discovery_finds_a_lane_on_page_three_of_120_pulls(world):
     assert any("page=3" in p for p in pages)
 
 
-def test_a_listing_that_does_not_finish_exits_1_and_writes_nothing(world):
+def test_a_listing_that_does_not_finish_exits_4_and_writes_nothing(world):
     world.impl()
     world.extra_list = [{"number": 2000 + i, "state": "closed", "user": {"login": "x"}, "body": "",
                          "head": {"ref": "r", "sha": "a" * 40}} for i in range(60)]
     world.lane({"tests/lane/test_a.py": "def test_a():\n    pass\n"})
     world.list_status = 500
-    assert meet(world) == 1 and not doc_path(world).exists()
+    assert meet(world) == 4 and not doc_path(world).exists()
 
 
 def test_usage_errors_exit_2(world):
@@ -707,18 +707,18 @@ def test_the_recorded_pgid_kills_a_group_mate_the_nonce_sweep_cannot_see(world, 
 
 
 # ============================================================================ fail closed
-def test_a_missing_sandbox_exec_exits_1_writes_nothing_and_imports_nothing(world, monkeypatch):
+def test_a_missing_sandbox_exec_exits_4_writes_nothing_and_imports_nothing(world, monkeypatch):
     world.impl()
     marker = world.tmp / "marker"
     world.lane(marker_test(marker))
     monkeypatch.setattr(mod, "USE_PROFILE", True)
     monkeypatch.setattr(mod, "SANDBOX_EXEC", str(world.tmp / "no-such-sandbox-exec"))
-    assert meet(world) == 1
+    assert meet(world) == 4
     assert not marker.exists() and not doc_path(world).exists()
 
 
 @pytest.mark.skipif(not os.access("/usr/bin/sandbox-exec", os.X_OK), reason="needs sandbox-exec")
-def test_a_profile_that_will_not_start_exits_1(world, monkeypatch, tmp_path):
+def test_a_profile_that_will_not_start_exits_4(world, monkeypatch, tmp_path):
     world.impl()
     marker = world.tmp / "marker"
     world.lane(marker_test(marker))
@@ -726,7 +726,7 @@ def test_a_profile_that_will_not_start_exits_1(world, monkeypatch, tmp_path):
     bad.write_text("(this is not a profile\n")
     monkeypatch.setattr(mod, "USE_PROFILE", True)
     monkeypatch.setattr(mod, "PROFILE_PATH", bad)
-    assert meet(world) == 1
+    assert meet(world) == 4
     assert not marker.exists() and not doc_path(world).exists()
 
 
@@ -887,25 +887,25 @@ def test_todays_unquoted_notes_cannot_reach_the_header_and_the_new_body_quotes_t
 
 
 # ======================================================================= comparability
-def _seed_lane_run(world, runner, pr, prompt):
+def _seed_lane_run(world, runner, pr, prompt, second_turn=0):
     db = Path(os.environ["EUNOMIA_FLEET_DIR"]) / "fleet.db"
     db.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db)
     con.executescript(mod.lane.SCHEMA)
     con.execute("INSERT INTO lane_run (run_id, repo, plan, runner, started_at, spawned, outcome, "
-                "prompt_sha256, pr) VALUES (?,?,?,?,?,1,'pr-opened',?,?)",
-                (f"r{pr}", REPO, PLAN, runner, "2026-09-29T00:00:00Z", prompt, pr))
+                "prompt_sha256, pr, second_turn) VALUES (?,?,?,?,?,1,'pr-opened',?,?,?)",
+                (f"r{pr}", REPO, PLAN, runner, "2026-09-29T00:00:00Z", prompt, pr, second_turn))
     con.commit()
     con.close()
 
 
-def _two_lanes(world, hashes, seed=True):
+def _two_lanes(world, hashes, seed=True, turns=(0, 0)):
     world.impl()
     prs = []
-    for runner, h in zip(("sub-opus", "sub-codex"), hashes):
+    for runner, h, turn in zip(("sub-opus", "sub-codex"), hashes, turns):
         n, _ = world.lane({"tests/lane/test_a.py": "def test_a():\n    pass\n"}, runner=runner, prompt=h)
         if seed:
-            _seed_lane_run(world, runner, n, h)
+            _seed_lane_run(world, runner, n, h, second_turn=turn)
         prs.append(n)
     assert meet(world) == 0
     return load_doc(world)
@@ -915,6 +915,46 @@ def test_two_lanes_with_equal_verified_hashes_are_comparable(world):
     doc = _two_lanes(world, [HEX64, HEX64])
     assert doc["comparable"] is True and doc["comparability"] is None
     assert all(l["prompt_sha256_verified"] for l in doc["lanes"])
+
+
+def test_equal_hashes_with_a_second_turn_on_one_lane_are_not_comparable(world):
+    doc = _two_lanes(world, [HEX64, HEX64], turns=(0, 1))
+    assert all(l["prompt_sha256_verified"] for l in doc["lanes"])
+    assert doc["comparable"] is False
+    sent = [l for l in doc["lanes"] if l["runner"] == "sub-codex"][0]
+    assert f"lane {sent['pr']} (sub-codex)" in doc["comparability"]
+    assert "went past the hashed prompt" in doc["comparability"]
+
+
+def test_equal_hashes_with_an_unrecorded_second_turn_are_not_comparable(world):
+    doc = _two_lanes(world, [HEX64, HEX64], turns=(0, None))
+    assert doc["comparable"] is False
+    sent = [l for l in doc["lanes"] if l["runner"] == "sub-codex"][0]
+    assert f"lane {sent['pr']} (sub-codex)" in doc["comparability"]
+    assert "second turn was not recorded" in doc["comparability"]
+
+
+def test_a_lane_run_table_without_the_column_is_not_comparable(world):
+    world.impl()
+    prs = []
+    for runner in ("sub-opus", "sub-codex"):
+        n, _ = world.lane({"tests/lane/test_a.py": "def test_a():\n    pass\n"},
+                          runner=runner, prompt=HEX64)
+        prs.append((runner, n))
+    db = Path(os.environ["EUNOMIA_FLEET_DIR"]) / "fleet.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE lane_run (run_id TEXT PRIMARY KEY, repo TEXT, plan TEXT, runner TEXT, "
+                "started_at TEXT, spawned INTEGER, outcome TEXT, prompt_sha256 TEXT, pr INTEGER)")
+    for runner, n in prs:
+        con.execute("INSERT INTO lane_run VALUES (?,?,?,?,?,1,'pr-opened',?,?)",
+                    (f"r{n}", REPO, PLAN, runner, "2026-09-29T00:00:00Z", HEX64, n))
+    con.commit()
+    con.close()
+    assert meet(world) == 0
+    doc = load_doc(world)
+    assert all(l["prompt_sha256_verified"] for l in doc["lanes"])
+    assert doc["comparable"] is False and "second turn was not recorded" in doc["comparability"]
 
 
 def test_equal_body_hashes_with_no_lane_run_row_are_not_comparable(world):
@@ -1928,11 +1968,11 @@ def test_a_listing_page_that_times_out_exits_75_and_writes_nothing(world, monkey
     assert "listing did not finish" in capsys.readouterr().err
 
 
-def test_a_listing_page_with_status_401_exits_1(world, monkeypatch):
+def test_a_listing_page_with_status_401_exits_4(world, monkeypatch):
     world.impl()
     world.lane({"tests/lane/test_a.py": "def test_a():\n    pass\n"})
     monkeypatch.setattr(mod._Forge, "list_pulls", lambda self, *a, **k: (401, None))
-    assert meet(world) == 1 and not doc_path(world).exists()
+    assert meet(world) == 4 and not doc_path(world).exists()
 
 
 def test_a_read_that_never_left_the_process_is_not_later(monkeypatch):
@@ -1956,3 +1996,120 @@ def test_a_refused_connection_is_later(monkeypatch):
     assert forge.transport_failed
     assert type(mod._read_failure(forge, "x")) is mod.ForgeLater
 
+
+
+# ============================== plan 0278 D2: a COMMENT verdict withdraws approval
+def _rv(state, rid, at, body="x"):
+    return {"user": {"login": "rev2bot"}, "state": state, "id": rid, "submitted_at": at,
+            "commit_id": "c" * 40, "body": body}
+
+
+def test_a_later_comment_verdict_withdraws_the_approval():
+    head = "c" * 40
+    approved = _rv("APPROVED", 1, "2026-01-01T00:00:00Z", f"ok\n\n{_trailer(head)}")
+    withheld = _rv("COMMENT", 2, "2026-01-01T01:00:00Z", f"no\n\n{_trailer(head)}")
+    got, why = mod._reviewer_verdict([approved, withheld], "rev2bot", head)
+    assert got is None and "COMMENT" in why
+
+
+def test_a_later_plain_comment_leaves_the_approval_standing():
+    head = "c" * 40
+    approved = _rv("APPROVED", 1, "2026-01-01T00:00:00Z", f"ok\n\n{_trailer(head)}")
+    remark = _rv("COMMENT", 2, "2026-01-01T01:00:00Z", "an owner's remark")
+    got, why = mod._reviewer_verdict([approved, remark], "rev2bot", head)
+    assert why is None and got[0]["id"] == 1
+
+
+def test_a_stop_or_an_uncaught_exception_is_exit_4_never_the_refusal_1(monkeypatch):
+    for exc in (mod.lane.Stop("worktree would not add"), RuntimeError("boom")):
+        def boom(*a, **k):
+            raise exc
+        monkeypatch.setattr(mod, "run", boom)
+        assert mod.main([REPO, PLAN, "--impl", "1"]) == mod.EXIT_HOST == 4
+
+
+def test_an_orchestrator_that_will_not_load_is_still_exit_4(monkeypatch):
+    def boom(*a, **k):
+        raise mod.lane.Stop("worktree would not add")
+
+    def no_orch():
+        raise ImportError("orchestrator will not load")
+    monkeypatch.setattr(mod, "run", boom)
+    monkeypatch.setattr(mod, "_orch", no_orch)
+    assert mod.main([REPO, PLAN, "--impl", "1"]) == mod.EXIT_HOST == 4
+
+
+# ============================== plan 0278 round 6: a cancelled run leaves no lane runner
+def test_a_cancelled_lane_run_still_kills_the_runner_group_and_sweeps_its_nonce(tmp_path, monkeypatch):
+    killed, swept = [], []
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setattr(mod.lib, "add_worktree", lambda repo, key, sha: str(wt))
+    monkeypatch.setattr(mod.lib, "remove_worktree", lambda repo, key: None)
+    monkeypatch.setattr(mod, "_kill_group", lambda pgid: killed.append(pgid))
+    monkeypatch.setattr(mod, "sweep", lambda nonce: swept.append(nonce))
+
+    class Proc:
+        pid = 424242
+
+        def wait(self, timeout=None):
+            raise mod.Cancelled()
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: Proc())
+    ln = {"pr": 5, "_files": [], "_test_files": ["tests/lane/test_a.py"]}
+    with pytest.raises(mod.Cancelled):
+        mod.run_lane(REPO, PLAN, "a" * 40, ln, tmp_path, str(tmp_path))
+    assert killed == [424242] and len(swept) == 1
+
+
+def test_sigterm_is_cancelled_and_exit_4(monkeypatch):
+    def run(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+    old = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(mod, "run", run)
+    try:
+        assert mod.main([REPO, PLAN, "--impl", "1"]) == mod.EXIT_HOST == 4
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+def test_a_moved_implementation_head_is_met_later_not_written_for_the_wrong_head(world):
+    """The steward reads the head, then triages THAT head: a document written for
+    a newer one would leave the head it asked about untriaged (plan 0278)."""
+    world.impl()
+    marker = world.tmp / "marker"
+    world.lane(marker_test(marker), approve=None)
+    assert meet(world, "--head", "1" * 40) == 75
+    assert not marker.exists() and not doc_path(world).exists()
+
+
+def test_the_lane_runner_does_not_inherit_a_blocked_sigterm(monkeypatch, tmp_path):
+    """A signal mask survives exec; the runner and every lane test would ignore
+    terminate(). SIGTERM is deferred by a handler swap, never a mask (plan 0278)."""
+    seen = {}
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setattr(mod.lib, "add_worktree", lambda repo, key, sha: str(wt))
+    monkeypatch.setattr(mod.lib, "remove_worktree", lambda repo, key: None)
+    monkeypatch.setattr(mod, "_kill_group", lambda pgid: None)
+    monkeypatch.setattr(mod, "sweep", lambda nonce: None)
+
+    class Proc:
+        pid = 424243
+
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(*a, **k):
+        seen["mask"] = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        return Proc()
+    monkeypatch.setattr(mod.subprocess, "Popen", popen)
+    old = signal.getsignal(signal.SIGTERM)
+    ln = {"pr": 5, "_files": [], "_test_files": ["tests/lane/test_a.py"]}
+    try:
+        mod.run_lane(REPO, PLAN, "a" * 40, ln, tmp_path, str(tmp_path))
+    except Exception:
+        pass
+    finally:
+        assert signal.getsignal(signal.SIGTERM) == old
+    assert signal.SIGTERM not in seen["mask"]

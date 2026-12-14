@@ -27,7 +27,7 @@ is which, and why it matters on a schema bump.
 Every durable table is created by `CREATE TABLE IF NOT EXISTS` from its owner's
 own `SCHEMA` constant:
 
-- `bin/fleet-config` — `fleet_setting`, `repo_setting` and their `*_change` tables;
+- `bin/fleet-config` — `fleet_setting`, `repo_setting`, `host_setting` and their `*_change` tables;
 - `bin/fleet-models` — `repo_model`, `repo_model_change`;
 - `bin/fleet-reviews` — `review`, `model_price`, plus its `_migrate()`;
 - `bin/fleet-lane` — `lane_run`, one row per test-lane run (plan 0100);
@@ -55,6 +55,24 @@ own `SCHEMA` constant:
   state). `bin/fleet-depsd`'s `/api/v1/followups*` routes (`docs/depsd.md`)
   read and write these same four tables through `bin/fleet-followups`'s own
   functions, never a restated query;
+- `bin/fleet-families` — `claude_family` (plan 0261, PK `family`: which full
+  Claude version — `cli_model`, from the installed CLI's own answer, or
+  `bridge_model` when the owner has set one — is currently IN FORCE for
+  `fable`/`opus`/`sonnet`/`haiku`, plus the CLI path and `--version` string
+  that answer came from) and `claude_family_change` (the append-only
+  history of every move of the version in force, `source` `cli` / `bridge`
+  / `bridge-expired`, `paged_at` null until the one page it owes is sent).
+  `refresh` is the only writer of `cli_model`/`cli_version`/`cli_path`;
+  `bridge`/`unbridge` (owner only) are the only writers of
+  `bridge_model`/`bridge_cli_model`. Nothing here is read by anything that
+  spawns a model yet — plan 0262 wires that;
+- `bin/fleet-watch` — `plan_merge_proof` (plan 0268, PK `(repo, path)`: the
+  merge commit that brought a plan file's newest commit into `main`, or that
+  none did; `created_at`/`updated_at` REAL `NOT NULL`), created inline with
+  `CREATE TABLE IF NOT EXISTS`. It is a pointer, never a proof: every dispatch
+  decision re-verifies the merge from the forge. No actor column — fleet-watch
+  is the only writer. A missing or unwritable database falls back to walking
+  `main`;
 - `bin/fleet-collect` — its derived tables, under `PRAGMA user_version`; it
   rebuilds them itself on every sweep, and `fleet-db-migrate` never touches them;
 - `bin/mopsus` — `review_probe` and `resume_request`, created inline at write
@@ -65,8 +83,8 @@ Only a write path used to create a table, so a strict reader on a host that had
 never written there refused the store (`no such table: repo_setting`, 2026-09-28).
 `bin/fleet-db-migrate` closes that: it applies the `SCHEMA` of `fleet-config`,
 `fleet-models`, `fleet-reviews`, `fleet-lane`, `fleet-depsd`,
-`fleet-plan-review` and `fleet-followups` (and `fleet-reviews`'s `_migrate`)
-in one connection, prints `ok <owner> (<n> tables)`
+`fleet-plan-review`, `fleet-followups` and `fleet-families` (and
+`fleet-reviews`'s `_migrate`) in one connection, prints `ok <owner> (<n> tables)`
 or `FAILED <owner>: <error>`, and exits 0 only if every owner succeeded.
 `--dry-run` lists what would be created. Additive DDL only; `FLEET_DB` is respected.
 
@@ -102,6 +120,19 @@ A test-lane run's model identity is two separate facts, not one:
   existed — an **unknown** attribution, never backfilled from a runner's
   CURRENT registry pin, which can move after the row was written and would
   misattribute history if it were used to guess the row's past.
+
+### `lane_run.second_turn` (plan 0277)
+
+`INTEGER`: `1` when the run sent the vendor a second turn (the antigravity
+`ANTIGRAVITY_SECOND_TURN` line, which is outside the hashed `prompt.txt`), `0`
+when none was, including every adapter with no second turn. Every run recorded
+after the column existed writes one of the two, so `NULL` means only "recorded
+before this column", which says nothing about what that lane was sent.
+`fleet-meet` reads it from the same row as `prompt_sha256` and treats `1` and
+`NULL` as not comparable. `_migrate` adds it with the plan 0190 columns, and
+reads `table_info` and runs every `ALTER` inside one `BEGIN IMMEDIATE`, so two
+lanes meeting one pre-upgrade database do not race (a `duplicate column name`
+is met by re-reading and carrying on).
 
 Codex and antigravity are measured to never report a served model in their
 usage metadata, so their rows carry `model_source = 'launch-config'` — the
@@ -189,7 +220,7 @@ missing price or a missing usage record excluded from the total.
 | derived | `session`, `turn`, `tool_use`, `ingest`, `event`, `dispatch_phase` | `bin/fleet-collect`, from transcripts/ledger/run logs | **No** — dropped and rebuilt from source (see `SCHEMA_VERSION` below) |
 | derived from a source that prunes | `ci_task`, `ci_log`, `ci_sync` | `bin/fleet-collect` (through `bin/fleet-ci`), from Forgejo's task list and cihost's `actions_log` | **Yes** — deliberately absent from the drop tuple; see "CI results" below |
 | derived, additive | `pull_request`, `pull_request_sync` | `bin/fleet-collect` (through `bin/fleet-pulls`), from Forgejo's cross-repository pull-request search | **Yes** — absent from the drop tuple; adding them needed no bump either (`CREATE TABLE IF NOT EXISTS`), so there is no reason to ever drop them on one — see "Pull requests" below |
-| durable | `review`, `model_price`, `repo_model`, `repo_model_change`, `fleet_setting`, `fleet_setting_change`, `repo_setting`, `repo_setting_change`, `lane_run`, `seat_access`, `seat_access_change`, `followup_item`, `followup_issue`, `followup_decision`, `followup_decision_change` | `bin/fleet-reviews`, `bin/fleet-models`, `bin/fleet-config`, `bin/fleet-lane`, `bin/fleet-followups` | **Yes** — `fleet-collect` never names them, so its `DROP TABLE` sweep cannot reach them |
+| durable | `review`, `model_price`, `repo_model`, `repo_model_change`, `fleet_setting`, `fleet_setting_change`, `repo_setting`, `repo_setting_change`, `host_setting`, `host_setting_change`, `lane_run`, `seat_access`, `seat_access_change`, `followup_item`, `followup_issue`, `followup_decision`, `followup_decision_change` | `bin/fleet-reviews`, `bin/fleet-models`, `bin/fleet-config`, `bin/fleet-lane`, `bin/fleet-followups` | **Yes** — `fleet-collect` never names them, so its `DROP TABLE` sweep cannot reach them |
 
 `DERIVED_TABLES` (the six in the first row, the three `ci_*`, and the two
 `pull_request*`) and `DURABLE_TABLES` (the last row) are both **named in
@@ -227,6 +258,13 @@ above, is accurate for all four. What is classified above is only the
 derived/durable distinction and `fleet-collect`'s own sets, which do not
 reach `fleet-depsd` at all.
 
+**`bin/fleet-families`'s two tables (plan 0261) are outside both sets, and
+outside that test, for the same reason.** Both are durable: the CLI's own
+answer and any owner bridge are decisions recorded nowhere `fleet-collect`'s
+three sources could re-derive them from — a build the CLI is later upgraded
+past has no other record of what `fable` used to mean. They are migrated by
+`fleet-db-migrate` alongside every other owner's, same as `fleet-depsd`'s four.
+
 The derived tier can always be thrown away and rebuilt, because everything in
 it is a re-read of a source that still exists on disk. The durable tier
 **cannot** be rebuilt that way — a review's `Review-provenance` line or a
@@ -256,6 +294,7 @@ else" exists, per table:
 | `repo_model`, `repo_model_change` | the ledger: one `repo-model-changed` event per write (SPEC.md), and the daily snapshot below | `reconstruct_repo_model` in `bin/fleet-models` replays the events into an **absent or empty** `repo_model`; otherwise restore the newest snapshot |
 | `fleet_setting`, `fleet_setting_change` | the ledger: one `fleet-setting-changed` event per write (SPEC.md), and the daily snapshot below | `reconstruct_fleet_setting` in `bin/fleet-config`, replayed the same way — and, unlike `repo_model`'s, **wired into `fleet-collect`'s own sweep** (plan 0068 D4), so it runs on every 120-second tick, not only under test |
 | `repo_setting`, `repo_setting_change` | the ledger: one `fleet-setting-changed` event per write, carrying `repo` in `detail` and `new: null` for an `unset` (plan 0085) | `reconstruct_repo_setting` in `bin/fleet-config`, wired into `fleet-collect` beside `reconstruct_fleet_setting`; replays the events in order into an **absent or empty** `repo_setting` — never from `repo_setting_change`, which lives in the same file. `reconstruct_fleet_setting` skips these events |
+| `host_setting`, `host_setting_change` | the ledger: one `fleet-setting-changed` event per write, carrying `host` in `detail` and `new: null` for an `unset` (plan 0286) | `reconstruct_host_setting` in `bin/fleet-config`, wired into `fleet-collect` after the events sweep (`_reconstruct_host_setting`); replays the events in order into an **absent or empty** `host_setting` — never from `host_setting_change`. The fleet, repo and subscription reconstructions skip these events. Additive tables: no `SCHEMA_VERSION` change |
 | `lane_run` | the daily snapshot only (plan 0100): a lane run is a fact no source on this host can re-derive, and no event carries it (`lane-*` events are plan 0104's) | restore the newest snapshot |
 | `review`, `model_price` | the forge — the authority for both | `bin/fleet-reviews --backfill` |
 
@@ -573,7 +612,7 @@ Everything has a default that works on opshost, so the launchd unit needs no edi
 |---|---|---|
 | `FLEET_CI_SOURCE` | on for `~/dev/.fleet`, off for any other tree | `0` turns the source off (a host that cannot reach cihost); `1` turns it on for a relocated tree. Off by default off the real tree because this source reads the real forge and cihost, which a relocated tree cannot redirect |
 | `FLEET_CI_REPOS` | every repo with Actions the token can list | comma-separated `owner/name` list instead |
-| `FLEET_CI_LOG_HOST` | `cihost` | ssh host holding `actions_log`; `local` reads this machine's own tree and dials nothing |
+| `FLEET_CI_LOG_HOST` | `forgehost` | ssh alias for the machine Forgejo runs on, which holds `actions_log` (cihost until 2026-11-29); `local` reads this machine's own tree and dials nothing |
 | `FLEET_CI_LOG_ROOT` | `/opt/homebrew/var/forgejo/data/actions_log` | the tree on that host |
 | `FLEET_CI_LOG_CAP` | `2097152` | decompressed bytes above which a log is recorded `over-cap` |
 | `FLEET_CI_BUDGET` | `90` | seconds a sweep may spend on this source, under the 120 s cycle |
@@ -608,7 +647,7 @@ failing builds'"* — rather than answering an empty list.
 ### Where the logs come from, and the limits of that
 
 `/opt/homebrew/var/forgejo/data/actions_log/<owner>/<repo>/<id % 256 as %02x>/<id>.log.zst`
-on cihost, where Forgejo runs. The ledger is on opshost, so:
+on the machine Forgejo runs on (`forgehost`). The ledger is on opshost, so:
 
 - **One ssh per sweep, no master.** All the bodies a sweep wants travel over one
   connection (`ControlMaster=no`, `ControlPath=none`, `BatchMode=yes`), and a sweep
@@ -617,7 +656,7 @@ on cihost, where Forgejo runs. The ledger is on opshost, so:
   2026-08 incident was ~90,000. Needing more than one connection per cycle is a
   different change, not a stretch of this one. The paths go on **stdin**, never in the
   command, so nothing derived from a task reaches a shell.
-- **Decompression is on cihost, by absolute path** (`/opt/homebrew/bin/zstd`, run by
+- **Decompression is on that machine, by absolute path** (`/opt/homebrew/bin/zstd`, run by
   `/usr/bin/python3`). launchd and ssh both hand a process a PATH with no brew, so
   `command -v zstd` reports an installed tool missing; and the pinned interpreter has
   no `zstandard` module (it reaches the stdlib in 3.14). The remote reads at most
@@ -810,6 +849,42 @@ index of the forge, not the forge itself, and plans 0224/0226 that read it
 for a filing or a work pull request's state read it with exactly that
 understanding.
 
+## Usage tables (plan 0269)
+
+`job_usage`, `host_usage` and `usage_pull` hold what `fleet-usage` measured
+(`docs/fleet-usage.md`). They are **derived**: `fleet-collect` fills them from
+the mirror of each host's files under `~/dev/.fleet/usage/` and re-reads any
+file whose size or modification time changed. They are in `DERIVED_TABLES` but
+not in the rebuild-drop tuple, and they needed no `SCHEMA_VERSION` change
+(`CREATE TABLE IF NOT EXISTS`, as for `ci_*`); `PRAGMA user_version` stays 3.
+
+Every table has `created_at` and `updated_at` and no actor columns, since no
+user writes them. `source` is the mirror path relative to `usage/`, **including
+the host directory** (`buildhost/jobs-20261206.jsonl`), and is what a re-read
+deletes by, so re-reading one host's day file never touches another host's rows
+for that day. `created_at` is the file's own `first_seen`, `minute` or
+`cycle_at`; `updated_at` is when this row was written. Rows go in with
+`INSERT OR IGNORE`, so a `job_id` written twice by an agent that restarted is
+kept once.
+
+| table | key | holds |
+|---|---|---|
+| `job_usage` | `job_id` | `host`, `kind`, `key`, `repo`, `identity` (JSON), `identity_note`, `first_seen`, `last_seen`, `peak_rss_bytes`, `cpu_seconds`, `ticks`, `gaps`, `agent_version` |
+| `host_usage` | `(host, minute)` | `mem_used_bytes`, `mem_free_bytes`, `load1/5/15`, `sims_booted`, `colima_vm_rss_bytes`, `models` (JSON), `gpu_mem_used_mb`, `probe_status` (JSON) |
+| `usage_pull` | `(host, cycle_at)` | `status` (`ok`, `unreachable`, `agent-not-running`, `gap`, `update-failed`), `detail` |
+
+`NULL` in `host_usage` means that value could not be read, never zero.
+
+### `job_usage_ci`: a view that names a CI job when it can
+
+CI job names are matched when a report runs, not stored. The view joins each
+`ci` row of `job_usage` to `ci_task` on repo and head sha, keeping tasks whose
+`run_started_at`..`updated_at` window overlaps the job's
+`first_seen`..`last_seen`. With exactly one such task the row takes its `name`
+and `workflow_id` (`ci_name`, `ci_workflow_id`); with none or several they are
+`NULL` and `ci_candidates` is the number found. Nothing is guessed, and a
+`ci_task` row that arrives later is used on the next read.
+
 ## What this collector must never become
 
 Nothing in `bin/fleet-watch` or `bin/orchestrator` reads `fleet-collect`'s
@@ -844,3 +919,10 @@ the one deliberate difference from `repo_model`'s missing-`default`-row
 *stop*: a per-repo runner choice with no answer is a routing decision with
 nothing safe to guess, where the dispatch cap is a throttle whose failure mode
 is the old value.
+
+## Plan 0278: `pull_request_sync.window_started_at`
+
+`pull_request_sync` gains `window_started_at` (TEXT, NULL when no incremental window is
+pending). It is set when a window starts and cleared when it finishes; a finished window
+sets `complete_through` to it. `fleet-collect` adds the column to an existing database
+with an idempotent `ALTER TABLE ... ADD COLUMN`; `SCHEMA_VERSION` does not move.

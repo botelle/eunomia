@@ -96,6 +96,27 @@ def test_every_keychain_display_form_is_refused(tmp_path):
         assert rule in r.stderr, cmd
 
 
+def test_quoted_and_interactive_keychain_forms_are_refused(tmp_path):
+    # plan 0271 D1: the shell strips quotes and backslashes before `security`
+    # sees the argument, and `security -i` reads its verbs from stdin.
+    for cmd, rule in (
+        (f"{_FGP} '-w' -s x", "keychain-read"),
+        (f'{_FGP} "-w" -s x', "keychain-read"),
+        (f"{_FGP} -\\w -s x", "keychain-read"),
+        (f"{_FGP} -''w -s x", "keychain-read"),
+        (f"{_FGP} $'-w' -s x", "keychain-read"),
+        ("security find-generic-'password' -w -s x", "keychain-read"),
+        ("security dump-keychain '-d'", "keychain-dump"),
+        ("echo 'find-generic-password -w -s x' | security -i", "security-interactive"),
+        ("security -i < cmds.txt", "security-interactive"),
+        ("security -q -i", "security-interactive"),
+        ("security -p 'PR> '", "security-interactive"),
+    ):
+        r = _guard(_bash(cmd), tmp_path)
+        assert r.returncode == 2, cmd
+        assert rule in r.stderr, cmd
+
+
 def test_attribute_only_keychain_reads_and_the_write_form_pass(tmp_path):
     for cmd in (
         f"{_FGP} -s keyvault-root",                      # presence check, no value
@@ -424,7 +445,7 @@ def test_watcher_alerts_once_per_finding_and_never_leaks_the_value(tmp_path, mon
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append((rel, ln, f)))
+    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append((rel, ln, f)) or True)
 
     mod.main([])
     kinds = sorted(a[2] for a in alerts)
@@ -442,10 +463,9 @@ def test_watcher_alerts_once_per_finding_and_never_leaks_the_value(tmp_path, mon
     # state loss does not re-page (content-derived dedupe)
     (tmp_path / "leak-watch.state.json").unlink()
     mod.main([])
-    # offsets reset -> it re-scans, but the alert keys are recomputed from content;
-    # a fresh state has an empty alerted set, so it WILL re-page once. That is the
-    # documented behaviour: losing state re-scans and re-pages at most once, never
-    # a flood. Assert it is at most the two findings, not per-line noise.
+    # offsets reset -> it re-scans, and a fresh state has an empty alerted set, so
+    # each value WILL page once more (plan 0285). That is the documented
+    # behaviour: never a flood. Assert it is at most the two findings.
     assert len(alerts) <= 2
 
 
@@ -460,7 +480,7 @@ def test_watcher_ignores_secrets_outside_tool_results(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda *a: alerts.append(a))
+    monkeypatch.setattr(mod, "_alert", lambda *a: alerts.append(a) or True)
     mod.main([])
     assert alerts == [], "shapes in prose/prompts are not leaked outputs"
 
@@ -472,7 +492,7 @@ def test_dry_run_writes_no_state_and_no_alerts(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda *a: alerts.append(a))
+    monkeypatch.setattr(mod, "_alert", lambda *a: alerts.append(a) or True)
     mod.main(["--dry-run"])
     assert alerts == []
     assert not (tmp_path / "leak-watch.state.json").exists()
@@ -539,7 +559,7 @@ def test_the_suites_own_fixture_shape_does_not_page(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f))
+    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f) or True)
 
     mod.main([])
     assert alerts == [], "a placeholder must not page"
@@ -556,7 +576,7 @@ def test_a_real_shaped_token_of_the_same_length_still_pages(tmp_path, monkeypatc
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f))
+    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f) or True)
 
     mod.main([])
     assert alerts == ["github-pat"], alerts
@@ -835,11 +855,12 @@ def test_each_new_family_pages_once_and_not_twice(family, tmp_path, monkeypatch)
     monkeypatch.setattr(mod, "PROJECTS", projects)
     monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path))
     alerts = []
-    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f))
+    monkeypatch.setattr(mod, "_alert", lambda rel, ln, f: alerts.append(f) or True)
     argv = ["--paranoid"] if paranoid else []
 
     mod.main(argv)
-    assert alerts.count(family) == 1, alerts
+    # plan 0285 D2: rules matching the same value page once, naming each rule
+    assert len(alerts) == 1 and family in alerts[0].split(", "), alerts
     alerts.clear()
     mod.main(argv)
     assert alerts == [], "an unchanged file must not page twice"
@@ -956,3 +977,17 @@ def test_guard_parses_the_extended_conf_and_still_blocks_the_historical_leaks(tm
         assert r.returncode == 2, (cmd, r.stderr)
     r, _ = _guard_with_conf(BENIGN, tmp_path, REAL_CONF)
     assert r.returncode == 0, r.stderr
+
+
+# ------------------------------------------------ host-limit-write (plan 0286)
+
+def test_host_limit_writes_are_refused_and_reads_allowed(tmp_path):
+    for cmd in ("fleet-hosts set buildhost ci 3",
+                "~/dev/eunomia/bin/fleet-hosts unset buildhost ci",
+                "cd x && python3 bin/fleet-hosts set buildhost ci 3 --actor a"):
+        r = _guard(_bash(cmd), tmp_path)
+        assert r.returncode == 2, (cmd, r.stderr)
+        assert "host-limit-write" in r.stderr
+    for cmd in ("fleet-hosts limit buildhost ci", "bin/fleet-hosts list",
+                "bin/fleet-hosts check"):
+        assert _guard(_bash(cmd), tmp_path).returncode == 0, cmd

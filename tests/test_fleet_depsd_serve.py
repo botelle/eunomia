@@ -867,3 +867,139 @@ def test_only_the_write_path_writes_dependency_attestation():
                         and inner.func.id == "record_attestation"):
                     callers.add(node.name)
     assert callers == {"_handle_attest_write"}
+
+
+# ------------------------------------------------- plan 0267: mergebot checks
+
+def _deliver_pr(base, secret, repo="operator/sniff", number=5, action="opened"):
+    body = json.dumps({"action": action, "number": number,
+                       "repository": {"full_name": repo}}).encode()
+    req = urllib.request.Request(
+        base + "/webhook/forgejo", data=body, method="POST",
+        headers={"X-Forgejo-Event": "pull_request",
+                 "X-Forgejo-Signature": _sign(secret, body)})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status
+
+
+def _deps_world(tmp_path, monkeypatch, run):
+    """A server plus a running `_deps_loop`, `run(repo, n)` standing in for the
+    child. Returns (ctx, base, stop, done) — `done` joins the worker."""
+    import threading
+    monkeypatch.setattr(DEPSD.planreview, "_enrolled", lambda r: r == "operator/sniff")
+    monkeypatch.setattr(DEPSD, "_enqueue_plan_review",
+                        lambda *a, **k: DEPSD._ENQUEUE_INELIGIBLE)
+    monkeypatch.setattr(DEPSD, "_run_deps_pair", run)
+    srv, ctx, base, db = _server(tmp_path, secret="s3cret")
+    stop = {"now": False}
+    t = threading.Thread(target=DEPSD._deps_loop, args=(ctx, stop), daemon=True)
+    t.start()
+
+    def done():
+        stop["now"] = True
+        t.join(5)
+        srv.shutdown()
+        srv.server_close()
+    return ctx, base, done
+
+
+def _wait(cond, secs=5):
+    end = time.time() + secs
+    while time.time() < end and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def test_a_pull_request_delivery_runs_fleet_deps_off_the_http_thread(tmp_path, monkeypatch):
+    import threading
+    ran = []
+    ctx, base, done = _deps_world(
+        tmp_path, monkeypatch,
+        lambda repo, n: ran.append((repo, n, threading.current_thread().name)))
+    try:
+        _deliver_pr(base, "s3cret")
+        assert _wait(lambda: ran)
+        time.sleep(0.2)
+        assert [r[:2] for r in ran] == [("operator/sniff", 5)]
+        assert ran[0][2] != threading.main_thread().name
+    finally:
+        done()
+
+
+def test_repeat_deliveries_while_one_waits_collapse(tmp_path, monkeypatch):
+    import threading
+    gate = threading.Event()
+    ran = []
+
+    def run(repo, n):
+        ran.append((repo, n))
+        gate.wait(5)
+
+    ctx, base, done = _deps_world(tmp_path, monkeypatch, run)
+    try:
+        _deliver_pr(base, "s3cret")
+        assert _wait(lambda: len(ran) == 1)
+        _deliver_pr(base, "s3cret")
+        _deliver_pr(base, "s3cret")
+        gate.set()
+        time.sleep(0.5)
+        assert len(ran) == 2
+    finally:
+        gate.set()
+        done()
+
+
+@pytest.mark.parametrize("repo,action", [("operator/other", "opened"),
+                                         ("operator/sniff", "closed"),
+                                         ("operator/sniff", "edited")])
+def test_unenrolled_or_off_lifecycle_deliveries_run_nothing(tmp_path, monkeypatch, repo, action):
+    ran = []
+    ctx, base, done = _deps_world(tmp_path, monkeypatch, lambda r, n: ran.append(r))
+    try:
+        _deliver_pr(base, "s3cret", repo=repo, action=action)
+        time.sleep(0.4)
+        assert ran == []
+    finally:
+        done()
+
+
+@pytest.mark.parametrize("failure", ["exit2", "timeout"])
+def test_a_failing_child_is_logged_and_the_next_pair_runs(tmp_path, monkeypatch, capsys, failure):
+    import subprocess as sp
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise sp.TimeoutExpired(cmd, 1)
+            return sp.CompletedProcess(cmd, 2, "", "")
+        return sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(DEPSD.planreview, "_enrolled", lambda r: True)
+    monkeypatch.setattr(DEPSD.subprocess, "run", fake_run)
+    import threading
+    ctx = DEPSD._Ctx(str(_db(tmp_path)), "127.0.0.1")
+    stop = {"now": False}
+    t = threading.Thread(target=DEPSD._deps_loop, args=(ctx, stop), daemon=True)
+    t.start()
+    try:
+        ctx.want_deps("operator/sniff", 1)
+        assert _wait(lambda: len(calls) == 1)
+        time.sleep(0.2)
+        ctx.want_deps("operator/sniff", 2)
+        assert _wait(lambda: len(calls) == 2)
+    finally:
+        stop["now"] = True
+        t.join(5)
+    assert calls[1][-3:] == ["pr", "operator/sniff", "2"]
+    err = capsys.readouterr().err
+    assert "operator/sniff#1" in err
+    assert ("exited 2" in err) if failure == "exit2" else ("timed out" in err)
+
+
+def test_fleet_depsd_never_calls_mergebots_token_helper():
+    src = (Path(DEPSD.__file__ if hasattr(DEPSD, "__file__") else
+                Path(__file__).resolve().parent.parent / "bin" / "fleet-depsd")).read_text()
+    assert "FLEET_DEPS_TOKEN_CMD" not in src
+    assert "mergebot-token" not in src

@@ -15,9 +15,11 @@ exists, and nothing looking at them. One run of this command:
      triaged (oldest first), then a section appended since the last triage,
      then a triage older than 30 days — so re-triage never displaces a
      first triage;
-  3. per issue, runs ONE confined read-only session over a shallow checkout of
-     `<repo>@main` and posts ONE wrapper-written comment: a table of item,
-     verdict and evidence, the recommendation, and the verbs.
+  3. per issue, runs ONE confined read-only session — over a shallow checkout
+     of `<repo>@main` for a Claude-harnessed runner, or a full checkout read
+     through operator/talos's own confined harness for a codex, muse or
+     antigravity one (plan 0256) — and posts ONE wrapper-written comment: a
+     table of item, verdict and evidence, the recommendation, and the verbs.
 
 THE WRAPPER CHECKS THE OUTPUT, NOT THE MODEL. A `gone` or `holds` with no
 evidence that can be found in the checkout is downgraded to `unclear`, and the
@@ -48,7 +50,9 @@ Config (env):
   FLEET_CLAUDE_TOKEN_CMD  the operator's Claude token helper, read through
                           bin/orchestrator's claude_token() (plan 0116). No
                           Keychain fallback: a missing or failing helper stops
-                          the run before any session.
+                          the run before any Claude session. Fetched lazily
+                          (plan 0256): a batch that picks only codex, muse or
+                          antigravity repos never calls it.
 """
 import argparse
 import base64
@@ -66,6 +70,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from datetime import timedelta
 from pathlib import Path
 
@@ -118,6 +123,35 @@ class _OrchProxy:
 
 
 orch = _OrchProxy()
+
+# A codex/muse/antigravity triage runs through operator/talos's own confined
+# harness (plan 0256) rather than a second sandbox built here (plan 0185 tried
+# that for `mediator` and was reverted when review found its confinement
+# unmeasured, eunomia #1271). The call is into `dispatch-review.py`'s own
+# `repo_access_state` and `review_subscription_ordinal`, read from the
+# installed reviewer copy at talos commit 30569db073 (ADR-0022) — never
+# re-implemented here, and never a sudo or wrapper invocation of this
+# program's own.
+TALOS_DISPATCH_REVIEW = os.environ.get(
+    "FLEET_TALOS_DISPATCH_REVIEW", str(Path.home() / "agent" / "dispatch-review.py"))
+SUBSCRIPTION_HARNESSES = ("codex", "muse", "antigravity")
+_TALOS = None
+
+
+def _talos_mod():
+    """operator/talos's installed `dispatch-review.py`, loaded lazily (same
+    reason as `_orch_mod()`: this file must stay importable with no fleet
+    environment, and a host with no talos installed must still be able to run
+    the Claude-only path)."""
+    global _TALOS
+    if _TALOS is None:
+        path = Path(TALOS_DISPATCH_REVIEW)
+        if not path.exists():
+            raise Refused(f"operator/talos's dispatch-review.py is not "
+                          f"installed at {path}")
+        _TALOS = _load("talos_dispatch_review", path)
+    return _TALOS
+
 
 FORGEJO_URL = os.environ.get("FLEET_FORGEJO_URL", "http://forge.example:3000")
 TOKEN_CMD = os.environ.get("FLEET_TOKEN_CMD",
@@ -889,6 +923,75 @@ class Checkout:
             return False
 
 
+class SubscriptionCheckout(Checkout):
+    """A full (non-shallow) checkout of `<repo>@main`, placed directly inside
+    operator/talos's shared checkouts directory — `dispatch-review.py`
+    `SHARED_TREE` (talos commit 30569db073, ADR-0022) — the one place
+    `reviewer-uid/reviewwrap.py`'s `_under()` accepts a subscription job's
+    `checkout` path (plan 0256 D2). A shallow clone will not do: the broker,
+    `repo-read-broker.py`, refuses any `.git/shallow` as "an incomplete
+    object store"."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        base = os.path.join(_talos_mod().SHARED_TREE, "checkouts")
+        self.root = self.dir = None
+        try:
+            self.root = self.dir = Path(
+                tempfile.mkdtemp(prefix="fleet-followups-tree-", dir=base))
+            # `mkdtemp` always makes a creator-private (0700) directory, which
+            # the reviewer uid — neither the owner nor a member of its group
+            # (talos `dispatch-review.py` `unreadable_by_others`) — cannot
+            # traverse. talos's OWN checkouts come out 0755 from the
+            # dispatcher's plain `git clone` into a not-yet-existing path (no
+            # mkdtemp ahead of it), so match that mode here explicitly.
+            os.chmod(self.root, 0o755)
+            url = f"{lib.git_ssh_base()}/{repo}.git"
+            try:
+                r = _git(["clone", "--branch", "main", "--no-tags", url, str(self.dir)])
+            except (subprocess.TimeoutExpired, OSError) as e:
+                raise Refused(f"clone of {repo}@main failed: {type(e).__name__}")
+            if r.returncode != 0:
+                raise Refused(f"clone of {repo}@main failed: {r.stderr.strip()[:160]}")
+            r = _git(["rev-parse", "HEAD"], cwd=self.dir)
+            self.sha = r.stdout.strip()
+            if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", self.sha):
+                raise Refused(f"{repo}: could not read the checkout's HEAD")
+        except Refused:
+            self.cleanup()
+            raise
+        except OSError as e:
+            self.cleanup()
+            raise Refused(f"{repo}: could not prepare its checkout under "
+                          f"{base} ({e.__class__.__name__})")
+        self._fetched = {}
+
+    def cleanup(self):
+        if self.root is not None:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+    def existed_at_pr_head(self, pr, head_sha, path):
+        """As `Checkout.existed_at_pr_head`, but the fetch carries no
+        `--depth`: a shallow fetch would leave `.git/shallow` behind, and
+        this checkout may still be reused for a later subscription job in
+        the same run."""
+        if not (head_sha and re.fullmatch(r"[0-9a-f]{40}", head_sha)):
+            return False
+        try:
+            if pr not in self._fetched:
+                r = _git(["fetch", "--no-tags", "origin", f"refs/pull/{pr}/head"],
+                         cwd=self.dir)
+                self._fetched[pr] = (r.returncode == 0 and _git(
+                    ["cat-file", "-e", f"{head_sha}^{{commit}}"],
+                    cwd=self.dir).returncode == 0)
+            if not self._fetched[pr]:
+                return False
+            return _git(["cat-file", "-e", f"{head_sha}:{path}"],
+                        cwd=self.dir).returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
+
 # ------------------------------------------------------------ issue structure
 
 
@@ -1360,6 +1463,9 @@ def resolve_runner(name=None, repo=None):
     if runner.local:
         raise Refused(f"runner {name!r} is local — the triage reads issue text "
                       "written by other sessions and is never given a local model")
+    harness = models.runner_harness(runner)
+    if harness in SUBSCRIPTION_HARNESSES:
+        return _resolve_subscription_runner(name, runner, harness)
     if runner.unwired or not runner.argv or runner.argv[0] != "claude" \
             or "--model" not in runner.argv:
         raise Refused(
@@ -1374,6 +1480,27 @@ def resolve_runner(name=None, repo=None):
     # ADR-0011's provenance-class rule applies here once plan 0072 lands; until
     # then `Runner` has no class attribute to test.
     return runner
+
+
+def _resolve_subscription_runner(name, runner, harness):
+    """D1 (plan 0256): a codex/muse/antigravity runner triages only when
+    operator/talos's own `repo_access_state(harness)` reports "ok" — the state
+    its `dispatch-review.py` (talos commit 30569db073, ADR-0022) computes from
+    the owner's filed probe evidence against the installed wrapper, profile,
+    broker and CLI, read through that code and never re-implemented here.
+    "absent" (no evidence filed for this harness yet) and "refused" (evidence
+    that does not match the installed artifacts) both refuse — "absent" with
+    a reason naming the harness, "refused" with talos's own reason — and
+    neither falls back to a Claude runner or to change-only access: the owner
+    selected this seat, and a silent substitute would hide the refusal."""
+    state, why = _talos_mod().repo_access_state(harness)
+    if state == "ok":
+        return runner
+    if state == "absent":
+        raise Refused(f"runner {name!r} is a {harness} runner, and its talos "
+                      "repo-access probe has not been filed")
+    raise Refused(f"runner {name!r} is a {harness} runner, and talos refuses "
+                  f"its repo access: {why}")
 
 
 def _in_git_tree(path):
@@ -1467,6 +1594,55 @@ def spawn_session(runner, checkout_dir, prompt, token):
     if r.stdout:
         return r.stdout, None, None
     return None, None, "the session produced no output"
+
+
+SUBSCRIPTION_EFFORT = "high"
+
+
+def spawn_subscription_session(runner, harness, checkout, prompt,
+                               timeout=SESSION_TIMEOUT):
+    """D2 (plan 0256): one subscription job — the triage prompt, `access:
+    "repo"` and the checkout's commit as both `base_sha` and `head_sha` (a
+    followup triage has no base/head pair of its own; the broker's `view`
+    just reads the same commit twice) — sent through operator/talos's own
+    entry point for the reviewer uid, `review_subscription_ordinal`
+    (`dispatch-review.py`, talos commit 30569db073, ADR-0022). That function
+    makes the one sudo-wrapped spawn to the installed `review-<harness>`
+    wrapper; this program writes none of its own. Returns (text, usage,
+    reason) in the same shape `spawn_session` does — including for a failure
+    talos raises as neither `ReviewStopped` nor `SystemExit` (an `OSError`
+    from the sudo spawn, an `AttributeError` on an `args`/`reviewer` field
+    `review_subscription_ordinal` reads that this call does not set, …):
+    caught and turned into a reason here, the same as `spawn_session` turns
+    a `TimeoutExpired` or `OSError` of its own into one, rather than left to
+    crash `triage_run`'s whole batch."""
+    talos = _talos_mod()
+    args = types.SimpleNamespace(bill="subscription", via_api=False,
+                                 effort=SUBSCRIPTION_EFFORT)
+    reviewer = {"harness": harness, "model": runner.model}
+    repo = {"checkout": str(checkout.dir), "base_sha": checkout.sha,
+           "head_sha": checkout.sha}
+    try:
+        talos._usage_begin()
+    except Exception as e:
+        return None, None, f"the session could not be started ({e.__class__.__name__})"
+    try:
+        text, _billing, _served = talos.review_subscription_ordinal(
+            args, reviewer, prompt, repo=repo, timeout=timeout)
+    except talos.ReviewStopped as e:
+        return None, None, _cell(str(e))
+    except SystemExit as e:
+        return None, None, _cell(str(e.code) if e.code is not None else str(e))
+    except Exception as e:
+        return None, None, _cell(f"{e.__class__.__name__}: {e}")
+    finally:
+        try:
+            usage, _seconds = talos._usage_take()
+        except Exception:
+            usage = None
+    if not text or not text.strip():
+        return None, None, "the session produced no output"
+    return text, usage, None
 
 
 def build_prompt(st, items, sha, checkout_dir):
@@ -1699,12 +1875,21 @@ def _redact_reason(text):
         return "[redaction unavailable — suppressed]"
 
 
-def triage_issue(forge, con, st, checkout, runner_name, runner, spawn, uid, emit, token):
+def triage_issue(forge, con, st, checkout, runner_name, runner, spawn, uid, emit, token,
+                 spawn_subscription=spawn_subscription_session):
     """Post one triage (or failure) comment. Returns the recommendation, or
-    None on a failure."""
+    None on a failure. `spawn` runs a Claude session, exactly as before
+    (Boundaries: the Claude path does not change); `spawn_subscription` (plan
+    0256) runs a codex/muse/antigravity session through operator/talos's
+    reviewer uid, for a runner `resolve_runner` has already proven eligible —
+    never a fallback between the two."""
     items = unchecked_items(st.issue, st.comments)
     prompt = build_prompt(st, items, checkout.sha, checkout.dir)
-    text, usage, reason = spawn(runner, checkout.dir, prompt, token)
+    harness = models.runner_harness(runner)
+    if harness != "claude":
+        text, usage, reason = spawn_subscription(runner, harness, checkout, prompt)
+    else:
+        text, usage, reason = spawn(runner, checkout.dir, prompt, token)
     if usage:
         print(f"fleet-followups: {st.repo}#{st.num} usage {json.dumps(usage)}")
     try:
@@ -1750,7 +1935,9 @@ def triage_issue(forge, con, st, checkout, runner_name, runner, spawn, uid, emit
 
 
 def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
-               spawn=spawn_session, emit=_emit, notify=None, at=None, db_path=None,
+               spawn=spawn_session, spawn_subscription=spawn_subscription_session,
+               subscription_checkout_factory=SubscriptionCheckout,
+               emit=_emit, notify=None, at=None, db_path=None,
                due_repos=None, con_factory=connect_db):
     """One run over `repos` — every repository fleet-followups covers whose
     timer is not OFF. D3: a decision is acted on for EVERY one of them,
@@ -1762,7 +1949,13 @@ def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
     `followup_triage` seat (plan 0186) is configurable per repository through
     bin/fleet-models, the same way `checkout_factory` is already per repo —
     one batch can cover repos with different seats, or one unconfigured
-    alongside one that is."""
+    alongside one that is. `subscription_checkout_factory` (plan 0256) builds
+    the full, non-shallow checkout a codex/muse/antigravity runner needs
+    instead — chosen per repo from the resolved runner's harness, never both
+    for the same repo in the same run. The vault's Claude token is fetched
+    lazily, the first time a picked repo actually resolves to a
+    Claude-harnessed runner, so a batch that picks only codex/muse/
+    antigravity repos never fetches a credential it would not use."""
     at = at or now()
     due_set = set(repos if due_repos is None else due_repos)
     con = con_factory(db_path)
@@ -1797,16 +1990,10 @@ def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
         picked = select(due_states, handled, batch, at)
         checkouts = {}
         claude_tok = None
-        if picked:
-            # Fetched once, before the batch's first session, and never from a
-            # Keychain fallback (plan 0116 retired that login for the fleet). A
-            # failure here stops the run before any issue is tried, so no issue
-            # is marked failed for it.
-            try:
-                claude_tok = _orch_mod().claude_token()
-            except _orch_mod().Stop as e:
-                raise Refused(str(e))
+        claude_tok_fetched = False
         runners = {}
+        harnesses = {}
+        logged_harnesses = set()
         try:
             for st in picked:
                 if st.repo not in runners:
@@ -1818,17 +2005,46 @@ def triage_run(forge, repos, batch, uid, runner_name, checkout_factory=Checkout,
                 runner = runners[st.repo]
                 if runner is None:
                     continue
-                if st.repo not in checkouts:
+                if st.repo not in harnesses:
+                    harnesses[st.repo] = models.runner_harness(runner)
+                harness = harnesses[st.repo]
+                if harness == "claude" and not claude_tok_fetched:
+                    # Fetched once, lazily, before the first Claude session —
+                    # never from a Keychain fallback (plan 0116 retired that
+                    # login for the fleet) — so a batch picking only
+                    # codex/muse/antigravity repos never needs it. A failure
+                    # here stops the run before any FURTHER issue is tried
+                    # (any issue already triaged this run, Claude or
+                    # subscription, keeps its result); no issue is marked
+                    # failed for it.
                     try:
-                        checkouts[st.repo] = checkout_factory(st.repo)
+                        claude_tok = _orch_mod().claude_token()
+                    except _orch_mod().Stop as e:
+                        raise Refused(str(e))
+                    claude_tok_fetched = True
+                if st.repo not in checkouts:
+                    factory = (subscription_checkout_factory
+                              if harness in SUBSCRIPTION_HARNESSES else checkout_factory)
+                    try:
+                        checkouts[st.repo] = factory(st.repo)
                     except Refused as e:
                         warn(str(e))
                         checkouts[st.repo] = None
                 co = checkouts[st.repo]
                 if co is None:
                     continue
+                # D3: names the first eligible non-Claude harness this run
+                # actually checked out, once per harness — never a prompt,
+                # issue text or token — and only once a checkout exists for
+                # it, so a harness whose checkout failed is never claimed to
+                # "run through" it.
+                if harness in SUBSCRIPTION_HARNESSES and harness not in logged_harnesses:
+                    logged_harnesses.add(harness)
+                    print(f"fleet-followups: {st.repo} followup_triage runs "
+                         f"through operator/talos's {harness} harness")
                 rec = triage_issue(forge, con, st, co, runner.name, runner, spawn,
-                                   uid, emit, claude_tok)
+                                   uid, emit, claude_tok,
+                                   spawn_subscription=spawn_subscription)
                 if rec:
                     tally[rec] += 1
         finally:

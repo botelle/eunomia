@@ -127,6 +127,43 @@ POSITIONS = ("implementer", "plan_reviewer", "code_reviewer", "tester",
 SINGLETON = {"implementer", "mediator", "impl_supervisor", "test_supervisor",
              "followup_triage"}
 
+# What a seat's own program lets the model do (plan 0247 D1, owner
+# 2026-11-17/18): `write` holds the repository, `read` holds it read-only,
+# `docs` reads only its documents. `None` for the two positions nothing
+# starts today (`impl_supervisor`, `test_supervisor`) — they hold no type
+# because there is no spawn path to judge one against.
+SEAT_TYPE = {
+    "implementer": "write",
+    "plan_reviewer": "read",
+    "code_reviewer": "read",
+    "style_reviewer": "read",
+    "lane_reviewer": "read",
+    "mediator": "read",
+    "followup_triage": "read",
+    "tester": "docs",
+    "impl_supervisor": None,
+    "test_supervisor": None,
+}
+
+# The tier `choices`'/`reseat`'s replacement is drawn from, and the one
+# `choices` marks unremarked when a seat holds something else — a
+# convention, never a rule a runner must satisfy (plan 0247 D1; owner,
+# 2026-11-18: "pr1 being complex should be a convention not a hard rule").
+# Ordinal 1 of the two paired-reviewer positions is the exception, handled
+# by `seat_default_tier` below rather than here, since this dict has no
+# ordinal to key on.
+SEAT_DEFAULT_TIER = {position: "general" for position in POSITIONS}
+SEAT_DEFAULT_TIER["implementer"] = "focused"
+
+
+def seat_default_tier(position, ordinal=1):
+    """`SEAT_DEFAULT_TIER[position]`, except ordinal 1 of `plan_reviewer` and
+    `code_reviewer`, which the owner wants `complex` (plan 0247 D1)."""
+    if position in ("plan_reviewer", "code_reviewer") and ordinal == 1:
+        return "complex"
+    return SEAT_DEFAULT_TIER[position]
+
+
 # The positions a review runs in. `tester`, `mediator` and the supervisors are
 # deliberately absent: ADR-0013 names reviews, and inventing an equivalent for
 # them is not this module's call.
@@ -137,7 +174,7 @@ REVIEWER_POSITIONS = ("plan_reviewer", "code_reviewer", "style_reviewer",
 # third row would make the orchestrator's `expected_reviewers` raise Stop.
 MAX_ORDINAL = {"lane_reviewer": 2}
 # A full model version (ADR-0026 §5), from any family: a name with a digit in
-# it, so `claude-opus-5-5`, `gpt-6-astra`, `gemini-4-argon-medium` and
+# it, so `claude-opus-5-5`, `gpt-6-astra`, `gemini-4-neon-medium` and
 # `qwen3.6:35b-a3b-q8_0` pass and an alias such as `sonnet` or `opus` does not.
 # One `/`-separated vendor namespace may precede the id (`meta/muse-spark-open-
 # 20261015`, plan 0156); a leading `~` (OpenRouter's alias form) never passes.
@@ -305,6 +342,41 @@ def _load_style():
     loader = importlib.machinery.SourceFileLoader(
         "_fleet_models_style", str(BIN / "fleet-style"))
     spec = importlib.util.spec_from_loader("_fleet_models_style", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_lane():
+    """`bin/fleet-lane`'s `build_adapters` — the tester adapter table, loaded
+    fresh each call like `_load_orchestrator` above: a second, kept-here copy
+    of that table would drift from the one that actually spawns (plan 0247
+    boundary; ADR-0026 §4)."""
+    loader = importlib.machinery.SourceFileLoader(
+        "_fleet_models_lane", str(BIN / "fleet-lane"))
+    spec = importlib.util.spec_from_loader("_fleet_models_lane", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_triage():
+    """`bin/fleet-triage`'s `ADAPTERS` — the mediator/followup_triage spawn
+    table, loaded fresh each call, same reasoning as `_load_lane` above."""
+    loader = importlib.machinery.SourceFileLoader(
+        "_fleet_models_triage", str(BIN / "fleet-triage"))
+    spec = importlib.util.spec_from_loader("_fleet_models_triage", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_families():
+    """`bin/fleet-families`'s `previous_for` (plan 0262 D2) — loaded fresh
+    each call, same lazy-sibling idiom as `_load_orchestrator` above."""
+    loader = importlib.machinery.SourceFileLoader(
+        "_fleet_models_families", str(BIN / "fleet-families"))
+    spec = importlib.util.spec_from_loader("_fleet_models_families", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
@@ -800,6 +872,37 @@ def _model_in_catalog_group(cat, group, model_id):
     return model_id in _catalog_members(cat, group)
 
 
+_FAMILY_WALK_MAX_STEPS = 5
+
+
+def _effective_catalog_id(runner, cat):
+    """(effective_id, predecessor_or_None) — the model id to judge `runner`
+    by for catalog-group membership, `tiers()`, and `tier_of_runner` (plan
+    0262 D2). `effective_id` is the runner's own declared model whenever the
+    catalog already carries it, or the runner declares no `follows` family.
+    Only for a `follows` runner whose model the catalog lacks: walk
+    `bin/fleet-families previous` from that id, at most
+    `_FAMILY_WALK_MAX_STEPS` steps, to the first id the catalog DOES carry —
+    that id becomes `effective_id`, and is also returned as `predecessor` so
+    a caller can mark the runner as judged "as" it. No catalogued
+    predecessor within the walk: `effective_id` stays the runner's own
+    (uncatalogued) model and `predecessor` is `None` — today's behaviour
+    (member of every group, `unclassified`) stands unchanged."""
+    model_id = runner_model(runner)
+    if model_id is None or model_id in cat["models"] or not getattr(runner, "follows", None):
+        return model_id, None
+    fam = _load_families()
+    cur = model_id
+    for _ in range(_FAMILY_WALK_MAX_STEPS):
+        prev = fam.previous_for(cur)
+        if prev is None:
+            return model_id, None
+        if prev in cat["models"]:
+            return prev, prev
+        cur = prev
+    return model_id, None
+
+
 # ----------------------------------------------------- the owner's tiers (0234)
 #
 # The owner's four complexity tiers (2026-11-13/15), each a `class-*` catalog
@@ -842,23 +945,34 @@ def tiers():
     0234 D2) — every catalog member of the four tiers mapped to the
     `RUNNERS` entries that declare it, catalog order, and every runner whose
     model is in none of the four listed separately. `PolicyRefused` on a
-    malformed/hash-mismatched catalog or a model in two tiers."""
+    malformed/hash-mismatched catalog or a model in two tiers.
+
+    A `follows` runner whose own model the catalog lacks is listed under its
+    nearest catalogued predecessor's tier instead (plan 0262 D2): that
+    `runners` entry is `{"runner": name, "as": "<predecessor id>"}` rather
+    than a bare name, so a reader can tell the two apart; `_tier_runner_names`
+    below is the one place that un-does this for a caller that just wants
+    names. A runner with no catalogued predecessor keeps today's behaviour —
+    `unclassified`, reporting its own (uncatalogued) model."""
     cat = load_catalog()
     pin = json.loads(CATALOG_PIN_PATH.read_text())
     order = _tier_model_order(cat)
     tier_of_model = {mid: tier for tier, models in order.items() for mid in models}
     runners = _load_orchestrator().RUNNERS
     runners_by_model = {}
+    unclassified = []
     for name in sorted(runners):
-        runners_by_model.setdefault(runner_model(runners[name]), []).append(name)
+        eff_id, predecessor = _effective_catalog_id(runners[name], cat)
+        if eff_id not in tier_of_model:
+            unclassified.append({"runner": name, "model": eff_id})
+            continue
+        entry = {"runner": name, "as": predecessor} if predecessor else name
+        runners_by_model.setdefault(eff_id, []).append(entry)
     out_tiers = {
         tier: [{"model": mid, "runners": runners_by_model.get(mid, [])}
                for mid in order[tier]]
         for tier in TIER_ORDER
     }
-    unclassified = [{"runner": name, "model": runner_model(runners[name])}
-                    for name in sorted(runners)
-                    if runner_model(runners[name]) not in tier_of_model]
     return {"catalog": {"commit": pin["commit"], "sha256": pin["sha256"]},
             "tiers": out_tiers, "unclassified": unclassified}
 
@@ -867,14 +981,392 @@ def tier_of_runner(runner):
     """The tier (`"complex"`, `"general"`, `"focused"`, `"light"`) `runner`'s
     declared model belongs to, or `None` when it is in none of the four —
     the one reading plans 0235 and 0237 call, rather than re-deriving this
-    same lookup. `PolicyRefused` on the same catalog defects `tiers()` raises."""
+    same lookup. `PolicyRefused` on the same catalog defects `tiers()` raises.
+
+    A `follows` runner whose own model the catalog lacks is judged by its
+    nearest catalogued predecessor, same as `tiers()` (plan 0262 D2)."""
     cat = load_catalog()
     order = _tier_model_order(cat)
-    model = runner_model(runner)
+    model, _ = _effective_catalog_id(runner, cat)
     for tier in TIER_ORDER:
         if model in order[tier]:
             return tier
     return None
+
+
+# --------------------------------------------- plan 0237: Auto seat resolution
+#
+# An Auto seat's stored value is `auto-<tier>` or `auto-<tier>:<preferred>`.
+# `set` accepts it only at the positions this plan wires (D1); `resolve_auto`
+# is the one function every launch site calls (D2).
+
+AUTO_POSITIONS = ("implementer", "plan_reviewer", "code_reviewer",
+                  "style_reviewer", "lane_reviewer")
+
+# The positions whose launcher, seat readers and retry are not wired to
+# `resolve_auto` yet. Plan 0237 D1 (amended 2026-12-02) started this as all
+# five of `AUTO_POSITIONS`; plan 0264 wires the implementer launch
+# (`bin/orchestrator`), the implementer dispatch check (`bin/fleet-watch`),
+# every reader of a stored seat (`seat_spend`, `review_quota_hold`,
+# `_cihost_review_seat`), and the reviewer retry (`bin/mopsus`'s
+# `review_retry_sweep`, `bin/fleet-plan-review`'s `_owned_pending_ordinal`),
+# and empties it. `set` refuses an `auto-…` value at a position still named
+# here, and `resolve` fails closed on a row written straight into the table.
+_AUTO_LAUNCHER_PENDING = set()
+
+_AUTO_RE = re.compile(r"^auto-(complex|general|focused|light)(?::([A-Za-z0-9_.-]+))?$")
+
+# D3's table, exactly as read on opshost 2026-11-17 from the unmerged #1480
+# branch. Never dropped or altered (review of #1544, M3) — only created
+# where missing, and reused only on an exact schema match.
+AUTO_HOLD_DDL = """
+CREATE TABLE auto_hold (
+  repo TEXT NOT NULL, position TEXT NOT NULL, ordinal INTEGER NOT NULL,
+  tier TEXT NOT NULL, opened_at TEXT NOT NULL, reason TEXT NOT NULL,
+  backoff_n INTEGER NOT NULL DEFAULT 0, next_check TEXT NOT NULL,
+  PRIMARY KEY (repo, position, ordinal));
+"""
+_AUTO_HOLD_COLUMNS = [
+    (0, "repo", "TEXT", 1, None, 1),
+    (1, "position", "TEXT", 1, None, 2),
+    (2, "ordinal", "INTEGER", 1, None, 3),
+    (3, "tier", "TEXT", 1, None, 0),
+    (4, "opened_at", "TEXT", 1, None, 0),
+    (5, "reason", "TEXT", 1, None, 0),
+    (6, "backoff_n", "INTEGER", 1, "0", 0),
+    (7, "next_check", "TEXT", 1, None, 0),
+]
+_AUTO_BACKOFF_FLOOR_MIN = 15
+_AUTO_BACKOFF_CEIL_MIN = 120
+
+
+def parse_auto_value(value):
+    """(tier, preferred_or_None), or None when `value` is not an `auto-<tier>`
+    value (plan 0237 D1)."""
+    m = _AUTO_RE.match(value or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def is_auto_value(value):
+    return parse_auto_value(value) is not None
+
+
+def _load_quota():
+    """`bin/fleet-quota`'s `qualify` — loaded fresh each call, the same
+    lazy-sibling idiom as `_load_orchestrator` above."""
+    loader = importlib.machinery.SourceFileLoader(
+        "_fleet_models_quota", str(BIN / "fleet-quota"))
+    spec = importlib.util.spec_from_loader("_fleet_models_quota", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _runner_entry_name(entry):
+    """A `tiers()` `runners` list entry is a bare name, or (plan 0262 D2) a
+    `{"runner", "as"}` dict for a runner judged as its catalogued
+    predecessor — this is the one place that un-does the distinction for a
+    caller that only wants the name."""
+    return entry if isinstance(entry, str) else entry["runner"]
+
+
+def _tier_runner_names(tier):
+    """Every `RUNNERS` member of `tier`, catalog order (`tiers()` already
+    carries it). The order only fixes iteration; `resolve_auto` breaks ties
+    by runner name (plan 0237 D2 step 3), since a catalog class carries no
+    order."""
+    out = []
+    for member in tiers()["tiers"][tier]:
+        out.extend(_runner_entry_name(e) for e in member["runners"])
+    return out
+
+
+def auto_members(tier, position, repo, ordinal, pol=None):
+    """[(name, ok, reason)] for every `RUNNERS` member of `tier`, catalog
+    order, judged by the same two rules `choices` reports for this seat:
+    the seat's type can start it (`startable`), and `check_policy` does not
+    refuse it. `reason` is a plain string, set only when `ok` is False
+    (plan 0237 D1/D2) — not `_offered`'s `{"kind", "text"}` dict."""
+    orch = _load_orchestrator()
+    registry = orch.RUNNERS
+    pol = pol if pol is not None else load_policy()
+    ignore_path_scoped = (position == "implementer")
+    out = []
+    for name in _tier_runner_names(tier):
+        if name not in registry:
+            continue
+        ok, reason = startable(name, position)
+        if ok:
+            try:
+                check_policy(name, position, repo, runner=registry[name],
+                            ordinal=ordinal, ignore_path_scoped=ignore_path_scoped,
+                            pol=pol)
+                reason = None
+            except PolicyRefused as e:
+                ok, reason = False, str(e)
+        out.append((name, ok, reason))
+    return out
+
+
+def _clear_mismatch_marker(con):
+    marker = _mismatch_marker(con)
+    if marker is not None:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+def _auto_hold_schema_ok(con):
+    rows = [tuple(r) for r in con.execute("PRAGMA table_info(auto_hold)").fetchall()]
+    return rows == _AUTO_HOLD_COLUMNS
+
+
+def _ensure_auto_hold_table(con):
+    """(ok, reason). Creates `auto_hold` with D3's schema when the table is
+    absent; when present, reuses it only on an exact match, else refuses —
+    only Auto stops on a mismatch, everything else runs as before."""
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_hold'").fetchone()
+    if exists is None:
+        con.executescript(AUTO_HOLD_DDL)
+        con.commit()
+        _clear_mismatch_marker(con)
+        return True, None
+    if _auto_hold_schema_ok(con):
+        _clear_mismatch_marker(con)
+        return True, None
+    rows = con.execute("PRAGMA table_info(auto_hold)").fetchall()
+    return False, f"auto_hold schema mismatch: {rows}"
+
+
+def _mismatch_marker(con):
+    """The file that records an `auto_hold` schema mismatch already paged —
+    beside `fleet.db`, since the mismatched table itself cannot hold it."""
+    row = con.execute("PRAGMA database_list").fetchone()
+    db_file = row[2] if row else ""
+    return Path(db_file + ".auto_hold_mismatch") if db_file else None
+
+
+def _first_mismatch_page(con, mismatch):
+    """True when this mismatch has not been paged yet (D3: pages once). The
+    marker holds the mismatch text, so a different mismatch pages again. If
+    the marker cannot be written the page goes out anyway: a duplicate page
+    beats a silent hold."""
+    marker = _mismatch_marker(con)
+    if marker is None:
+        return True
+    try:
+        if marker.read_text() == mismatch:
+            return False
+    except OSError:
+        pass
+    try:
+        marker.write_text(mismatch)
+    except OSError:
+        pass
+    return True
+
+
+def _page_hold(orch, title, body):
+    """Page, and never let a failed page break the launch: the hold is already
+    committed, and `--launch` must still exit 75 with its JSON (plan 0237 D3)."""
+    try:
+        sent = orch.notify(title, body)
+    except Exception as e:
+        print(f"fleet-models: page failed ({e.__class__.__name__}): {title}",
+              file=sys.stderr)
+        return
+    if sent is False:
+        print(f"fleet-models: page not delivered: {title}", file=sys.stderr)
+
+
+def _clear_auto_hold(con, repo, position, ordinal):
+    """Delete the `auto_hold` rows a seat change ends, inside the caller's
+    transaction, so a later hold is a new episode with its own page (plan 0237
+    D3). A `default` write also ends the hold of every repo that inherits the
+    slot, meaning it has no enabled row of its own there. A table of another
+    schema is never touched."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                       "AND name='auto_hold'").fetchone() or not _auto_hold_schema_ok(con):
+        return
+    if repo == "default":
+        con.execute(
+            "DELETE FROM auto_hold WHERE position=? AND ordinal=? AND NOT EXISTS ("
+            "SELECT 1 FROM repo_model m WHERE m.repo=auto_hold.repo "
+            "AND m.repo!='default' AND m.position=auto_hold.position "
+            "AND m.ordinal=auto_hold.ordinal AND m.disabled=0)", (position, ordinal))
+    else:
+        con.execute("DELETE FROM auto_hold WHERE repo=? AND position=? AND ordinal=?",
+                    (repo, position, ordinal))
+
+
+def _auto_refusals(stored, position, repo, ordinal, pol):
+    """None when `stored` is not an Auto value or its tier still has a member
+    this seat may run under `pol`; otherwise {member: reason}. `preview` and
+    `reseat` both judge an Auto seat by this, so they cannot disagree (plan
+    0237 D4)."""
+    parsed = parse_auto_value(stored)
+    if parsed is None:
+        return None
+    members = auto_members(parsed[0], position, repo, ordinal, pol=pol)
+    if any(ok for _n, ok, _r in members):
+        return None
+    return {n: reason for n, _ok, reason in members}
+
+
+def _auto_next_check(now, future_resets, backoff_n):
+    """The earliest of: the still-future resets among qualifying-adjacent
+    members, and a bounded backoff (15min doubling to 2h) — always strictly
+    later than `now` (plan 0237 D3)."""
+    import datetime
+    backoff_min = min(_AUTO_BACKOFF_FLOOR_MIN * (2 ** backoff_n), _AUTO_BACKOFF_CEIL_MIN)
+    candidates = [now + datetime.timedelta(minutes=backoff_min)]
+    for r in future_resets:
+        ts = lib.parse_ts(r)
+        if ts is not None and ts > now:
+            candidates.append(ts)
+    return lib.ts(min(candidates))
+
+
+def resolve_auto(con, repo, position, ordinal, tier, preferred=None, now=None,
+                 launch=False, actor=None):
+    """D2's resolution. Read-only (`launch=False`, the default): resolves,
+    writes nothing, never pages. `launch=True` additionally persists or
+    clears the `auto_hold` row, pages once per hold episode (D3) and emits
+    one `auto-resolved` ledger event when it resolves (plan 0264 D6) — the
+    call sites are `fleet-models reviewers --launch` and the implementer
+    launch (`bin/orchestrator`, `bin/fleet-watch`, `bin/mopsus`).
+
+    Returns a dict: `{"tier", "preferred", "runner", "model", "next_reset",
+    "skipped": {name: reason}, "held": None | {"tier", "reasons",
+    "next_check"}}`."""
+    now = now or lib.now_utc()
+    quota = _load_quota()
+    members = auto_members(tier, position, repo, ordinal)
+    skipped = {}
+    qualifying = []          # (name, next_reset_or_None, billing)
+    all_next_resets = []     # every member's next_reset, qualifying or not
+    for name, ok, reason in members:
+        if not ok:
+            skipped[name] = reason
+            continue
+        result, code = quota.qualify(repo, position, name, now=now)
+        if result.get("next_reset"):
+            all_next_resets.append(result["next_reset"])
+        if not result.get("qualifies"):
+            skipped[name] = result.get("reason", f"exit {code}")
+            continue
+        qualifying.append((name, result.get("next_reset"), result.get("billing")))
+
+    chosen = None
+    if preferred is not None:
+        for name, next_reset, billing in qualifying:
+            if name == preferred:
+                chosen = (name, next_reset, billing)
+                break
+    if chosen is None and qualifying:
+        def _key(item):
+            # Billing first: a per-token member sorts after every
+            # subscription member, even one whose reset is unknown (plan
+            # 0237 D2 step 3); then the soonest known reset; then name.
+            name, next_reset, billing = item
+            return (billing == "per-use", next_reset is None, next_reset or "", name)
+        chosen = sorted(qualifying, key=_key)[0]
+    for name, next_reset, billing in qualifying:
+        if chosen and name != chosen[0]:
+            skipped[name] = "another member resolved first"
+
+    orch = _load_orchestrator()
+    out = {"tier": tier, "preferred": preferred, "runner": None, "model": None,
+          "next_reset": None, "skipped": skipped, "held": None}
+    if chosen is not None:
+        name, next_reset, _billing = chosen
+        out["runner"] = name
+        out["model"] = runner_model(orch.RUNNERS[name])
+        out["next_reset"] = next_reset
+        if launch:
+            exists = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='auto_hold'").fetchone()
+            # Only a table of D3's exact schema is ever written; a foreign
+            # one is left alone, and the seat still resolves.
+            if exists and _auto_hold_schema_ok(con):
+                con.execute(
+                    "DELETE FROM auto_hold WHERE repo=? AND position=? AND ordinal=?",
+                    (repo, position, ordinal))
+                con.commit()
+            lib_log = f"auto-resolved repo={repo} position={position} ordinal={ordinal} " \
+                      f"tier={tier} runner={name} model={out['model']} " \
+                      f"next_reset={next_reset} skipped=" + \
+                      ",".join(f"{n}:{r}" for n, r in skipped.items())
+            print(lib_log, file=sys.stderr)
+            # D6: a lost ledger record is never a reason to hold work that
+            # has already resolved — the launch still returns the runner,
+            # and the hold row above is already cleared.
+            try:
+                _emit_event(con, actor or _default_actor(), repo,
+                           {"position": position, "ordinal": ordinal, "tier": tier,
+                            "preferred": preferred, "runner": name,
+                            "model": out["model"], "next_reset": next_reset,
+                            "skipped": skipped}, event_type="auto-resolved")
+            except LedgerAppendFailed as e:
+                print(f"fleet-models: auto-resolved not recorded ({e}): {lib_log}",
+                      file=sys.stderr)
+        return out
+
+    reasons = dict(skipped)
+    if not launch:
+        next_check = _auto_next_check(now, all_next_resets, 0)
+        out["held"] = {"tier": tier, "reasons": reasons, "next_check": next_check}
+        return out
+
+    ok, mismatch = _ensure_auto_hold_table(con)
+    if not ok:
+        reasons = {"*": mismatch}
+        next_check = _auto_next_check(now, [], 0)
+        out["held"] = {"tier": tier, "reasons": reasons, "next_check": next_check}
+        if _first_mismatch_page(con, mismatch):
+            _page_hold(orch, f"auto-hold: {repo} {position}#{ordinal}", mismatch)
+        return out
+
+    # D7: the read of the existing row and the upsert run in ONE `BEGIN
+    # IMMEDIATE` transaction, so of two launches resolving the same hold at
+    # once, only the one that actually creates the episode pages — the
+    # second's read, once it gets the write lock, finds the first's row
+    # already there. The quota reads above stay outside it; the page itself
+    # goes out after the commit, never inside it.
+    prior = con.isolation_level
+    con.isolation_level = None
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        existing = con.execute(
+            "SELECT opened_at, backoff_n FROM auto_hold WHERE repo=? AND position=? "
+            "AND ordinal=? AND tier=?", (repo, position, ordinal, tier)).fetchone()
+        # A row of another tier is an older episode: it is replaced below, and pages.
+        backoff_n = (existing[1] + 1) if existing else 0
+        opened_at = existing[0] if existing else lib.ts(now)
+        next_check = _auto_next_check(now, all_next_resets, backoff_n)
+        con.execute(
+            "INSERT INTO auto_hold (repo, position, ordinal, tier, opened_at, reason, "
+            "backoff_n, next_check) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(repo, position, ordinal) DO UPDATE SET "
+            "tier=excluded.tier, opened_at=excluded.opened_at, "
+            "reason=excluded.reason, backoff_n=excluded.backoff_n, "
+            "next_check=excluded.next_check",
+            (repo, position, ordinal, tier, opened_at, json.dumps(reasons), backoff_n,
+             next_check))
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.isolation_level = prior
+    out["held"] = {"tier": tier, "reasons": reasons, "next_check": next_check}
+    if existing is None:
+        _page_hold(orch, f"auto-hold: {repo} {position}#{ordinal}",
+                   f"tier {tier}: no member qualifies ({reasons})")
+    return out
 
 
 # ------------------------------------------------------- v1 model/repo groups
@@ -896,12 +1388,17 @@ def _repo_in_group(pol, group, repo):
     return not any(_repo_in_group(pol, g, repo) for g in body["all_except"])
 
 
-def matching_rule(runner_name, position, repo, runner=None):
+def matching_rule(runner_name, position, repo, runner=None, pol=None):
     """v1 only. The first deny rule matching (runner, position, repo), or None.
     A caller that already holds the Runner (the orchestrator at spawn) passes
     it, so the check judges the very object being spawned rather than a second
-    registry."""
-    pol = load_policy()
+    registry. `pol`, given, is used in place of a fresh `load_policy()` —
+    every existing caller omits it and gets today's behaviour exactly; plan
+    0247's `choices`/`preview`/`reseat` are the only callers that judge many
+    runners against the SAME policy in one pass and pass it to spare each
+    of them a re-parse (`_load_policy_v1` itself reloads `bin/orchestrator`
+    to validate family/provenance names, which is the one expensive part)."""
+    pol = pol if pol is not None else load_policy()
     if runner is None:
         registry = _load_orchestrator().RUNNERS
         if runner_name not in registry:
@@ -1056,7 +1553,7 @@ def _resolve_runner(runner_name, runner):
 
 
 def matching_rules(runner_name, position, repo, paths=ALL, runner=None, ordinal=1,
-                   ignore_path_scoped=False):
+                   ignore_path_scoped=False, pol=None, cat=None):
     """v2 only — every deny rule matching (runner, position#ordinal, repo),
     held to every rule a path in `paths` touches (plan 0198 D5). `paths=ALL`
     (every current caller) means the paths are unknown, so the work is treated
@@ -1069,11 +1566,12 @@ def matching_rules(runner_name, position, repo, paths=ALL, runner=None, ordinal=
     rule is skipped, because the implementer's own spawn check judges those
     against the plan's declared paths (plan 0199) — a `read` rule is judged
     here regardless, since it needs no paths to judge and there is nothing
-    for the spawn check to defer."""
-    pol = load_policy()
-    cat = load_catalog()
+    for the spawn check to defer. `pol`/`cat`, given, replace a fresh
+    `load_policy()`/`load_catalog()` — see `matching_rule`'s docstring."""
+    pol = pol if pol is not None else load_policy()
+    cat = cat if cat is not None else load_catalog()
     runner = _resolve_runner(runner_name, runner)
-    model_id = runner_model(runner)
+    model_id, _ = _effective_catalog_id(runner, cat)
     out = []
     for rule in pol["deny"]:
         if not _position_matches_ordinal(rule["positions"], position, ordinal):
@@ -1115,7 +1613,7 @@ def denied_paths(runner_name, position, repo, runner=None):
     if pol["v"] == 1:
         return {"whole_repo": [], "read": [], "change": [], "rules": []}
     cat = load_catalog()
-    model_id = runner_model(runner)
+    model_id, _ = _effective_catalog_id(runner, cat)
     whole_repo, read_globs, change_globs, rules = [], [], [], []
     for rule in pol["deny"]:
         if not _position_matches_any_ordinal(rule["positions"], position):
@@ -1150,7 +1648,7 @@ def diff_allowed(runner_name, position, repo, files, runner=None):
     if pol["v"] == 1:
         return None
     cat = load_catalog()
-    model_id = runner_model(runner)
+    model_id, _ = _effective_catalog_id(runner, cat)
     applicable = []
     for rule in pol["deny"]:
         if not _position_matches_any_ordinal(rule["positions"], position):
@@ -1198,20 +1696,22 @@ def tier_groups(repo):
 
 
 def check_policy(runner_name, position, repo, runner=None, paths=ALL, ordinal=1,
-                 ignore_path_scoped=False):
+                 ignore_path_scoped=False, pol=None):
     """Raise `PolicyRefused` when a deny rule matches; otherwise return. v1
     judges whole-repository rules only (as today); v2 judges every matching
-    rule via `matching_rules`, naming each one."""
-    pol = load_policy()
+    rule via `matching_rules`, naming each one. `pol`, given, replaces a
+    fresh `load_policy()` — see `matching_rule`'s docstring."""
+    pol = pol if pol is not None else load_policy()
     if pol["v"] == 1:
-        rule = matching_rule(runner_name, position, repo, runner)
+        rule = matching_rule(runner_name, position, repo, runner, pol=pol)
         if rule is not None:
             raise PolicyRefused(f"{runner_name!r} is denied at {position} for "
                                 f"{repo!r} by config/model-policy.json — "
                                 f"{_rule_text(rule)}")
         return
     rules = matching_rules(runner_name, position, repo, paths=paths, runner=runner,
-                           ordinal=ordinal, ignore_path_scoped=ignore_path_scoped)
+                           ordinal=ordinal, ignore_path_scoped=ignore_path_scoped,
+                           pol=pol)
     if rules:
         text = "; ".join(_rule_text_v2(r) for r in rules)
         raise PolicyRefused(f"{runner_name!r} is denied at {position}#{ordinal} for "
@@ -1232,7 +1732,13 @@ def validate_runner(name, position=None, repo=None, ordinal=1):
     as if they bound the whole repository, since no caller here knows the
     work's paths yet. A path-scoped `read` rule is judged at every position,
     including `implementer`, because it needs no paths to judge (ADR-0031 §2
-    as amended) and so has nothing for the spawn check to defer."""
+    as amended) and so has nothing for the spawn check to defer.
+
+    A Codex runner (`runner_harness(r) == "codex"`, the same classification
+    the reviewer rule above uses) is refused at `tester` regardless of its
+    name (plan 0240; owner, 2026-11-16): it cannot start under
+    `config/codex-tester.sb`, which denies the `$CODEX_HOME/tmp/arg0` write a
+    recent Codex release requires at start (plan 0207's review)."""
     registry = _load_orchestrator().RUNNERS
     if name not in registry:
         raise UnknownRunner(f"{name!r} is not a runner bin/orchestrator's RUNNERS "
@@ -1240,6 +1746,10 @@ def validate_runner(name, position=None, repo=None, ordinal=1):
     r = registry[name]
     if position is None:
         return
+    if position == "tester" and runner_harness(r) == "codex":
+        raise ReviewerRunnerRefused(
+            f"{name!r} cannot serve tester: Codex is not eligible as a tester "
+            "(owner, 2026-11-16)")
     reviewer = position in REVIEWER_POSITIONS
     if reviewer and r.unwired:
         raise ReviewerRunnerRefused(
@@ -1273,6 +1783,149 @@ def validate_runner(name, position=None, repo=None, ordinal=1):
     if repo is not None:
         check_policy(name, position, repo, ordinal=ordinal,
                     ignore_path_scoped=(position == "implementer"))
+
+
+def startable(runner_name, position):
+    """(ok, reason). `ok` is False when the seat's own program could not
+    start this runner at all, whatever the policy allows — plan 0247 D2's
+    "type" refusal, kept out of a table of its own (boundary: "reads each
+    program's own table") by asking the very program that would spawn it:
+
+      * `implementer` and every reviewer position: `validate_runner`, with
+        no repository, exactly as `set`/`resolve` already judge it;
+      * `tester`: membership in `bin/fleet-lane`'s adapter table — the
+        "this program cannot feed it" gate `check_runner` applies there;
+      * `mediator` and `followup_triage`: membership in `bin/fleet-triage`'s
+        `ADAPTERS` — the table `bin/fleet-triage` itself spawns from.
+
+    Every other position (`impl_supervisor`, `test_supervisor`) starts
+    nothing today, so nothing it is handed is startable."""
+    if position in REVIEWER_POSITIONS or position == "implementer":
+        try:
+            validate_runner(runner_name, position)
+        except ReviewerRunnerRefused as e:
+            return False, str(e)
+        return True, None
+    if position == "tester":
+        adapters = _load_lane().build_adapters(_load_orchestrator())
+        if runner_name not in adapters:
+            return False, (f"{runner_name!r} has no entry in bin/fleet-lane's "
+                           "adapter table")
+        # The adapter table alone is looser than what `set`/`resolve` enforce:
+        # Codex and muse both have an entry there (plan 0101, plan 0183) but
+        # `validate_runner` still refuses each at `tester` (plan 0240; no
+        # implementer/tester spawn path for muse yet) — a seat offering
+        # either would be startable per the adapter table and refused anyway
+        # the moment `set` tried to write it.
+        try:
+            validate_runner(runner_name, position)
+        except ReviewerRunnerRefused as e:
+            return False, str(e)
+        return True, None
+    if position in ("mediator", "followup_triage"):
+        if runner_name not in _load_triage().ADAPTERS:
+            return False, (f"{runner_name!r} has no entry in bin/fleet-triage's "
+                           "ADAPTERS")
+        return True, None
+    return False, f"nothing starts {position} today"
+
+
+def _default_list(offered_names, tier):
+    """The members of `offered_names` that belong to `tier`, in the vendored
+    catalog's own model order (plan 0247 D2's `default`) — never alphabetic,
+    because that order is what the owner's tiers() already reports and a
+    second ordering would just be a second opinion of the same catalog."""
+    members = tiers()["tiers"][tier]
+    names = (_runner_entry_name(e) for member in members for e in member["runners"])
+    return [name for name in names if name in offered_names]
+
+
+def _offered(position, ordinal, repo, registry, startable_memo=None, pol=None):
+    """{runner_name: (offered, reason|None)} for every runner in `registry`,
+    judged at (position, repo, ordinal) under whichever policy `POLICY_PATH`
+    currently names. `reason` is `{"kind": "type"|"policy", "text": ...}`.
+
+    `pol`, omitted, is `load_policy()`, called once up front so a policy
+    file that cannot be read or parse raises PolicyRefused straight out of
+    this function rather than being caught, per runner, by the same
+    `except PolicyRefused` that turns a plain deny into a `kind: policy`
+    row (plan 0247 D3's "exit 1 when either file does not load" needs that
+    distinction). `preview`/`reseat` pass the policy they already loaded
+    once for their whole run instead — parsing a v1 file validates its
+    model groups against `bin/orchestrator`'s `RUNNERS` (`_load_policy_v1`),
+    so a fresh `load_policy()` per runner per seat is the reload that made
+    an early version of `preview()` take minutes against the real fleet's
+    repository count, same as `startable_memo` below guards against for
+    the type check.
+
+    `startable_memo`, given, is a `{(runner, position): (ok, reason)}` dict
+    this call both reads and fills — `startable`'s answer never depends on
+    `repo`, `ordinal` or which policy is active, so sharing one across many
+    seats spares the same reload a second way."""
+    pol = pol if pol is not None else load_policy()
+    ignore_path_scoped = (position == "implementer")
+    out = {}
+    for name in sorted(registry):
+        key = (name, position)
+        if startable_memo is not None and key in startable_memo:
+            ok, reason = startable_memo[key]
+        else:
+            ok, reason = startable(name, position)
+            if startable_memo is not None:
+                startable_memo[key] = (ok, reason)
+        if not ok:
+            out[name] = (False, {"kind": "type", "text": reason})
+            continue
+        try:
+            check_policy(name, position, repo, runner=registry[name],
+                        ordinal=ordinal, ignore_path_scoped=ignore_path_scoped,
+                        pol=pol)
+            out[name] = (True, None)
+        except PolicyRefused as e:
+            out[name] = (False, {"kind": "policy", "text": str(e)})
+    return out
+
+
+def choices(con, repo, position, ordinal=1, policy_path=None):
+    """{"position", "type", "default_tier", "stored", "runners": [{"runner",
+    "model", "harness", "tier", "offered", "reason"?}, ...], "default": [...]}
+    for one seat (plan 0247 D2). `policy_path`, given, judges against that
+    file instead of the shipped one — read-only: nothing here ever writes,
+    and this is the only place besides `policy preview`'s `--candidate` that
+    reads a second policy file (ADR-0026 §2)."""
+    _check_position(position)
+    orch = _load_orchestrator()
+    registry = orch.RUNNERS
+    try:
+        stored, _layer = resolve(con, repo, position, ordinal)
+        stored_error = None
+    except UnknownRunner as e:
+        stored, stored_error = None, str(e)
+    global POLICY_PATH
+    prior_policy_path = POLICY_PATH
+    if policy_path is not None:
+        POLICY_PATH = Path(policy_path)
+    try:
+        offered = _offered(position, ordinal, repo, registry)
+    finally:
+        POLICY_PATH = prior_policy_path
+    dtier = seat_default_tier(position, ordinal)
+    offered_names = {name for name, (ok, _r) in offered.items() if ok}
+    runner_rows = []
+    for name in sorted(registry):
+        ok, reason = offered[name]
+        row = {"runner": name, "model": runner_model(registry[name]),
+               "harness": runner_harness(registry[name]),
+               "tier": tier_of_runner(registry[name]), "offered": ok}
+        if reason is not None:
+            row["reason"] = reason
+        runner_rows.append(row)
+    out = {"position": position, "type": SEAT_TYPE.get(position),
+           "default_tier": dtier, "stored": stored, "runners": runner_rows,
+           "default": _default_list(offered_names, dtier)}
+    if stored_error is not None:
+        out["stored_error"] = stored_error
+    return out
 
 
 def _enable_wal(con):
@@ -1421,6 +2074,63 @@ def _check_position(position):
                          f"(known: {POSITIONS})")
 
 
+def _require_launch_dispatcher(position):
+    """Refuse an Auto value at a reviewer position unless the deployed
+    dispatcher contract carries a `--launch` call (plan 0237 D1) — a talos
+    older than plan 0058 fails a held review with FATAL and nothing retries
+    it. Deployment check only: a read of the seat never re-checks it."""
+    # Cross-repo read: operator/talos `contracts/eunomia-calls.json`, deployed
+    # on opshost as ~/agent/contracts/eunomia-calls.json (`fleet-quota`'s
+    # `contract_path()`). Its entry `fleet-models-reviewers-launch` — argv
+    # `reviewers {repo} {position} --json --launch`, rule
+    # `json-list-first-ordinal-1-or-held` — is added by talos plan 0058
+    # (operator/talos#307, head cd20f648). Its presence is the evidence the
+    # deployed dispatcher records a held review instead of failing it. The
+    # retry is eunomia's own (`bin/mopsus`, plan 0264).
+    quota = _load_quota()
+    try:
+        data = json.loads(Path(quota.contract_path()).read_text())
+    except (OSError, ValueError):
+        raise ValueError("auto reviewer seats need operator/talos plan 0058 deployed")
+    calls = data.get("calls") if isinstance(data, dict) else None
+    # plan 0264 D7: names the call, not just the flag — a `--launch` on some
+    # OTHER fleet-models call (none exists today, but the check should not
+    # start passing by accident if one is ever added) is not evidence of
+    # THIS entry.
+    if not isinstance(calls, list) or not any(
+            isinstance(c, dict) and c.get("program") == "fleet-models"
+            and c.get("argv") and c["argv"][0] == "reviewers"
+            and "--launch" in c["argv"] for c in calls):
+        raise ValueError("auto reviewer seats need operator/talos plan 0058 deployed")
+
+
+def _validate_auto_value(position, ordinal, repo, tier, preferred):
+    """Refuse an `auto-<tier>[:preferred]` value `set` cannot write (plan
+    0237 D1): wired position, a deployed launch dispatcher for a reviewer
+    seat, at least one tier member this seat can start and the policy
+    allows, and (when given) a preferred member among them."""
+    if position not in AUTO_POSITIONS:
+        raise ValueError(f"auto-{tier} is not wired at {position} yet; a later "
+                         "plan wires it")
+    if position in _AUTO_LAUNCHER_PENDING:
+        raise ValueError(f"auto-{tier} is not wired at {position} yet; "
+                         "plan 0264 wires it")
+    if position in REVIEWER_POSITIONS:
+        _require_launch_dispatcher(position)
+    members = auto_members(tier, position, repo, ordinal)
+    ok_names = {n for n, ok, _r in members if ok}
+    if not ok_names:
+        detail = ", ".join(f"{n}: {r}" for n, ok, r in members if not ok)
+        raise ValueError(f"auto-{tier} has no member that qualifies at "
+                         f"{position}#{ordinal} ({detail})")
+    if preferred is not None and preferred not in ok_names:
+        if preferred not in _tier_runner_names(tier):
+            raise ValueError(f"{preferred!r} is not a member of tier {tier!r}")
+        reason = next(r for n, ok, r in members if n == preferred and not ok)
+        raise ValueError(f"preferred runner {preferred!r} is refused at "
+                         f"{position}#{ordinal}: {reason}")
+
+
 def set_runner(con, repo, position, runner, ordinal=None,
                actor="cli:unknown", source="fleet-models"):
     """(ordinal, changed). Refuses an unknown runner before writing anything.
@@ -1433,7 +2143,11 @@ def set_runner(con, repo, position, runner, ordinal=None,
     # (plan 0198 D5, review 7167).
     if ordinal is None:
         ordinal = 1 if position in SINGLETON else _next_ordinal(con, repo, position)
-    validate_runner(runner, position, repo, ordinal=ordinal)
+    parsed = parse_auto_value(runner)
+    if parsed is not None:
+        _validate_auto_value(position, ordinal, repo, parsed[0], parsed[1])
+    else:
+        validate_runner(runner, position, repo, ordinal=ordinal)
     cap = MAX_ORDINAL.get(position)
     if cap is not None and ordinal > cap:
         raise ValueError(f"{position} holds at most {cap} ordinals; "
@@ -1449,6 +2163,7 @@ def set_runner(con, repo, position, runner, ordinal=None,
         "VALUES (?,?,?,?,?) "
         "ON CONFLICT(repo, position, ordinal) DO UPDATE SET runner=excluded.runner",
         (repo, position, ordinal, runner, disabled_value))
+    _clear_auto_hold(con, repo, position, ordinal)
     # A runner change leaves disabled state untouched — old/new_disabled are
     # only meaningful on a create, where there is a disabled state to report
     # for the first time (plan 0048 D1: "new_runner NULL on disable" implies
@@ -1477,6 +2192,7 @@ def _set_disabled(con, repo, position, ordinal, disabled, actor, source):
     con.execute(
         "UPDATE repo_model SET disabled=? WHERE repo=? AND position=? AND ordinal=?",
         (new_disabled, repo, position, ordinal))
+    _clear_auto_hold(con, repo, position, ordinal)
     # A disable/enable leaves runner untouched — new_runner is NULL here (only
     # a `set` reports a new runner), old_runner is filled since the row
     # already existed (only a create leaves it NULL).
@@ -1504,7 +2220,10 @@ def resolve(con, repo, position, ordinal=1):
     the row that resolved names a runner RUNNERS no longer carries (plan 0048:
     validated at write AND at read, and a reviewer position also refuses a
     local, unwired or unpinned runner — plan 0081; a row written straight into the table never
-    resolves)."""
+    resolves). An `auto-…` value is returned raw, for the caller to hand to
+    `resolve_auto`, only at a position whose launcher does so (plan 0237);
+    a hand-written one anywhere else raises UnknownRunner like any other
+    value `set` would refuse."""
     row = con.execute(
         "SELECT runner FROM repo_model WHERE repo=? AND position=? AND ordinal=? "
         "AND disabled=0", (repo, position, ordinal)).fetchone()
@@ -1516,6 +2235,11 @@ def resolve(con, repo, position, ordinal=1):
         layer = "default"
     if row is None:
         return None, None
+    if is_auto_value(row[0]):
+        if position not in AUTO_POSITIONS or position in _AUTO_LAUNCHER_PENDING:
+            raise UnknownRunner(f"{row[0]!r} is not accepted at {position}: no "
+                                "launcher there resolves an auto seat yet")
+        return row[0], layer
     validate_runner(row[0], position, repo, ordinal=ordinal)
     return row[0], layer
 
@@ -1562,12 +2286,27 @@ def _lane_note(position):
     return None
 
 
+# Harnesses with a measured repository reader (plan 0182): claude natively, codex
+# and muse through talos plan 0040's confined broker. Evidence: operator/talos
+# `reviewer-facts/repo-access-evidence.json` (codex probe 2026-11-29, talos
+# ed8f274; muse probe 2026-11-30, talos 5b13bfb), consumed by talos
+# `dispatch-review.py` `repo_access_state` and merged in talos 206a372 (plan
+# 0040); wrappers under `reviewer-uid/`. antigravity has no evidence entry yet,
+# and epeius reviews without tools, so both stay refused. A merged record does
+# not prove an installed wrapper: talos still checks digests per spawn and
+# refuses on a stale installation.
+REPO_ACCESS_HARNESSES = ("claude", "codex", "muse")
+
+
 def _ceiling(position, runner):
-    """The reason a seat cannot have `repo` access, or None. Neither ceiling can
-    be lifted by a row: talos enforces both whatever it is told."""
+    """The reason a seat cannot have `repo` access, or None. No row can lift
+    these: talos enforces them whatever it is told."""
     harness = runner_harness(runner)
-    if harness != "claude":
-        return f"{harness} reviews without tools"
+    if harness == "epeius":
+        return "epeius reviews without tools"
+    if harness not in REPO_ACCESS_HARNESSES:
+        return (f"{harness} has no measured repository reader in talos "
+                "reviewer-facts/repo-access-evidence.json yet")
     if position == "lane_reviewer":
         return "lane pull requests are reviewed without tools (talos plan 0028)"
     if position == "style_reviewer":
@@ -1575,16 +2314,32 @@ def _ceiling(position, runner):
     return None
 
 
-def resolve_access(con, repo, position, ordinal=1):
+def resolve_access(con, repo, position, ordinal=1, resolved_runner=None):
     """(access, layer, reason, settable) for one reviewer seat. `access` is
     'repo' or 'change'; `reason` is set exactly when a ceiling or a missing
-    runner fixed the value, and `settable` (can `repo` be set) is then false."""
-    try:
-        name, _ = resolve(con, repo, position, ordinal)
-    except UnknownRunner as e:
-        return "change", "harness", str(e), False
-    if name is None:
-        return "change", "harness", "no runner at this seat", False
+    runner fixed the value, and `settable` (can `repo` be set) is then false.
+
+    `resolved_runner`, when given, is used as the seat's concrete runner
+    straight away — the caller already resolved it (plan 0264 D7: one
+    resolution per slot, since `resolve_auto` is not free and a second call
+    for the same Auto slot in the same request is wasted work, never a
+    correctness issue on a read)."""
+    if resolved_runner is not None:
+        name = resolved_runner
+    else:
+        try:
+            name, _ = resolve(con, repo, position, ordinal)
+        except UnknownRunner as e:
+            return "change", "harness", str(e), False
+        if name is None:
+            return "change", "harness", "no runner at this seat", False
+        parsed = parse_auto_value(name)
+        if parsed is not None:
+            res = resolve_auto(con, repo, position, ordinal, parsed[0],
+                               preferred=parsed[1], launch=False)
+            if res["runner"] is None:
+                return "change", "harness", "auto-hold: no member qualifies", False
+            name = res["runner"]
     runner = _load_orchestrator().RUNNERS[name]
     reason = _ceiling(position, runner)
     row = con.execute(
@@ -1597,7 +2352,7 @@ def resolve_access(con, repo, position, ordinal=1):
             "AND ordinal=? AND access!='inherit'", (position, ordinal)).fetchone()
         layer = "default"
     if row is None:
-        row, layer = ("repo" if runner_harness(runner) == "claude" else "change",), "harness"
+        row, layer = ("repo" if runner_harness(runner) in REPO_ACCESS_HARNESSES else "change",), "harness"
     if reason is not None:
         return "change", layer, reason, False
     return row[0], layer, None, True
@@ -1680,6 +2435,200 @@ def _conf_repos():
     loader.exec_module(mod)
     repos, _errs, _kept = mod.read_conf()
     return sorted(repos)
+
+
+def _raw_stored(con, repo, position, ordinal):
+    """The runner name the repo's own enabled row names, else the default's
+    — `resolve`'s own row-selection, without `resolve`'s closing
+    `validate_runner` call. A row the CURRENT policy denies is exactly the
+    seat `preview`/`reseat` need to see, and `resolve` refuses to hand one
+    back at all (plan 0247: the seat whose stored runner the policy now
+    denies is the one `reseat` exists to move)."""
+    row = con.execute(
+        "SELECT runner FROM repo_model WHERE repo=? AND position=? AND ordinal=? "
+        "AND disabled=0", (repo, position, ordinal)).fetchone()
+    if row is None:
+        row = con.execute(
+            "SELECT runner FROM repo_model WHERE repo='default' AND position=? "
+            "AND ordinal=? AND disabled=0", (position, ordinal)).fetchone()
+    return row[0] if row else None
+
+
+def _resolved_seats(con):
+    """[(repo, position, ordinal, stored_runner)] — every seat with a
+    stored runner, across `'default'` and every repository in
+    `config/repos.conf` (plan 0247 D3/D5), by `_raw_stored` rather than
+    `resolve` — see its docstring."""
+    out = []
+    for repo in ["default"] + _conf_repos():
+        for position in POSITIONS:
+            for ordinal in active_ordinals(con, repo, position):
+                stored = _raw_stored(con, repo, position, ordinal)
+                if stored is not None:
+                    out.append((repo, position, ordinal, stored))
+    return out
+
+
+def preview(con, candidate_path):
+    """{"rows": [{"repo", "position", "ordinal", "outcome", ...}]} — plan
+    0247 D3. One row per seat `resolve` would hand out whose offered set
+    (plan 0247 D2) differs between the shipped policy and `candidate_path`:
+    `narrowed` (the stored runner still offered; `dropped` lists what
+    is not), `widened` (`added` lists the gain), `moves` (the stored runner
+    is dropped but the candidate's own default-tier list still offers
+    something; `to` is its first member), or `blocked` (that list is
+    empty too, or this repo's own row at this ordinal is disabled, so
+    `reseat` could not write an effective override there even though the
+    list is not). `PolicyRefused` propagates when either file does not load —
+    both are loaded exactly once, up front (below), unconditionally, so a
+    zero-seat fleet still refuses a candidate that cannot load, rather than
+    that defect hiding behind an empty seat list."""
+    orch = _load_orchestrator()
+    registry = orch.RUNNERS
+    rows = []
+    global POLICY_PATH
+    pol_before = load_policy()
+    prior_policy_path = POLICY_PATH
+    POLICY_PATH = Path(candidate_path)
+    try:
+        pol_after = load_policy()
+    finally:
+        POLICY_PATH = prior_policy_path
+    startable_memo = {}
+    for repo, position, ordinal, stored in _resolved_seats(con):
+        before = _offered(position, ordinal, repo, registry, startable_memo,
+                          pol=pol_before)
+        before_names = {n for n, (ok, _r) in before.items() if ok}
+        after = _offered(position, ordinal, repo, registry, startable_memo,
+                         pol=pol_after)
+        after_names = {n for n, (ok, _r) in after.items() if ok}
+        if before_names == after_names:
+            continue
+        if is_auto_value(stored):
+            refusals = _auto_refusals(stored, position, repo, ordinal, pol_after)
+            if refusals is not None:
+                rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                            "outcome": "blocked", "reasons": refusals})
+            continue
+        dropped = sorted(before_names - after_names)
+        added = sorted(after_names - before_names)
+        if not dropped:
+            rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "widened", "added": added})
+            continue
+        if stored in after_names:
+            rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "narrowed", "dropped": dropped})
+            continue
+        own = _existing(con, repo, position, ordinal)
+        if own is not None and own[1]:
+            # Same reasoning as `reseat`'s own check: this repo's row at
+            # this ordinal is disabled, so `stored` reached us via the
+            # fallback to 'default' and a live move could never write an
+            # effective override here (see `reseat`'s docstring).
+            rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "blocked"})
+            continue
+        dtier = seat_default_tier(position, ordinal)
+        default_list = _default_list(after_names, dtier)
+        if default_list:
+            rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "moves", "to": default_list[0]})
+        else:
+            rows.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "blocked"})
+    return {"rows": rows}
+
+
+def reseat(con, actor="fleet-watch", source="policy", dry_run=False, promised=None):
+    """[{"repo", "position", "ordinal", "outcome", ...}] — plan 0247 D5.
+    Moves a seat only when the SHIPPED policy now denies its stored
+    runner, to the first member of its default-tier offered list; writes
+    nothing for a seat the policy still allows, whatever its tier (the
+    Boundaries: "reseat never widens", "no floor ... tier refusal
+    anywhere"). `outcome` is `moved`, `blocked` (the default list is empty,
+    or this repo's own row at this ordinal is disabled and so cannot carry
+    an effective override — either way left as it is), or `mismatch` (a
+    `promised` entry exists for this seat and names a different runner, or
+    none at all — left as it is).
+
+    Every seat's stored runner is read in one pass, BEFORE any write, so
+    moving one seat (e.g. the 'default' row) can never change what a later
+    seat in the same call reads as its OWN inherited stored runner.
+
+    `promised`, given, is `{(repo, position, ordinal): runner}` — read by
+    the caller from the digest-keyed record plan 0247 D4's comment left for
+    the shipped policy's own content (ADR-0033's "What is still not
+    permitted": a seat change the owner did not see announced is not one
+    this function makes)."""
+    orch = _load_orchestrator()
+    registry = orch.RUNNERS
+    seats = _resolved_seats(con)
+    out = []
+    startable_memo = {}
+    pol = load_policy()
+    for repo, position, ordinal, stored in seats:
+        offered = _offered(position, ordinal, repo, registry, startable_memo,
+                           pol=pol)
+        if is_auto_value(stored):
+            # Never replaced by a concrete runner (plan 0237 D4).
+            refusals = _auto_refusals(stored, position, repo, ordinal, pol)
+            if refusals is not None:
+                print(f"fleet-models: {repo} {position}#{ordinal}: {stored} has no "
+                      f"member this seat may run ({refusals})", file=sys.stderr)
+                out.append({"repo": repo, "position": position, "ordinal": ordinal,
+                            "outcome": "blocked", "reasons": refusals})
+            continue
+        # A `stored` name RUNNERS no longer carries at all is not this
+        # function's job either — `get`/`show` already surface it as an
+        # error, and it is not something the POLICY denied.
+        ok, reason = offered.get(
+            stored, (False, {"kind": "type", "text": f"{stored!r} is not a runner "
+                             "bin/orchestrator's RUNNERS carries"}))
+        if ok or reason["kind"] != "policy":
+            # Still allowed, or refused for a reason the POLICY did not
+            # cause (its tool was never startable here) — reseat moves a
+            # seat the shipped policy denies, never one this cycle's
+            # policy had no part in (D5: "whose stored runner the shipped
+            # policy now denies").
+            continue
+        own = _existing(con, repo, position, ordinal)
+        if own is not None and own[1]:
+            # This repo's OWN row at this ordinal is disabled — plan 0048's
+            # permanent soft-delete, never reused. `stored` reached us by
+            # the same disabled-row fallback to 'default' `_raw_stored`
+            # documents, but `set_runner` always preserves a row's disabled
+            # flag (plan 0048: "a runner change leaves disabled state
+            # untouched"), so writing the replacement HERE would stay
+            # invisible behind that flag forever — a silent no-op this
+            # function must not report as "moved" (review of eunomia#1716).
+            # There is no ordinal left to write an effective override at:
+            # a SINGLETON position never has a second one, and a fresh one
+            # for any other position would resolve as an EXTRA active seat
+            # beside this one, not a replacement for it.
+            out.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "blocked"})
+            continue
+        dtier = seat_default_tier(position, ordinal)
+        offered_names = {n for n, (ok, _r) in offered.items() if ok}
+        default_list = _default_list(offered_names, dtier)
+        if not default_list:
+            out.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "blocked"})
+            continue
+        new_runner = default_list[0]
+        if promised is not None and promised.get((repo, position, ordinal)) != new_runner:
+            out.append({"repo": repo, "position": position, "ordinal": ordinal,
+                        "outcome": "mismatch", "would_set": new_runner,
+                        "promised": promised.get((repo, position, ordinal))})
+            continue
+        out.append({"repo": repo, "position": position, "ordinal": ordinal,
+                    "outcome": "moved", "old_runner": stored,
+                    "new_runner": new_runner})
+        if not dry_run:
+            set_runner(con, repo, position, new_runner, ordinal=ordinal,
+                       actor=actor, source=source)
+    return out
 
 
 # ------------------------------------------------------------- reconstruction
@@ -1947,8 +2896,12 @@ def describe_access_reconstruction(report):
 # --------------------------------------------------------------------- CLI
 
 
+def _default_actor():
+    return f"cli:{os.environ.get('USER', 'unknown')}"
+
+
 def _actor(args):
-    return args.actor or f"cli:{os.environ.get('USER', 'unknown')}"
+    return args.actor or _default_actor()
 
 
 def cmd_list(con, args):
@@ -1965,6 +2918,10 @@ def cmd_list(con, args):
 
 
 def cmd_show(con, args):
+    """`get --resolve` additionally shows what each `auto-<tier>` slot
+    would resolve to right now, and why — using `resolve_auto`'s read mode,
+    which never writes, pages or launches anything (plan 0237 D1)."""
+    resolve_flag = getattr(args, "resolve", False)
     for position in POSITIONS:
         ords = active_ordinals(con, args.repo, position)
         if not ords:
@@ -1978,16 +2935,49 @@ def cmd_show(con, args):
                 continue
             tag = f"#{ordinal}" if position not in SINGLETON else ""
             print(f"{position:16} {tag:>3} {name}  [{layer}]")
+            if resolve_flag:
+                parsed = parse_auto_value(name)
+                if parsed is not None:
+                    tier, preferred = parsed
+                    res = resolve_auto(con, args.repo, position, ordinal, tier,
+                                       preferred=preferred, launch=False)
+                    if res["runner"] is not None:
+                        print(f"{'':16} {'':>3}   -> {res['runner']} "
+                             f"({res['model']}) next_reset={res['next_reset']}")
+                    else:
+                        print(f"{'':16} {'':>3}   -> held: {res['held']['reasons']}")
     return 0
 
 
 def cmd_reviewers(con, args):
     """One object per enabled ordinal, in order — what `dispatch-review.py`
-    reads (plan 0081 D3). Exit 3 when ordinal 1 does not resolve."""
-    out = []
+    reads (plan 0081 D3). Exit 3 when ordinal 1 does not resolve.
+
+    Plan 0237: an `auto-<tier>` slot carries an `"auto"` key holding the
+    stored value. A read (no `--launch`) resolves it but never writes,
+    pages or exits 75 — a slot that would hold prints `"runner": null`,
+    `"model": null` and a `"held"` object. `--launch` is the only call that
+    persists or clears the hold and pages; it exits 75 with `{"held":
+    [...]}` when anything holds."""
+    launch = getattr(args, "launch", False)
+    out, held = [], []
     try:
         for ordinal in active_ordinals(con, args.repo, args.position):
-            name, layer = resolve(con, args.repo, args.position, ordinal)
+            raw, layer = resolve(con, args.repo, args.position, ordinal)
+            parsed = parse_auto_value(raw)
+            if parsed is not None:
+                tier, preferred = parsed
+                res = resolve_auto(con, args.repo, args.position, ordinal, tier,
+                                   preferred=preferred, launch=launch)
+                if res["runner"] is None:
+                    held.append({"position": args.position, "ordinal": ordinal,
+                                **res["held"]})
+                    out.append({"ordinal": ordinal, "runner": None, "model": None,
+                               "auto": raw, "held": res["held"]})
+                    continue
+                name = res["runner"]
+            else:
+                name = raw
             r = _load_orchestrator().RUNNERS[name]
             # Consumer: operator/talos `dispatch-review.py` `resolve_reviewers`
             # (talos plan 0032 D1). The epeius keys are present, null where they
@@ -1998,7 +2988,9 @@ def cmd_reviewers(con, args):
                    # talos's contracts/eunomia-calls.json lists `access` as
                    # optional under talos plan 0038; talos ignores it until then.
                    "access": resolve_access(con, args.repo, args.position,
-                                            ordinal)[0]}
+                                            ordinal, resolved_runner=name)[0]}
+            if parsed is not None:
+                rec["auto"] = raw
             if rec["harness"] == "epeius":
                 hosted = bool(r.vendor_key)
                 rec.update({
@@ -2014,6 +3006,9 @@ def cmd_reviewers(con, args):
     except UnknownRunner as e:
         print(f"fleet-models: {e}", file=sys.stderr)
         return 1
+    if launch and held:
+        print(json.dumps({"held": held}, indent=2))
+        return 75
     if not out or out[0]["ordinal"] != 1:
         print(f"fleet-models: {args.repo} has no {args.position} at ordinal 1; "
               f"set the owner default: fleet-models set default {args.position} "
@@ -2133,6 +3128,106 @@ def cmd_policy_show(con, args):
     return 0
 
 
+def cmd_choices(con, args):
+    """Plan 0247 D2. Exits 0 for any known position — a corrupted stored
+    runner is reported as `stored_error`, never a crash, so the one phone
+    app reading this never has to handle a non-zero exit specially.
+
+    `PolicyRefused` is raised both for a malformed policy file and for a
+    catalog defect `tiers()` finds (`choices` reads it for the `default`
+    list) — the same exception either way, so the catalog is checked here
+    FIRST, on its own, exactly as `cmd_tiers` checks it: `PolicyRefused` from
+    this call is a catalog defect (exit 2); anything `choices()` itself
+    still raises, with the catalog already known good, is the policy file's
+    own (exit 1)."""
+    try:
+        tiers()
+    except PolicyRefused as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 2
+    try:
+        result = choices(con, args.repo, args.position, ordinal=args.ordinal,
+                         policy_path=args.policy)
+    except (UnknownRunner, ValueError) as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"{args.repo} {args.position}#{args.ordinal}  type={result['type']}  "
+          f"default_tier={result['default_tier']}  stored={result['stored']}")
+    for row in result["runners"]:
+        tag = "offered" if row["offered"] else f"refused ({row['reason']['kind']})"
+        print(f"  {row['runner']:28} {tag}")
+    print(f"default: {', '.join(result['default']) or '(none)'}")
+    return 0
+
+
+def cmd_policy_preview(con, args):
+    """Plan 0247 D3. Exit 4 with one or more `blocked` rows, 1 when either
+    file does not load."""
+    try:
+        result = preview(con, args.candidate)
+    except (PolicyRefused, OSError) as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for row in result["rows"]:
+            print(json.dumps(row))
+        if not result["rows"]:
+            print("no seat changes")
+    blocked = any(r["outcome"] == "blocked" for r in result["rows"])
+    return 4 if blocked else 0
+
+
+def _load_promised(path):
+    """`{(repo, position, ordinal): runner}` from a `preview()`-shaped JSON
+    file's `moves` rows — plan 0247 D4's digest-keyed comment record, handed
+    to `reseat` by `--promised-file` so a live move that was never announced
+    is never made (see `reseat`'s docstring).
+
+    Raises `ValueError`, not `KeyError`, for a `moves` row missing one of
+    the four keys it must carry — `cmd_policy_reseat` catches `ValueError`
+    into the documented exit 1; a bare `KeyError` would not be caught at
+    all and would surface as a traceback instead."""
+    data = json.loads(Path(path).read_text())
+    out = {}
+    for row in data.get("rows", ()):
+        if row.get("outcome") != "moves":
+            continue
+        missing = [k for k in ("repo", "position", "ordinal", "to") if k not in row]
+        if missing:
+            raise ValueError(f"{path}: a 'moves' row is missing {missing[0]!r}")
+        out[(row["repo"], row["position"], row["ordinal"])] = row["to"]
+    return out
+
+
+def cmd_policy_reseat(con, args):
+    """Plan 0247 D5. Exit 4 with one or more `blocked` or `mismatch` rows —
+    the caller's cue to page, once per seat (plan 0247 D5: 'paged once')."""
+    try:
+        promised = _load_promised(args.promised_file) if args.promised_file else None
+        result = reseat(con, actor=_actor(args), source=args.source,
+                        dry_run=args.dry_run, promised=promised)
+    except (UnknownRunner, ValueError, LedgerAppendFailed, PolicyRefused,
+            OSError) as e:
+        print(f"fleet-models: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        verb = "would " if args.dry_run else ""
+        for row in result:
+            print(f"{verb}{row['outcome']}: {row['repo']} {row['position']}"
+                  f"#{row['ordinal']} — {json.dumps(row)}")
+        if not result:
+            print("nothing to reseat")
+    held = any(r["outcome"] in ("blocked", "mismatch") for r in result)
+    return 4 if held else 0
+
+
 def cmd_tiers(con, args):
     try:
         result = tiers()
@@ -2144,7 +3239,10 @@ def cmd_tiers(con, args):
         return 0
     for tier in TIER_ORDER:
         for member in result["tiers"][tier]:
-            runners_txt = ", ".join(member["runners"]) or "no runners"
+            texts = [name if isinstance(name, str) else
+                     f"{name['runner']} (as {name['as']}; not in the catalog)"
+                     for name in member["runners"]]
+            runners_txt = ", ".join(texts) or "no runners"
             print(f"{tier}: {member['model']} ({runners_txt})")
     for u in result["unclassified"]:
         print(f"unclassified: {u['runner']} ({u['model']})")
@@ -2203,12 +3301,14 @@ def build_parser():
 
     p = sub.add_parser("get")
     p.add_argument("repo")
+    p.add_argument("--resolve", action="store_true")
     p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("reviewers")
     p.add_argument("repo")
     p.add_argument("position", choices=REVIEWER_POSITIONS)
     p.add_argument("--json", action="store_true", required=True)
+    p.add_argument("--launch", action="store_true")
     p.set_defaults(func=cmd_reviewers)
 
     p = sub.add_parser("set")
@@ -2268,6 +3368,25 @@ def build_parser():
     q = psub.add_parser("show")
     q.add_argument("--json", action="store_true", required=True)
     q.set_defaults(func=cmd_policy_show)
+    q = psub.add_parser("preview")
+    q.add_argument("--candidate", required=True)
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_policy_preview)
+    q = psub.add_parser("reseat")
+    q.add_argument("--dry-run", action="store_true")
+    q.add_argument("--promised-file")
+    q.add_argument("--json", action="store_true")
+    q.add_argument("--actor")
+    q.add_argument("--source", default="fleet-models")
+    q.set_defaults(func=cmd_policy_reseat)
+
+    p = sub.add_parser("choices")
+    p.add_argument("repo")
+    p.add_argument("position", choices=POSITIONS)
+    p.add_argument("--ordinal", type=int, default=1)
+    p.add_argument("--policy")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_choices)
 
     p = sub.add_parser("tiers")
     p.add_argument("--json", action="store_true")
@@ -2278,7 +3397,11 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.cmd in ("policy", "tiers"):  # read-only: never opens, or creates, the db
+    # `policy preview`/`reseat` read (and reseat writes) `repo_model`, via
+    # `con` — every other `policy` subcommand and `tiers` touch only the
+    # policy file and the catalog, never opening or creating the db.
+    if args.cmd == "tiers" or (args.cmd == "policy"
+            and args.policy_cmd not in ("preview", "reseat")):
         return args.func(None, args)
     con = connect()
     try:

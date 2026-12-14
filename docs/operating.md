@@ -220,3 +220,39 @@ Install (opshost, a host step after the merge):
     cp launchd/org.eunomia.fleet-drift.plist ~/Library/LaunchAgents/
     # set FLEET_NTFY_URL in the copy, then
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.eunomia.fleet-drift.plist
+
+## fleet-usage — every host measures its own jobs (plan 0269)
+
+Two parts, both installed by the owner as part of adding a host to the pool.
+What is measured, and what the numbers do not mean: `docs/fleet-usage.md`.
+
+The pull unit, on opshost only (it runs the pinned `bin/fleet-usage pull` once a
+minute):
+
+    mkdir -p ~/dev/.fleet/usage
+    cp launchd/org.eunomia.fleet-usage-pull.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.eunomia.fleet-usage-pull.plist
+
+The agent, on every host that takes fleet work, opshost included, run from opshost
+with the pin's file (`install` runs no `sudo` and asks for no password):
+
+    python3 ~/.local/share/pins/eunomia/bin/fleet-usage install opshost
+    python3 ~/.local/share/pins/eunomia/bin/fleet-usage install cihost
+    python3 ~/.local/share/pins/eunomia/bin/fleet-usage install buildhost
+    python3 ~/.local/share/pins/eunomia/bin/fleet-usage install gpuhost
+
+On macOS it writes `org.eunomia.fleet-usage-agent.plist` into
+`~/Library/LaunchAgents` and bootstraps it in the user's GUI domain. On Linux
+(gpuhost) it writes a `systemd --user` unit and starts it, and, because a user
+unit stops at logout unless lingering is on, it prints the one command the owner
+runs once on gpuhost:
+
+    sudo loginctl enable-linger operator
+
+After that nobody re-installs: when the pin moves, the pull sends the new agent
+over the same `ssh` and the agent re-executes itself. Reinstalling is only for a
+new host, or a changed unit template.
+
+Check: `tail ~/dev/.fleet/usage/pull-$(date -u +%Y%m%d).jsonl` shows one line per
+host per minute, each `ok` once its agent has run; `fleet-usage report --since 1d`
+ranks job types once the agents have run for a day.

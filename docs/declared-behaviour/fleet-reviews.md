@@ -17,6 +17,13 @@ can't reconstruct which pull request or repository a review was about.
   requests, so a partial run is never silently reported as complete).
 - argparse's own exit 2 on malformed CLI arguments.
 
+**Pricing.** `cost_for` applies a model's `long_context` tier only to one
+request's token counts. The `review` table holds whole-run totals, so the
+report prices every review at base rates (plan 0270; the 2026-09-02
+single-prompt-versus-multi-turn error) and adds a footer line counting the
+priced reviews whose total input passed their model's threshold, whose cost
+may therefore be understated.
+
 **Writes.**
 - Database: creates (if absent) a review table and migrates in any
   missing columns on an older one; rows are upserted keyed on the forge's
@@ -36,14 +43,24 @@ can't reconstruct which pull request or repository a review was about.
   0197), fresh on every `--report` call; a malformed file (missing
   `checked_on`/`source`, a negative price, or two rows for one model at
   the same `effective_from`) is caught and reported to stderr rather than
-  raised, and the report continues with every cost shown as `—`.
+  raised, and the report continues with every cost shown as `—`. Plan
+  0263: a model with no price row of its own is priced instead at the
+  rate of the Claude version it replaced, read from `bin/fleet-families
+  previous` and walked back up to five hops; the figure that comes out is
+  marked `~` everywhere it is shown, never silently presented as exact.
+  A model of another vendor, or a chain that never reaches a priced id
+  within five hops, still shows `—`.
 - Stdout: `--backfill` prints a one-line count summary; `--report` prints
   a fixed-width table (repository, pull-request number, review rounds,
   approval count, finding counts by severity, an API-equivalent cost, and
   review time span), a totals line naming how many of the underlying
   reviews that cost excludes, a second fixed-width table of the same
-  facts grouped by model, and a standing caveat about a field this table
-  cannot reliably report.
+  facts grouped by model, one `estimated: <model> priced as <predecessor>`
+  line per model priced this way, and a standing caveat about a field
+  this table cannot reliably report. Every cost figure that includes an
+  estimated one — the model's own, the pull request's, and the grand
+  total — carries a leading `~`; a report with no estimated cost carries
+  none.
 
 `UNDECIDED:` a second table for pricing data (`model_price`) is created by
 every run but nothing in this file ever reads or writes to it — plan 0197

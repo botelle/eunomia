@@ -224,7 +224,8 @@ def test_graph_on_main_emits_a_node_per_plan_every_edge_tagged():
     assert len(files) > 1, "no plans found — the glob is wrong, not the graph"
     assert len(data["nodes"]) == len(files)
     assert data["edges"]
-    assert all(e["form"] in ("plan", "path", "external") for e in data["edges"])
+    assert all(e["form"] in ("plan", "path", "external", "owner", "pin")
+               for e in data["edges"])
 
 
 # ----------------------------------------------------------- form and satisfied

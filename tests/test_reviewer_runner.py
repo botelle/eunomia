@@ -154,11 +154,19 @@ def test_a_reviewer_position_refuses_and_writes_nothing(fm, monkeypatch, positio
     assert con.execute("SELECT COUNT(*) FROM repo_model_change").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("runner", ["sub-codex", "sub-antigravity"])
+@pytest.mark.parametrize("runner", ["sub-antigravity"])
 def test_the_vendor_runners_are_accepted_at_tester(fm, runner):
     con = fm.connect()
     fm.set_runner(con, "operator/eunomia", "tester", runner, actor="cli:t")
     assert fm.resolve(con, "operator/eunomia", "tester") == (runner, "repo")
+
+
+def test_sub_codex_is_refused_at_tester(fm):
+    con = fm.connect()
+    with pytest.raises(fm.ReviewerRunnerRefused) as e:
+        fm.set_runner(con, "operator/eunomia", "tester", "sub-codex", actor="cli:t")
+    assert "sub-codex" in str(e.value)
+    assert "Codex is not eligible as a tester" in str(e.value)
 
 
 def test_unwired_is_refused_even_when_pinned(fm, monkeypatch):
@@ -187,7 +195,7 @@ def test_an_alias_or_missing_model_is_refused_at_every_position(fm, monkeypatch,
 
 
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-fable-5-1", "gpt-6-astra",
-                                   "gemini-4-argon-medium", "qwen3.6:35b-a3b-q8_0"])
+                                   "gemini-4-neon-medium", "qwen3.6:35b-a3b-q8_0"])
 def test_a_full_version_from_any_family_passes(fm, monkeypatch, model):
     Runner = fm._load_orchestrator().Runner
     _registry(fm, monkeypatch, _runner(Runner, "r", model))
@@ -289,6 +297,28 @@ def test_reviewers_prints_the_default_and_the_repo_ab_arm(fm, capsys):
         {"ordinal": 2, "runner": "sub-opus-5-5", "model": "claude-opus-5-5",
          "family": "claude", "layer": "repo", "harness": "claude",
          "access": "repo"}]
+
+
+def test_reviewers_prints_the_family_version_in_force_for_sub_fable(
+        fm, tmp_path, monkeypatch, capsys):
+    """Plan 0262: `sub-fable` follows the `fable` family, so once
+    `fleet-families` has a row for it, `reviewers --json` prints THAT id —
+    not the `claude-fable-5-1` seed — with no change to this command's
+    shape."""
+    monkeypatch.setenv("FLEET_DB", str(tmp_path / "fleet.db"))
+    fam = _load("fleet-families")
+    con = fam.connect_db(str(tmp_path / "fleet.db"))
+    fam._write_family(con, "fable", "claude-fable-5-2", "2.1.301",
+                      "/usr/bin/claude", None, None, "cli", 0.0)
+    con.commit()
+    con.close()
+    fm.main(["set", "default", "code_reviewer", "sub-fable"])
+    capsys.readouterr()
+    assert fm.main(["reviewers", "operator/eunomia", "code_reviewer", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows == [{"ordinal": 1, "runner": "sub-fable",
+                     "model": "claude-fable-5-2", "family": "fable",
+                     "layer": "default", "harness": "claude", "access": "repo"}]
 
 
 def test_reviewers_exits_3_without_ordinal_1_and_names_the_fix(fm, capsys):

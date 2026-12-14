@@ -1,0 +1,203 @@
+{
+ "steps": [
+  {
+   "id": "planning",
+   "label": "Planning session",
+   "boxes": [
+    "① Planning session"
+   ],
+   "lane": "plan",
+   "actor": "agent",
+   "strip": "always",
+   "stage": "submitted"
+  },
+  {
+   "id": "plan-review",
+   "label": "Plan review",
+   "boxes": [
+    "revbot reviews the plan PR"
+   ],
+   "lane": "plan",
+   "actor": "agent",
+   "strip": "always",
+   "stage": null
+  },
+  {
+   "id": "merge-plan",
+   "label": "Merge the plan",
+   "boxes": [
+    "③ Minos: merge the feature plan"
+   ],
+   "lane": "plan",
+   "actor": "human",
+   "strip": "always",
+   "stage": "approved"
+  },
+  {
+   "id": "ignition",
+   "label": "Ignition gate",
+   "boxes": [
+    "Ignition gate — fleet-watch"
+   ],
+   "lane": "plan",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": null
+  },
+  {
+   "id": "implementation-lane",
+   "label": "Implementation lane",
+   "boxes": [
+    "④ Implementation lane"
+   ],
+   "lane": "build",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": null
+  },
+  {
+   "id": "implementation-session",
+   "label": "Implementation session",
+   "boxes": [
+    "⑤ Implementation session"
+   ],
+   "lane": "build",
+   "actor": "agent",
+   "strip": "always",
+   "stage": "implementation"
+  },
+  {
+   "id": "ci",
+   "label": "CI",
+   "boxes": [
+    "CI on every push — Forgejo runner"
+   ],
+   "lane": "build",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": "ci"
+  },
+  {
+   "id": "review",
+   "label": "Review",
+   "boxes": [
+    "⑥ Review — bounded"
+   ],
+   "lane": "build",
+   "actor": "agent",
+   "strip": "always",
+   "stage": "review"
+  },
+  {
+   "id": "merge-code",
+   "label": "Merge the code",
+   "boxes": [
+    "Minos: you merge the code PR"
+   ],
+   "lane": "build",
+   "actor": "human",
+   "strip": "always",
+   "stage": "merged"
+  },
+  {
+   "id": "test-lane",
+   "label": "Test lane",
+   "boxes": [
+    "Every repo's test lane — no consent flag"
+   ],
+   "lane": "test",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": "test"
+  },
+  {
+   "id": "tester",
+   "label": "Tester",
+   "boxes": [
+    "Antigravity",
+    "Codex"
+   ],
+   "lane": "test",
+   "actor": "agent",
+   "strip": "always",
+   "stage": "test"
+  },
+  {
+   "id": "test-pull-request",
+   "label": "Test pull request",
+   "boxes": [
+    "Wrapper opens ONE test PR"
+   ],
+   "lane": "test",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": "test"
+  },
+  {
+   "id": "second-approval",
+   "label": "Second approval",
+   "boxes": [
+    "Minos: a second human approves"
+   ],
+   "lane": "test",
+   "actor": "human",
+   "strip": "always",
+   "stage": null
+  },
+  {
+   "id": "meeting",
+   "label": "Meeting",
+   "boxes": [
+    "They meet exactly once"
+   ],
+   "lane": "meet",
+   "actor": "mechanical",
+   "strip": "always",
+   "stage": null
+  },
+  {
+   "id": "mediator",
+   "label": "Mediator",
+   "boxes": [
+    "Mediator — adjudicates"
+   ],
+   "lane": "meet",
+   "actor": "agent",
+   "strip": "when-run",
+   "stage": null
+  },
+  {
+   "id": "follow-up",
+   "label": "Follow-up",
+   "boxes": [
+    "Follow-up plan PR (draft)"
+   ],
+   "lane": "meet",
+   "actor": "mechanical",
+   "strip": "when-run",
+   "stage": null
+  },
+  {
+   "id": "merge-plan-md",
+   "label": "Merge plan.md",
+   "boxes": [
+    "② Minos: merge plan.md"
+   ],
+   "lane": "plan",
+   "actor": "human",
+   "strip": "never",
+   "stage": null
+  },
+  {
+   "id": "failure-handle",
+   "label": "Failure handle",
+   "boxes": [
+    "mopsus — a failure gets a handle"
+   ],
+   "lane": "plan",
+   "actor": "mechanical",
+   "strip": "never",
+   "stage": null
+  }
+ ]
+}

@@ -25,6 +25,7 @@ NS = "{http://www.w3.org/2000/svg}"
 TOL = 1.5    # px off-axis before a segment counts as slanted
 VTOL = 1.0   # px past a container's bottom edge before (4) complains
 DESC = 0.22  # of font-size: how far a descender drops below the baseline
+PTOL = 1.0   # px a step may differ from its run's pitch and still be the same run
 
 # containers, not obstacles: a band or panel is drawn around content on purpose
 CONTAINER_CLASSES = ("bg", "lane", "band", "panel", "zone")
@@ -201,28 +202,62 @@ def vertical_overflow(labels, frames):
         container (the next panel down the page). Re-home it, report nothing.
       * no column and no frame -> a free-floating label. Nothing owns it.
 
-    KNOWN LIMIT, stated rather than discovered later: a label that overflows one
-    container and lands inside an unrelated one below is owned by where it
-    landed, so it is not reported. It is a text-in-the-wrong-box defect, which
-    this geometry cannot separate from a label legitimately drawn there.
+    SPILLOVER. A run that overflows keeps going at its own pitch, and when the
+    next box down starts close enough it lands INSIDE that box — the measured
+    case of plan 0289, where four of six extra lines fell into the panel below
+    and only the two in open space were reported. "Moved on to a new container"
+    and "spilled into the next one" differ in two ways this geometry can see:
+
+      * the run has already left its container (the previous label in the
+        column overflowed): everything after it at the run's pitch is the same
+        overflow, wherever it lands;
+      * the step from the previous label equals the run's established pitch and
+        the new frame's top edge lies between the two baselines: the text did
+        not start a new block, it walked across an edge.
+
+    A column that genuinely moves to the next panel steps by far more than its
+    line pitch (a heading, padding, the gap between panels), so it re-homes.
     """
-    problems, column = [], {}
-    for t in sorted(labels, key=lambda t: (t.ty, t.tx)):
-        key = (round(t.tx), t.cls)
-        home = innermost(frames, t.tx, t.ty)
-        owner = column.get(key)
-        if owner is not None and home is not None and not encloses(home, owner):
-            owner = home            # a different container, not open space
-        if owner is None:
-            owner = home
-        if owner is None:
-            continue
-        column[key] = owner
+    problems, column, spill = [], {}, {}
+
+    def report(t, owner):
         depth = t.ty + t.size * DESC - (owner[1] + owner[3])
         if depth > VTOL:
             problems.append(("text overflows the bottom of its container",
                              f"{t.s[:44]!r} ~{depth:.0f}px below "
                              f"({owner[0]:.0f},{owner[1]:.0f}) {owner[2]:.0f}x{owner[3]:.0f}"))
+        return depth > VTOL
+
+    for t in sorted(labels, key=lambda t: (t.ty, t.tx)):
+        key = (round(t.tx), t.cls)
+        run = spill.get(key)
+        if run is not None:
+            owner, expect, pitch = run
+            if abs(t.ty - expect) <= PTOL:      # the run, still walking
+                report(t, owner)
+                spill[key] = (owner, t.ty + pitch, pitch)
+                continue
+            if t.ty > expect + PTOL:            # the run ended above this label
+                del spill[key]
+        home = innermost(frames, t.tx, t.ty)
+        owner, prev_ty, pitch = column.get(key, (None, None, None))
+        step = None if prev_ty is None else t.ty - prev_ty
+        if owner is not None and home is not None and home != owner and not encloses(home, owner):
+            walked = (pitch is not None and abs(step - pitch) <= PTOL
+                      and prev_ty < home[1] <= t.ty)
+            if walked:                          # crossed an edge mid-run
+                report(t, owner)
+                spill[key] = (owner, t.ty + pitch, pitch)
+                continue
+            owner, step = home, None            # a new container starts its own run
+        if owner is None:
+            owner = home
+        if owner is None:
+            continue
+        pitch = step if step is not None else pitch
+        column[key] = (owner, t.ty, pitch)
+        if report(t, owner) and pitch is not None:
+            spill[key] = (owner, t.ty + pitch, pitch)
     return problems
 
 

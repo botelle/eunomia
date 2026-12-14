@@ -25,10 +25,11 @@ checked. It refuses — and says which check failed — unless:
      unreadable ledger refuses too — this verb starts a write nobody watches,
      so it fails CLOSED;
   4. `main` is not already an ancestor of the head (nothing to rebase), the
-     rebase does not conflict, and the rebase delta is not plans-only (ci.yml's
-     `paths-ignore` would skip the `CI / tests` suite and leave the new head with
-     NO such status, which is worse than the red it replaces; `Plans / lint`
-     still runs), and is not empty.
+     rebase does not conflict, and the rebase delta is not ci-ignored (every
+     path under `plans/` or `docs/adr/`, which ci.yml's `on.push.paths-ignore`
+     skips: the `CI / tests` suite would not run and the new head would have NO
+     such status, which is worse than the red it replaces; `Plans / lint` still
+     runs for `plans/`), and is not empty.
 
 `--sweep` is the comment gesture: for each pull request in a `dispatch`
 repository of config/repos.conf,
@@ -92,6 +93,9 @@ ROLES = lib.agent_roles()
 # A whole line reading `rebase`, optionally in backticks — fleet-watch's
 # _RESPAWN_RE shape, so Minos's `_via minos (...)_` signature does not stop the
 # match and "please rebase it" does not trigger it.
+# The prefixes ci.yml's `on.push.paths-ignore` skips (as `<prefix>**`). A test
+# pins this tuple to that list, so widening the CI filter means widening check 4.
+CI_IGNORED_PREFIXES = ("plans/", "docs/adr/")
 _REBASE_RE = re.compile(r"(?im)^\s*`?rebase`?\s*$")
 _RELAND_RE = re.compile(r"(?im)^\s*`?reland`?\s*$")
 _REPLY_RE = re.compile(r"(?m)^rebase: (\d+)\s*$")
@@ -245,13 +249,19 @@ def _gate(forge, repo, pr):
 
 
 def _gate_reland(forge, repo, pr):
-    """`reland`'s checks: 1 and 3 as `rebase` has them, and check 2 inverted —
-    the pull request must BE approved; an unapproved one is `rebase`'s case."""
+    """`reland`'s checks: 1 as `rebase` has it, and check 2 inverted — the pull
+    request must BE approved; an unapproved one is `rebase`'s case.
+
+    No check 3 (plan 0281): that check guards ADR-0005's hazard, rewriting a
+    branch under a live worktree. `reland` never writes the head branch: it
+    replays the SHA read here in a temporary clone and pushes a new
+    `-relanded-<n>` branch. An approved branch is frozen, so the steward writes
+    nothing to it either. An approved PR almost always has a live orchestrator,
+    so applying check 3 refused the case `reland` exists for."""
     body = _check_pull(forge, repo, pr)
     if _approver(forge, repo, pr) is None:
         raise Refusal("check 2 (not approved): no undismissed approval, so this "
                       "pull request is not frozen — use `rebase`, not `reland`")
-    _check_sessions(repo, body["head"]["ref"], body.get("body"))
     return body
 
 
@@ -336,13 +346,14 @@ def rebase_pull(forge, repo, pr, dry_run=False):
             raise Refusal("check 4 (empty): the rebase leaves the tree "
                           "unchanged, so a push would only change the commit "
                           "id and CI would skip it; nothing was pushed")
-        if all(p.startswith("plans/") for p in delta):
-            raise Refusal("check 4 (plans-only): a rebase cannot re-run CI "
-                          "here, because `main` has moved only in `plans/`. "
+        if all(p.startswith(CI_IGNORED_PREFIXES) for p in delta):
+            touched = ", ".join(f"`{q}`" for q in CI_IGNORED_PREFIXES
+                                if any(p.startswith(q) for p in delta))
+            raise Refusal("check 4 (ci-ignored): a rebase cannot re-run CI "
+                          f"here, because `main` has moved only in {touched}. "
                           "The push would be judged by that delta, CI's path "
                           "filter would skip the `CI / tests` suite, and the new "
-                          "head would carry no such status (only `Plans / lint` "
-                          "runs)")
+                          "head would carry no such status")
 
         if dry_run:
             return Outcome("would", f"would push {old[:12]} -> {new[:12]}",

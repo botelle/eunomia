@@ -248,15 +248,36 @@ def sha12(text):
 
 
 # --------------------------------------------------------------- exceptions
-def exc_id(check, repo, key):
+def _id_tail(repo, key):
     owner, _, name = repo.partition("/")
     safe = lambda s: re.sub(r"[^A-Za-z0-9._-]", "_", s)  # noqa: E731
-    return f"{check}-{safe(owner)}--{safe(name)}-{key}"
+    return f"{safe(owner)}--{safe(name)}-{key}"
 
 
-def exc(check, klass, repo, key, detail, merge_sha=None):
-    return {"id": exc_id(check, repo, key), "check": check, "class": klass,
-            "repo": repo, "detail": detail, "merge_sha": merge_sha}
+def exc_id(check, klass, repo, key):
+    """`<check>-<class>-<owner>--<repo>-<key>` (plan 0278 D8). The class is in
+    the id so an unrecorded direct push that is also the rewritten tip is two
+    exceptions, not one."""
+    return f"{check}-{klass}-{_id_tail(repo, key)}"
+
+
+def legacy_exc_id(check, repo, legacy_key):
+    """The id before plan 0278, `<check>-<owner>--<repo>-<key>`. Disposition
+    files in the evidence repository are named this way and stay readable."""
+    return f"{check}-{_id_tail(repo, legacy_key)}"
+
+
+def exc(check, klass, repo, key, detail, merge_sha=None, legacy_key=None,
+        legacy_tip=None):
+    """`legacy_tip` marks a lasting condition whose old id followed the moving
+    tip: a legacy file keyed to the tip at the time, which is no longer the tip,
+    still disposes it when that commit is in the tip's history."""
+    e = {"id": exc_id(check, klass, repo, key), "check": check, "class": klass,
+         "repo": repo, "detail": detail, "merge_sha": merge_sha,
+         "legacy_id": legacy_exc_id(check, repo, legacy_key or key)}
+    if legacy_tip:
+        e["legacy_tip"] = legacy_tip
+    return e
 
 
 # ------------------------------------------------------------------- ledger
@@ -368,9 +389,14 @@ def judge(rec, acct, events, clone):
     reviewer_accts = (acct["reviewer"], acct["second_reviewer"])
     plan = rec.get("plan")
 
+    files = rec.get("files") or []
     if by_agent:                                                       # A2
         if not plan:
-            out.append(("A2", "rule", "agent merge carries no plan"))
+            # A `tests` PR carries no `Plan:` by construction (`Tests-for:`
+            # instead), so it is recognised by its files, the way A6 does —
+            # never by a body line, which whoever opens the PR writes.
+            if not (files and all(f.startswith(LANE_PREFIX) for f in files)):
+                out.append(("A2", "rule", "agent merge carries no plan"))
         else:
             if plan.get("status_at_merge") != "ready":
                 out.append(("A2", "rule",
@@ -480,13 +506,26 @@ def walk_repo(forge, repo, start, acct, events, ev):
     tip = sync(clone, remote_for(repo), default)
     summary["default_branch"], summary["tip"] = default, tip
     if start is None:
-        excs.append(exc("A1", "rule", repo, tip[:12], "no start SHA; supply --from "
-                        f"{repo}=<sha>"))
+        e = exc("A1", "rule", repo, "nostart", "no start SHA; supply --from "
+                f"{repo}=<sha>", legacy_tip=tip)
+        # An old-form file keyed to the CURRENT tip is as ambiguous as one keyed
+        # to an earlier tip: the tip may be an unrecorded commit with a per-commit
+        # disposition of that sha. So the old id never disposes this exception
+        # (`apply_dispositions` names such a file; a new-form file disposes it).
+        e["legacy_id"] = None
+        excs.append(e)
         return excs, summary
     if git(clone, "cat-file", "-e", f"{start}^{{commit}}").returncode != 0 \
             or git(clone, "merge-base", "--is-ancestor", start, tip).returncode != 0:
-        excs.append(exc("A1", "history-rewritten", repo, tip[:12],
-                        f"{start[:12]} is no longer an ancestor of {default} ({tip[:12]})"))
+        e = exc("A1", "history-rewritten", repo, f"{start[:12]}..{tip[:12]}",
+                f"{start[:12]} is no longer an ancestor of {default} ({tip[:12]})",
+                legacy_tip=tip)
+        # The old id was keyed to the tip alone, the shape of a per-commit
+        # disposition of that tip (an unrecorded direct push). The file cannot say
+        # which the owner accepted, so the old id never disposes a rewrite
+        # (`apply_dispositions` names such a file; a new-form file disposes it).
+        e["legacy_id"] = None
+        excs.append(e)
         return excs, summary
     pin(clone, tip)
     commits = git_out(clone, "rev-list", "--first-parent", "--reverse",
@@ -537,16 +576,42 @@ def protection_snapshot(forge, repo, default):
     return {"repo": repo, "branch": default, "rule": chosen}
 
 
+_SNAPSHOT_NAME = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{12}\.json")
+
+
+def last_snapshot(ev, spool, repo):
+    """The text of the last protection snapshot, or None. The last is the
+    greatest `<YYYYMMDDTHHMMSSZ>-<sha12>.json` under `protection/<repo>/` across
+    the evidence checkout and the spool; failing that, the legacy single file
+    `protection/<repo>.json`, which counts as the oldest snapshot."""
+    named = {}
+    for root in (Path(ev), Path(spool)):
+        d = root / "protection" / repo
+        if d.is_dir():
+            for p in d.iterdir():
+                if _SNAPSHOT_NAME.fullmatch(p.name) and p.is_file():
+                    named.setdefault(p.name, p)
+    if named:
+        return named[max(named)].read_text()
+    legacy = Path("protection") / f"{repo}.json"
+    found = next((p for p in (Path(ev) / legacy, Path(spool) / legacy) if p.is_file()), None)
+    return found.read_text() if found else None
+
+
 def check_protection(forge, repo, default, ev, spool):
-    """A7's snapshot half. Writes the snapshot to the spool when it is the first
-    or has changed since the last one; a change is a `control-change`."""
+    """A7's snapshot half. Writes a new snapshot to the spool when it is the
+    first or has changed since the last one; a change is a `control-change`.
+
+    Each snapshot has its own name: `fleet-record publish` never overwrites a
+    published path (ADR-0020), so a fixed per-repository path made every change
+    after the first a rejected publish, a page, and an unmoved baseline."""
     snap = protection_snapshot(forge, repo, default)
     text = json.dumps(snap, indent=2, sort_keys=True) + "\n"
-    rel = Path("protection") / f"{repo}.json"
-    last = next((p for p in (Path(ev) / rel, Path(spool) / rel) if p.is_file()), None)
-    if last is not None and last.read_text() == text:
+    last = last_snapshot(ev, spool, repo)
+    if last == text:
         return []
-    dest = Path(spool) / rel
+    stamp = _now().strftime("%Y%m%dT%H%M%SZ")
+    dest = Path(spool) / "protection" / repo / f"{stamp}-{sha12(text)}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
     if last is None:
@@ -555,14 +620,26 @@ def check_protection(forge, repo, default, ev, spool):
                 f"the {default} protection rule changed since the last snapshot")]
 
 
+def _event_key(raw):
+    """The ledger event's own id; the sha12 of its line when it carries none."""
+    try:
+        ev_id = json.loads(raw).get("id")
+    except (ValueError, AttributeError):
+        ev_id = None
+    if isinstance(ev_id, (str, int)) and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", str(ev_id)):
+        return str(ev_id)
+    return sha12(raw)
+
+
 def check_ledger(events, since):
     out = []
     for ts, raw, scope, new in events:
         if since is not None and ts <= since:
             continue
         repo = scope if "/" in scope else f"fleet/{scope}"
-        out.append(exc("A7", "control-change", repo, sha12(raw),
-                       f"autonomy set to {new!r} at {ts:%Y-%m-%dT%H:%M:%SZ}"))
+        out.append(exc("A7", "control-change", repo, _event_key(raw),
+                       f"autonomy set to {new!r} at {ts:%Y-%m-%dT%H:%M:%SZ}",
+                       legacy_key=sha12(raw)))
     return out
 
 
@@ -574,8 +651,10 @@ def check_evidence(ev, since):
     if since:
         if git(d, "cat-file", "-e", f"{since}^{{commit}}").returncode != 0 \
                 or git(d, "merge-base", "--is-ancestor", since, head).returncode != 0:
-            return [exc("A8", "history-rewritten", EVIDENCE_REPO, head[:12],
-                        f"{since[:12]} is no longer an ancestor of the evidence history")]
+            e = exc("A8", "history-rewritten", EVIDENCE_REPO, f"{since[:12]}..{head[:12]}",
+                    f"{since[:12]} is no longer an ancestor of the evidence history")
+            e["legacy_id"] = None        # as the A1 rewrite: the old id is ambiguous
+            return [e]
         rng = f"{since}..{head}"
     log_out = git_out(d, "log", "-m", "--no-renames", "--name-status",
                       "--format=commit %H", rng, "--", "records/")
@@ -594,6 +673,89 @@ def check_evidence(ev, since):
 
 def disposed(ev, e):
     return (Path(ev) / "dispositions" / f"{e['id']}.md").is_file()
+
+
+def _former_lasting_ids(ev, repo):
+    """The ids earlier reports recorded for `repo`'s A1 "no start SHA" and
+    history-rewritten exceptions. Before plan 0278 those ids were keyed to the
+    tip of the day and carried no class, so such a name is shaped exactly like a
+    per-commit disposition of that commit: a file with one of these names was
+    written for a lasting condition, and must not dispose a per-commit exception
+    for the same sha."""
+    out = set()
+    for path in report_files(ev, spool_dir()).values():
+        try:
+            rep = json.loads(path.read_text())
+            for e in rep.get("exceptions") or []:
+                if (e.get("check") == "A1" and e.get("repo") == repo
+                        and e.get("class") in ("rule", "history-rewritten")):
+                    out.add(e.get("id"))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def apply_dispositions(ev, excs):
+    """Set each exception's `status`. A file named with the new id disposes that
+    exception. A file named with the old id (plan 0278 D8) disposes the one
+    exception of the new form sharing its check and key; when two share them, the
+    collision this fixes, it disposes neither and the report names the file."""
+    by_legacy = {}
+    for e in excs:
+        by_legacy.setdefault(e.get("legacy_id"), []).append(e)
+    for e in excs:
+        e["status"] = "disposed" if disposed(ev, e) else "open"
+    former = {}
+
+    def former_ids(repo):
+        if repo not in former:
+            former[repo] = _former_lasting_ids(ev, repo)
+        return former[repo]
+
+    for e in excs:
+        tip = e.get("legacy_tip")
+        if e["status"] != "open" or not tip:
+            continue
+        # The old id of a lasting condition ("no start SHA") was keyed to the tip
+        # of the day, so a file written then names a tip that has since moved on.
+        # An old-form A1 id carries no class, so the file cannot say which
+        # condition the owner accepted. It disposes nothing here, and is named
+        # only when it is one an earlier report recorded for such a condition, or
+        # is keyed to the current tip (which may be a commit's own per-commit
+        # disposition); a new-form file (this exception's id) disposes it.
+        prefix = legacy_exc_id(e["check"], e["repo"], "")
+        try:
+            names = sorted(p.name for p in (Path(ev) / "dispositions").iterdir())
+        except OSError:
+            names = []
+        for name in names:
+            m = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{12})\.md", name)
+            if m and (m.group(1) == tip[:12] or name[:-3] in former_ids(e["repo"])):
+                e["detail"] += (f" [old-form file {name} is ambiguous (it may dispose a "
+                                f"single commit): it disposes nothing; dispose this with "
+                                f"{e['id']}.md]")
+                break
+    for legacy, group in by_legacy.items():
+        if not legacy or not (Path(ev) / "dispositions" / f"{legacy}.md").is_file():
+            continue
+        if len(group) == 1:
+            e = group[0]
+            if (e["class"] == "unrecorded" and e["check"] == "A1"
+                    and legacy in former_ids(e["repo"])):
+                # The file was written for a "no start SHA" or rewrite exception
+                # that named this commit as the tip: it is not this commit's.
+                if e["status"] == "open":
+                    e["detail"] += (f" [disposition file {legacy}.md is ambiguous: an earlier "
+                                    f"report recorded it for a lasting condition keyed to "
+                                    f"this tip, so it disposes nothing; dispose this with "
+                                    f"{e['id']}.md]")
+            else:
+                e["status"] = "disposed"
+        else:
+            for e in group:
+                if e["status"] == "open":
+                    e["detail"] += (f" [disposition file {legacy}.md is ambiguous: it matches "
+                                    f"{len(group)} exceptions, so it disposes none]")
 
 
 def parse_from(items):
@@ -658,8 +820,7 @@ def run_period(forge, froms, base_report, ev_sha):
         else:
             merged[e["id"]] = e
     excs = list(merged.values())
-    for e in excs:
-        e["status"] = "disposed" if disposed(ev, e) else "open"
+    apply_dispositions(ev, excs)
     late = {}
     for repo in summaries:
         recs, _ = load_records(ev, repo)
@@ -699,7 +860,25 @@ def cmd_check(args):
     for e in excs:
         log(f"{e['status'].upper()} {e['class']} {e['check']} {e['id']}: {e['detail']}")
     seen = load_state()
-    new = [e for e in open_ if e["id"] not in seen]
+    # An exception already paged under its pre-0278 id is not new: the id format
+    # changed (plan 0278 D8), the exception did not. Its new id is recorded below
+    # so the old one can go, and nothing is paged a second time on upgrade.
+    # The pre-0278 id of an `unrecorded` commit is `<check>-<repo>-<sha12>`, which
+    # is also what "no start SHA" and a rewrite were keyed to (the tip's sha12). A
+    # seen old id cannot say which was paged, so migrating it could swallow the
+    # first page of a commit that was only ever paged as "no start SHA". Those
+    # classes are paged once more rather than never.
+    migrated = [e for e in open_ if e["id"] not in seen
+                and e["class"] not in ("unrecorded", "history-rewritten")
+                and e.get("legacy_id") in seen]
+    new = [e for e in open_ if e["id"] not in seen and e not in migrated]
+    if migrated:
+        try:
+            state_path().parent.mkdir(parents=True, exist_ok=True)
+            state_path().write_text(json.dumps(sorted(seen | {e["id"] for e in migrated})))
+            seen = seen | {e["id"] for e in migrated}
+        except OSError:
+            pass
     if new and not args.no_page:
         by = {}
         for e in new:

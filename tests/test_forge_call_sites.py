@@ -35,9 +35,10 @@ BIN = Path(__file__).resolve().parent.parent / "bin"
 # `fleetjob.py` because plan 0053 loads it the same way, for dispatch.
 # `fleet-config` joined in plan 0068: fleet-watch loads it the same way, to
 # resolve `dispatch_cap` every cycle (the `_config_loader` comment in
-# bin/fleet-watch).
+# bin/fleet-watch). `reviewslots.py` joined in plan 0320: fleet-config loads it
+# for the pool names its `review_slots` validator checks.
 COMPANIONS = ("fleet-watch", "fleetlib.py", "fleetforge.py", "fleetjob.py",
-             "fleet-config")
+             "fleet-config", "reviewslots.py")
 
 
 def _load_from(directory, name="fleet_watch_under_test"):

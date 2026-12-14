@@ -22,7 +22,7 @@ entry, and one is refused.
 | `evidence_dir` | repo-relative directory, `docs/screenshots` when absent |
 | `screenshot.platform` | `ios-simulator` (the only value) |
 | `screenshot.command` | repo-relative path of the command the producer runs |
-| `screenshot.runtime` | a literal runtime identifier, e.g. `com.apple.CoreSimulator.SimRuntime.iOS-26-5` |
+| `screenshot.runtime` | a literal runtime identifier, e.g. `com.apple.CoreSimulator.SimRuntime.iOS-27-2` (the fleet standard since 2026-12-07; never `iOS-27-0`, which names two builds) |
 | `screenshot.device` | the device name |
 | `screenshot.scale` | integer 1 to 3, the device's pixels per point |
 | `screenshot.themes`, `screenshot.appearances` | non-empty lists of names matching `[a-z0-9][a-z0-9-]*` |

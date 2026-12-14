@@ -82,14 +82,25 @@ watch = _load("fleet_watch_for_merge", BIN / "fleet-watch")
 # Read-only: `parse_main_tests_contexts` (plan 0227 D1) — the one parser for
 # `main_tests_contexts`, never re-written here (plan 0233 boundary).
 fleetconfig = _load("fleet_config_for_merge", BIN / "fleet-config")
-# Read-only: `critical_globs` (check 4b/t3b, plan 0201) and `PolicyRefused`.
-models = _load("fleet_models_for_merge", BIN / "fleet-models")
-# Read-only: `match`, the glob matcher `critical_globs`'s globs are judged with.
-style = _load("fleet_style_for_merge", BIN / "fleet-style")
+# `bin/fleet-models` (`critical_globs`, check 4b/t3b, plan 0201) and
+# `bin/fleet-style` (`match`, the glob matcher those globs are judged with) are
+# NOT loaded here: `_critical_hit` loads them inside its guarded read (plan
+# 0301), so a file that will not load holds the PRs that need check 4b and
+# nothing else.
 
 UNIT = "org.eunomia.fleet-merge"
 DEPS_CONTEXT = "eunomia/deps"
 MEETING_CONTEXT = "eunomia/meeting"
+# D1 (plan 0229): Forgejo's two default work-in-progress title prefixes,
+# dropped once a lane's every other check holds. Case-insensitive, any
+# following spaces.
+_WIP_RE = re.compile(r"^(?:\[WIP\]|WIP:)\s*", re.I)
+_RETRY_DELAYS = (2, 8)
+# D2 (plan 0229): the lane-closed-for-never-landing issue's own marker,
+# written and looked up by the agent_merger account — never
+# fleet-triage's `Lane-defects-for:` (0176), which that program rebuilds
+# from scratch on every run and trusts only the author role.
+LANE_CLOSED_ISSUE_MARKER = "Lane-closed-for: "
 # The one class plan 0176 acts on to close a lane it never ran its own code
 # against; see `_discharge_reason` and ADR-0006 §8's amendment (plan 0231).
 GAP_CLASS = "test-harness-gap"
@@ -186,8 +197,10 @@ def _marker(key):
     return _markers_dir() / f"{safe}.pending"
 
 
-def _page_once(key, title, body):
-    """One page per episode: an O_EXCL marker, removed again if delivery fails."""
+def _page_once(key, title, body, send=None):
+    """One page per episode: an O_EXCL marker, removed again if delivery fails.
+    `send(title, body) -> bool` replaces `watch.notify` for a page that must
+    not depend on `bin/orchestrator` loading (plan 0301)."""
     marker = _marker(key)
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -197,7 +210,8 @@ def _page_once(key, title, body):
         return False
     except OSError:
         pass
-    if watch.notify(title, body, label=UNIT) is False:
+    sent = watch.notify(title, body, label=UNIT) if send is None else send(title, body)
+    if sent is False:
         try:
             marker.unlink()
         except OSError:
@@ -411,6 +425,142 @@ def _names(f):
     return [n for n in (f.get("filename"), f.get("previous_filename")) if n]
 
 
+_CRITICAL_READ = "critical-read"
+_ALARM_TITLE = "fleet-merge hold: critical-path read failed"
+_ALARM_TIMEOUT = 120
+_reader_cache = {}
+_alarm_failed_this_pass = False
+_UNREADABLE_4B = "check 4b could not be read"
+
+
+def __getattr__(name):
+    """`models` / `style` stay reachable as module attributes (the tests reach
+    `merge.models.POLICY_PATH`), loaded on first use, never at import."""
+    if name in ("models", "style"):
+        return _critical_readers()[name == "style"]
+    raise AttributeError(name)
+
+
+def _safe_diag(e):
+    """The exception class name and, for a `SyntaxError`, its file (relative to
+    the repository) and line, read from the attributes. Never the message: a
+    load error can quote the source line and a `PolicyRefused` quotes policy
+    values (plan 0301 D2)."""
+    out = type(e).__name__
+    if isinstance(e, SyntaxError):
+        fn, ln = e.filename, e.lineno
+        if isinstance(fn, str) and fn:
+            try:
+                fn = Path(fn).resolve().relative_to(ROOT).as_posix()
+            except (ValueError, OSError):
+                fn = Path(fn).name
+            out += f" at {fn}"
+            if isinstance(ln, int):
+                out += f":{ln}"
+    return out
+
+
+def _critical_readers():
+    """`(models, style)`, each loaded once per process; a failed load is a
+    failed read, remembered so a pass does not re-exec a broken file per PR."""
+    if "err" in _reader_cache:
+        raise _reader_cache["err"]
+    if "mods" not in _reader_cache:
+        try:
+            _reader_cache["mods"] = (
+                _load("fleet_models_for_merge", BIN / "fleet-models"),
+                _load("fleet_style_for_merge", BIN / "fleet-style"))
+        except Exception as e:                           # noqa: BLE001
+            _reader_cache["err"] = e
+            raise
+    return _reader_cache["mods"]
+
+
+def _run_alarm(title, body):
+    """Run `bin/fleet-alarm` as a child: `(delivered, status)`. The status is
+    the program's own one-line outcome (it never prints the token or the body),
+    or the failure to run it, by class name."""
+    try:
+        r = subprocess.run([sys.executable, str(BIN / "fleet-alarm")],
+                           input=f"{title}\n{body}", capture_output=True,
+                           text=True, timeout=_ALARM_TIMEOUT)
+    except Exception as e:                               # noqa: BLE001
+        return False, f"could not run bin/fleet-alarm ({type(e).__name__})"
+    line = next((l.strip() for l in r.stdout.splitlines() if l.strip()), "")
+    return r.returncode == 0, (line[:200] or f"bin/fleet-alarm exited {r.returncode}")
+
+
+def _send_alarm(title, body):
+    delivered, status = _run_alarm(title, body)
+    if not delivered:
+        _log(f"page not sent: {status}")
+    return delivered
+
+
+def _probe_critical_read(repo):
+    """True when the critical-path read works for `repo`. Silent: it neither
+    logs nor pages, so a pass where no PR reaches check 4b still learns that
+    the read is back and ends the episode (plan 0301 D3)."""
+    try:
+        models, style = _critical_readers()
+        models.critical_globs(repo)
+    except Exception:                                    # noqa: BLE001
+        return False
+    return True
+
+
+def _page_critical_read(diag):
+    """D3: one hold page per episode, sent by `bin/fleet-alarm` as a child
+    process — never through `watch.notify`, which sends through
+    `bin/orchestrator`, one of the files that may be what failed to load. A
+    delivery that failed is not retried within the same pass (every PR would
+    otherwise re-run the program); the next pass tries again."""
+    global _alarm_failed_this_pass
+    if _alarm_failed_this_pass:
+        return
+    marker = _marker(_CRITICAL_READ)
+    for attempt in (0, 1):
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            break
+        except FileExistsError:
+            # A marker is only a promise once the send has succeeded. One
+            # still empty after the alarm's own timeout was left by a process
+            # that died before sending: take it over, or its silence would
+            # hide every later hold page.
+            try:
+                abandoned = (marker.stat().st_size == 0
+                             and time.time() - marker.stat().st_mtime > _ALARM_TIMEOUT + 60)
+                if attempt or not abandoned:
+                    return
+                marker.unlink()
+            except OSError:
+                return
+        except OSError:
+            break
+    body = (f"The critical-path read failed ({diag}). Every src and tests merge "
+            "in every autonomous repository is held until it works. A PR "
+            "repairing bin/fleet-models, bin/fleet-style or the policy files "
+            "gets the usual owner-ready page; a PR repairing bin/orchestrator "
+            "is held with the rest and needs the owner's own merge.")
+    delivered, status = _run_alarm(_ALARM_TITLE, body)
+    if not delivered:
+        _alarm_failed_this_pass = True
+        _log(f"hold page not sent: {status}")
+    try:
+        if delivered:
+            marker.write_text("sent\n")
+        else:
+            marker.unlink()
+    except OSError:
+        pass
+    try:
+        watch._record_page(_ALARM_TITLE, body, delivered, status, UNIT)
+    except Exception as e:                               # noqa: BLE001
+        _log(f"could not record the hold page ({type(e).__name__})")
+
+
 def _critical_hit(repo, files):
     """None, or (group, name) for the first changed file (either name of a
     rename) that a `critical: true` repository group in the model policy
@@ -420,15 +570,23 @@ def _critical_hit(repo, files):
     `Undecidable`, never "no critical paths" — a merge gate that fails open
     on a read error gates nothing on the day it matters."""
     try:
+        models, style = _critical_readers()
         globs = models.critical_globs(repo)
-    except models.PolicyRefused as e:
-        raise Undecidable(f"cannot read the model policy: {e}")
-    for f in files:
-        for n in _names(f):
-            for _group, glob in globs:
-                if style.match(glob, n):
-                    return _group, n
-    return None
+        hit = None
+        for f in files:
+            for n in _names(f):
+                for _group, glob in globs:
+                    if hit is None and style.match(glob, n):
+                        hit = (_group, n)
+    except Exception as e:                               # noqa: BLE001
+        diag = _safe_diag(e)
+        _log(f"cannot read the critical paths for {repo}: {diag}")
+        _page_critical_read(diag)
+        u = Undecidable(f"cannot read the model policy: {diag}")
+        u.diag = diag
+        raise u
+    _clear(_CRITICAL_READ)
+    return hit
 
 
 def _frontmatter_flip_only(base, head):
@@ -895,7 +1053,16 @@ def decide_src(forge, repo, pr, head, roles, main_rec, main_why):
                 break
         if owner_refusal:
             break
-    hit = _critical_hit(repo, files)
+    try:
+        hit = _critical_hit(repo, files)
+    except Undecidable as e:
+        if owner_refusal is None:
+            raise
+        # The owner's merge whatever 4b would decide (plan 0301 D1): go on to
+        # the later checks, and say why 4b could not be read.
+        hit = None
+        owner_refusal = (owner_refusal[0], f"{owner_refusal[1]} ({_UNREADABLE_4B}: "
+                         f"{getattr(e, 'diag', 'unreadable')})")
     if hit is not None:
         group, n = hit
         raise Refuse("4b critical paths", f"{n} is in critical group {group}")
@@ -912,10 +1079,21 @@ def decide_src(forge, repo, pr, head, roles, main_rec, main_why):
     return plan_id, discharged
 
 
-def decide_tests(forge, repo, pr, head, roles, main_rec, main_why):
+def decide_tests(forge, repo, pr, head, roles, main_rec, main_why,
+                 check_mergeable=True, check_main_state=True):
     """The `tests` PR's list (plan 0108 D1b, plan 0228 D4). Returns
     `(plan_id, 0)`, matching `decide_src`'s shape — check 9 (and its
-    discharge) is a `src` PR's own check, never run here."""
+    discharge) is a `src` PR's own check, never run here.
+
+    `check_mergeable=False` and `check_main_state=False` (plan 0229 D1,
+    round-3 finding) let `_handle` hold checks 10 and 11 back until after it
+    has dropped a `WIP:`/`[WIP]` title prefix: that prefix is the one human
+    step left in landing a lane unattended, and it must be dropped only once
+    every OTHER check already holds. Forgejo reports a WIP-titled PR as not
+    mergeable, so check 10 has to be re-read fresh after the PATCH exactly as
+    check 11 already is — checking it here, against the stale pre-PATCH
+    `pr`, would refuse every WIP-titled lane before `_drop_wip_prefix` ever
+    ran."""
     num = pr["number"]
     if (pr.get("base") or {}).get("ref") != "main":
         raise Refuse("t1 base", "base is not main")
@@ -924,29 +1102,22 @@ def decide_tests(forge, repo, pr, head, roles, main_rec, main_why):
         raise Refuse("t2 marker", why)
     if _PLAN_LINE.search(pr.get("body") or ""):
         raise Refuse("t2 marker", "carries both Tests-for and Plan")
-    if _plan_status_on_main(forge, repo, plan_id) not in ("ready", "done"):
-        raise Refuse("t2 marker", f"plan {plan_id} is not ready or done on main")
-    files = _changed_files(forge, repo, num)
-    if not files:
-        raise Refuse("t3 files", "no changed files")
-    for f in files:
-        if f.get("previous_filename") or not (f.get("filename") or "").startswith(LANE_PREFIX):
-            raise Refuse("t3 files", f"{f.get('filename')} is not a plain change under {LANE_PREFIX}")
-    hit = _critical_hit(repo, files)
-    if hit is not None:
-        group, n = hit
-        raise Refuse("t3b critical paths", f"{n} is in critical group {group}")
-    who = ((pr.get("user") or {}).get("login") or "").lower()
-    if who not in roles["author"].logins or who in (
-            roles["reviewer"].logins | roles["second_reviewer"].logins
-            | roles["agent_merger"].logins):
-        raise Refuse("t4 author", f"author {who or 'unknown'} is not the lane wrapper's account")
+    # Plan 0229 D1: ADR-0019 §4 only asks that the lane name "a plan on
+    # main" — any status but `abandoned` still gets its regression tests
+    # landed, including a plan parked `draft` after its own implementation
+    # already merged (#1475, plan 0191).
+    status = _plan_status_on_main(forge, repo, plan_id)
+    if status is None or status == "abandoned":
+        raise Refuse("t2 marker", f"plan {plan_id} is {status or 'absent'} on main")
+    _tests_pr_file_shape(forge, repo, pr, roles)
     _check_reviews(forge, repo, num, head, roles)
     statuses = _statuses(forge, repo, head)
     _check_meeting(statuses, roles)
     _check_ci(forge, repo, statuses)
-    _check_mergeable(pr)
-    _check_main_state(forge, repo, main_rec, main_why)
+    if check_mergeable:
+        _check_mergeable(pr)
+    if check_main_state:
+        _check_main_state(forge, repo, main_rec, main_why)
     return plan_id, 0
 
 
@@ -969,10 +1140,546 @@ def _page_owner_ready(repo, slug, num, head, r, keep):
     url = f"{FORGEJO_URL}/{repo}/pulls/{num}"
     body = (f"{repo}#{num} (plan {r.plan_id}) at {head[:12]}: {r.why}. "
             f"Every other check holds.\n{url}")
-    _page_once(key, "Ready for your merge", body)
+    # A repair PR whose check 4b could not be read is announced by the same
+    # separate program as the hold page: the read may have failed because
+    # `bin/orchestrator` will not load, and `watch.notify` sends through it.
+    send = _send_alarm if _UNREADABLE_4B in r.why else None
+    _page_once(key, "Ready for your merge", body, send=send)
 
 
-def _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why):
+def _report_refuse(repo, num, head, slug, r, keep, main_why):
+    """The logging and D3 paging common to a `Refuse` wherever it is caught
+    (the ordinary checks, and checks 10/11 run again after the WIP-prefix
+    drop)."""
+    if _first_report(slug, num, head, r.check, r.kind):
+        _log(f"{repo}#{num} {head[:12]} not merged at check {r.check}: {r.why}")
+    if r.kind == "not-usable":
+        # D3: a PR is actually held by the unusable record — page once
+        # per repository per episode, not merely because the record is
+        # unusable (`once()` no longer pages on the per-repository read
+        # alone).
+        keep.add(_marker(f"{slug}--mainstate").name)
+        _page_once(f"{slug}--mainstate", "fleet-merge cannot decide",
+                   f"{repo}: main's test state is not readable ({main_why})")
+
+
+def _retryable_status(status):
+    return status == 0 or status is None or (isinstance(status, int) and 500 <= status <= 599)
+
+
+def _retry_write(call):
+    """Up to 3 attempts, 2s then 8s apart, on a transport failure (`0`/`None`)
+    or a 5xx only (plan 0176 D2a, restated here rather than imported: that
+    program starts model sessions and this merger imports nothing that does
+    — ADR-0019 §4, plan 0108 §3, the same reasoning `MAIN_HEALTH_MAX_AGE_SECS`
+    above restates rather than imports)."""
+    status, body = None, None
+    for attempt in range(3):
+        status, body = call()
+        if not _retryable_status(status):
+            return status, body
+        if attempt < 2:
+            time.sleep(_RETRY_DELAYS[attempt])
+    return status, body
+
+
+def _has_marker_line(body, marker):
+    """Whole-line match only (plan 0176's own `_has_marker_line`, restated:
+    see the comment on `_retry_write`), so a shorter plan id never matches
+    inside a longer one that merely shares its prefix."""
+    return marker in (body or "").replace("\r\n", "\n").split("\n")
+
+
+def _comment_bodies_or_none(forge, repo, num):
+    """Every comment body on `num`'s thread, or `None` when it could not be
+    read — never read as "no comment" by a caller about to write (0176
+    D2a's own hazard).
+
+    ONE request, no paging (plan 0229 round-2 finding 8; `fleet-watch`
+    `_comments_since`'s own precedent, r10 H1): Forgejo's per-issue
+    comments handler takes no `page`, so every call returns the whole
+    thread regardless, and a paging loop that waits for an empty page never
+    sees one on a thread that has any comment at all — it re-adds the same
+    comments up to `PAGE_CAP` and then reads the thread as unreadable."""
+    st, body = forge.list_issue_comments(repo, num)
+    if st != 200 or not isinstance(body, list):
+        return None
+    return [c.get("body") or "" for c in body]
+
+
+def _post_comment_once(forge, repo, num, body, marker):
+    """(ok, comment-or-None). A POST is not idempotent, so the thread is
+    checked for `marker` before every attempt, including the first (0176
+    D2a's own hazard — restated, see `_retry_write`)."""
+    status = None
+    for attempt in range(3):
+        bodies = _comment_bodies_or_none(forge, repo, num)
+        if bodies is not None:
+            if any(marker in b for b in bodies):
+                return True, None
+            status, comment = forge.create_issue_comment(repo, num, body)
+            if status in (200, 201):
+                return True, comment
+        else:
+            status = None
+        if not _retryable_status(status):
+            return False, None
+        if attempt < 2:
+            time.sleep(_RETRY_DELAYS[attempt])
+    return False, None
+
+
+def _lane_unlanded_marker(plan_id, head):
+    return f"<!-- eunomia:lane-closed-unlanded plan={plan_id} head={head} -->"
+
+
+def _lane_unlanded_confirmed_marker(plan_id, head):
+    return f"<!-- eunomia:lane-closed-unlanded-confirmed plan={plan_id} head={head} -->"
+
+
+def _lane_closed_confirmed_marker_0176(plan_id, head):
+    # plan 0176 D2's own marker: read here as the reopen guard's second
+    # source, never written by this program (D2 Boundaries).
+    return f"<!-- eunomia:lane-closed-confirmed plan={plan_id} head={head} -->"
+
+
+def _withholding_reviewers(reviews, head, roles):
+    """The reviews (one per withholding account, its own latest at `head`)
+    that `bin/orchestrator`'s `approval_stands` would call withholding —
+    restated here rather than imported, because that module starts model
+    sessions and this merger imports nothing that does (ADR-0019 §4, plan
+    0108 §3; see `_retry_write`'s comment for the same reasoning). An
+    account withholds when its latest APPROVED-or-REQUEST_CHANGES review at
+    `head` is REQUEST_CHANGES, or it has a non-empty COMMENT review there and
+    no APPROVED one."""
+    by_account = {}
+    for r in reviews:
+        if r.get("commit_id") != head or r.get("stale") or r.get("dismissed"):
+            continue
+        who = ((r.get("user") or {}).get("login") or "").lower()
+        by_account.setdefault(who, []).append(r)
+    for revs in by_account.values():
+        revs.sort(key=lambda r: r.get("id") if isinstance(r.get("id"), int) else -1)
+    out = []
+    accounts = {roles["reviewer"].account.lower(), roles["second_reviewer"].account.lower()}
+    for acct in accounts:
+        revs = by_account.get(acct, [])
+        decisive = [r for r in revs if (r.get("state") or "").upper() in ("APPROVED", "REQUEST_CHANGES")]
+        approved_latest = bool(decisive) and (decisive[-1].get("state") or "").upper() == "APPROVED"
+        has_approved = any((r.get("state") or "").upper() == "APPROVED" for r in revs)
+        comments = [r for r in revs if (r.get("state") or "").upper() == "COMMENT"
+                   and (r.get("body") or "").strip()]
+        if decisive and not approved_latest:
+            out.append(decisive[-1])
+        elif not has_approved and comments:
+            out.append(comments[-1])
+    return out
+
+
+def _lane_issue_line_key(num, head):
+    return f"<!-- lane={num} head={head} -->"
+
+
+def _review_url(repo, num, review):
+    return review.get("html_url") or f"{FORGEJO_URL}/{repo}/pulls/{num}"
+
+
+def _lane_issue_line(repo, num, runner, head, withholders):
+    who = ", ".join(sorted({((r.get("user") or {}).get("login") or "?") for r in withholders}))
+    urls = "; ".join(_review_url(repo, num, r) for r in withholders)
+    return (f"- {repo}#{num} ({runner}) at `{head[:12]}` — withheld by {who}: {urls} "
+            f"{_lane_issue_line_key(num, head)}")
+
+
+def _upsert_issue_line(body, key, line):
+    """D2: the issue's body is edited by upserting the ONE line carrying
+    `key`, never rebuilt — a repeated pass can neither duplicate a line nor
+    erase one."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    out, replaced = [], False
+    for ln in lines:
+        if key in ln:
+            out.append(line)
+            replaced = True
+        else:
+            out.append(ln)
+    if not replaced:
+        while out and out[-1] == "":
+            out.pop()
+        out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
+def _render_lane_closed_issue_body(plan_id):
+    return "\n".join([LANE_CLOSED_ISSUE_MARKER + plan_id, "",
+                      f"Lane test pull requests for plan {plan_id} that were withheld by "
+                      "review, after the plan's implementation already merged, and were "
+                      "closed because they could never land. Reopening one is the owner's "
+                      "call.", ""])
+
+
+def _find_lane_closed_issue(forge, repo, plan_id, merger_login):
+    """(issue or None). A read, never retried here: a failed page raises
+    `Undecidable`, paged by the caller (`once()`) like any other unreadable
+    prerequisite, and tried again next pass."""
+    def verb(page, limit):
+        return forge._request("GET", f"/repos/{repo}/issues",
+                              query={"state": "all", "type": "issues", "page": page, "limit": limit})
+    items = _pages(verb, "lane-closed issues")
+    marker = LANE_CLOSED_ISSUE_MARKER + plan_id
+    matches = [it for it in items
+               if ((it.get("user") or {}).get("login") or "").lower() == merger_login
+               and _has_marker_line(it.get("body"), marker)]
+    if not matches:
+        return None
+    matches.sort(key=lambda it: it.get("number") if isinstance(it.get("number"), int) else 0)
+    return matches[0]
+
+
+def _create_lane_closed_issue(forge, repo, plan_id, merger_login, body_text):
+    """The create side of D2's issue, alone: not idempotent on the wire, so
+    every retry (never the first attempt) repeats the lookup first, the same
+    `fleet-triage` `_create_defect_issue` precedent (restated, not
+    imported — see `_retry_write`)."""
+    status, obj = None, None
+    for attempt in range(3):
+        if attempt > 0:
+            found = _find_lane_closed_issue(forge, repo, plan_id, merger_login)
+            if found is not None:
+                return found.get("number")
+        status, obj = forge._request(
+            "POST", f"/repos/{repo}/issues",
+            body={"title": f"lane tests for {plan_id} were closed without landing",
+                  "body": body_text})
+        number = obj.get("number") if isinstance(obj, dict) else None
+        if status in (200, 201) and isinstance(number, int):
+            return number
+        if not _retryable_status(status):
+            return None
+        if attempt < 2:
+            time.sleep(_RETRY_DELAYS[attempt])
+    return None
+
+
+def _ensure_lane_closed_issue_line(forge, repo, plan_id, merger_login, num, runner, head, withholders):
+    """D2(a): the lane's own line upserted onto the shared
+    `Lane-closed-for: <plan>` issue, creating it if needed. Returns the
+    issue number, or `None` when the write failed after retries (the caller
+    pages and leaves the lane open for the next pass)."""
+    found = _find_lane_closed_issue(forge, repo, plan_id, merger_login)
+    key = _lane_issue_line_key(num, head)
+    line = _lane_issue_line(repo, num, runner, head, withholders)
+    if found is None:
+        body = _upsert_issue_line(_render_lane_closed_issue_body(plan_id), key, line)
+        return _create_lane_closed_issue(forge, repo, plan_id, merger_login, body)
+    number = found.get("number")
+    body = _upsert_issue_line(found.get("body") or "", key, line)
+    status, _ = _retry_write(lambda: forge._request(
+        "PATCH", f"/repos/{repo}/issues/{number}", body={"body": body}))
+    return number if status in (200, 201) else None
+
+
+def _render_unlandable_comment(kind, repo, num, plan_id, head, issue_number, withholders, marker):
+    lines = [marker, ""]
+    if kind == "abandoned":
+        lines.append(f"Closing: plan {plan_id} is abandoned on `main`, so this lane test pull "
+                     "request can never land (ADR-0019 §4).")
+    else:
+        who = ", ".join(sorted({((r.get("user") or {}).get("login") or "?") for r in withholders}))
+        urls = "; ".join(_review_url(repo, num, r) for r in withholders)
+        lines.append(f"Closing: {who} withholds this lane at `{head[:12]}`, and plan "
+                     f"{plan_id}'s implementation has already merged, so it can never land "
+                     f"(ADR-0019 §4). {urls}")
+        if issue_number is not None:
+            lines.append(f"\nFiled on {repo}#{issue_number}.")
+    lines += ["", "Reopen this pull request to bring it back; it will not be closed again "
+              "at this head."]
+    return "\n".join(lines)
+
+
+def _page_unlandable_write(repo, slug, num, head, keep, step):
+    key = f"{slug}--{num}-unlanded-{step}-{head[:12]}"
+    keep.add(_marker(key).name)
+    _page_once(key, "fleet-merge could not close an unlandable lane",
+              f"{repo}#{num} at {head[:12]}: the {step} step failed; the next pass tries again.")
+
+
+# ------------------------------------------- D2's own local retry records
+def _pending_confirm_dir():
+    return lib.fleet_dir() / "merge-pending-confirm"
+
+
+def _pending_confirm_path(slug, num):
+    return _pending_confirm_dir() / f"{slug}--{num}"
+
+
+def _read_pending_confirm(slug, num):
+    """(plan_id, head) for a D2 close whose confirm comment is still owed,
+    or None (plan 0229 round-2 finding 1). `once()` lists only OPEN pull
+    requests, so a pull request this close just closed drops out of that
+    list for good: nothing would ever retry a failed confirm write, and
+    nothing would stop a later human reopen from being closed again, since
+    the reopen guard above only trusts a marker this exact write never
+    managed to post. This local record is what both `_retry_pending_confirms`
+    and `_maybe_close_unlandable`'s own reopen guard read instead."""
+    try:
+        lines = _pending_confirm_path(slug, num).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if len(lines) < 2 or not lines[1]:
+        return None
+    return lines[0], lines[1]
+
+
+def _save_pending_confirm(slug, num, plan_id, head):
+    p = _pending_confirm_path(slug, num)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{plan_id}\n{head}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_pending_confirm(slug, num):
+    try:
+        _pending_confirm_path(slug, num).unlink()
+    except OSError:
+        pass
+
+
+def _retry_pending_confirms(forge, repo, slug, keep):
+    """The confirm step retried for every lane D2 already closed in an
+    earlier pass whose confirm write failed (plan 0229 round-2 finding 1):
+    `once()` lists only OPEN pull requests, so a closed lane never reaches
+    `_handle` again on its own, and nothing else would retry it. Posting
+    the confirmed marker is owed regardless of the pull request's current
+    state — even a later reopen, the same as 0176 D2a's own marker in
+    `bin/fleet-triage` `_run_disposition_steps` — so this reads only the
+    comment thread, never `get_pull`."""
+    try:
+        paths = sorted(_pending_confirm_dir().glob(f"{slug}--*"))
+    except OSError:
+        return
+    for p in paths:
+        try:
+            num = int(p.name[len(slug) + 2:])
+        except ValueError:
+            continue
+        pending = _read_pending_confirm(slug, num)
+        if pending is None:
+            continue
+        plan_id, head = pending
+        marker = _lane_unlanded_confirmed_marker(plan_id, head)
+        bodies = _comment_bodies_or_none(forge, repo, num)
+        if bodies is None:
+            continue   # unreadable; try again next pass
+        if any(marker in b for b in bodies):
+            _clear_pending_confirm(slug, num)
+            continue
+        ok, _ = _post_comment_once(
+            forge, repo, num, marker + "\n\nConfirmed: the close above completed.", marker)
+        if ok:
+            _clear_pending_confirm(slug, num)
+        else:
+            _page_unlandable_write(repo, slug, num, head, keep, "confirm")
+
+
+def _impl_merged_marker(slug, plan_id):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", plan_id).strip("-")[:120] or "plan"
+    return lib.fleet_dir() / "merge-impl-merged" / f"{slug}--{safe}"
+
+
+def _impl_already_merged(slug, plan_id):
+    return _impl_merged_marker(slug, plan_id).exists()
+
+
+def _mark_impl_merged(slug, plan_id):
+    p = _impl_merged_marker(slug, plan_id)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    except OSError:
+        pass
+
+
+def _tests_pr_file_shape(forge, repo, pr, roles):
+    """t3 (files are plain changes under `tests/lane/`), t3b (critical
+    paths) and t4 (author is the lane wrapper's account) — shared by
+    `decide_tests` and D2's own pre-check in `_handle` (plan 0229 round-2
+    finding 3), so D2 can never act on a pull request that merely carries a
+    `Tests-for:` line in its body without this shape: one touching a
+    critical path, or authored by someone else entirely (the owner, a
+    reviewer, or an unrelated account), must refuse here exactly as
+    `decide_tests` would, never be closed by D2."""
+    num = pr["number"]
+    files = _changed_files(forge, repo, num)
+    if not files:
+        raise Refuse("t3 files", "no changed files")
+    for f in files:
+        if f.get("previous_filename") or not (f.get("filename") or "").startswith(LANE_PREFIX):
+            raise Refuse("t3 files", f"{f.get('filename')} is not a plain change under {LANE_PREFIX}")
+    hit = _critical_hit(repo, files)
+    if hit is not None:
+        group, n = hit
+        raise Refuse("t3b critical paths", f"{n} is in critical group {group}")
+    who = ((pr.get("user") or {}).get("login") or "").lower()
+    if who not in roles["author"].logins or who in (
+            roles["reviewer"].logins | roles["second_reviewer"].logins
+            | roles["agent_merger"].logins):
+        raise Refuse("t4 author", f"author {who or 'unknown'} is not the lane wrapper's account")
+
+
+def _maybe_close_unlandable(forge, repo, slug, pr, num, head, plan_id, roles, token, keep,
+                            impl_cache):
+    """D2: close a `tests` pull request that can never land — its plan is
+    `abandoned` on `main` (b), or a reviewer withholds at this head and the
+    plan's implementation has already merged (a) — instead of running
+    `decide_tests` on it at all. The caller has already checked t1 (base is
+    main) and `_tests_pr_file_shape` (t3/t3b/t4) before ever calling this
+    (plan 0229 round-2 finding 3): it never runs on a pull request that
+    merely carries a `Tests-for:` line without the shape of a lane. Returns
+    True when this pull request was fully handled here this pass (closed,
+    left alone by the reopen guard, a write failed and paged, or only the
+    confirm write was still owed from an earlier pass): the caller then does
+    nothing else with it. False means neither applies, and the caller runs
+    `decide_tests` as usual."""
+    pending = _read_pending_confirm(slug, num)
+    if pending is not None and pending[1] == head:
+        # Already closed at this exact head, in this pass or an earlier
+        # one; only the confirm write is owed, retried by
+        # `_retry_pending_confirms` regardless of this pull request's
+        # current state — never re-attempt the close itself (round-2
+        # finding 1: that would re-close a lane a person has since
+        # reopened, since the reopen guard below only trusts a marker this
+        # exact write never managed to post).
+        return True
+    merger_login = roles["agent_merger"].account.lower()
+    kind, withholders = None, []
+    status = _plan_status_on_main(forge, repo, plan_id)
+    if status == "abandoned":
+        kind = "abandoned"
+    else:
+        reviews = _pages(forge.list_reviews, "reviews", repo, num)
+        withholders = _withholding_reviewers(reviews, head, roles)
+        if withholders:
+            # Cached once true, forever (`_impl_already_merged`), and once
+            # per plan within THIS pass regardless (`impl_cache`): without
+            # it, every withheld lane of a plan with several, on every
+            # pass until the implementation merges, re-walks the whole PR
+            # issues index through `newest_closed_marked_pr` (plan 0229
+            # round-2 finding 7). A merge is one-way, so "merged" is safe
+            # to trust forever; "not yet merged" is re-checked every pass,
+            # since that is the one fact this program is waiting on.
+            impl_merged = impl_cache.get(plan_id)
+            if impl_merged is None:
+                if _impl_already_merged(slug, plan_id):
+                    impl_merged = True
+                else:
+                    impl = watch.newest_closed_marked_pr(repo, plan_id, token)
+                    if impl == "unreadable":
+                        raise Undecidable("cannot read the implementation PR")
+                    impl_merged = bool(impl is not None and impl.get("merged"))
+                    if impl_merged:
+                        _mark_impl_merged(slug, plan_id)
+                impl_cache[plan_id] = impl_merged
+            if impl_merged:
+                kind = "withheld"
+    if kind is None:
+        return False
+    unlanded_marker = _lane_unlanded_marker(plan_id, head)
+    confirmed_marker = _lane_unlanded_confirmed_marker(plan_id, head)
+    other_confirmed = _lane_closed_confirmed_marker_0176(plan_id, head)
+    bodies = _comment_bodies_or_none(forge, repo, num)
+    if bodies is None:
+        raise Undecidable("cannot read the PR's thread")
+    if any(confirmed_marker in b or other_confirmed in b for b in bodies):
+        return True   # a person reopened it at this exact head: leave it alone
+    runner = (pr.get("user") or {}).get("login") or ""
+    issue_number = None
+    if kind == "withheld":
+        issue_number = _ensure_lane_closed_issue_line(forge, repo, plan_id, merger_login,
+                                                       num, runner, head, withholders)
+        if issue_number is None:
+            _page_unlandable_write(repo, slug, num, head, keep, "issue")
+            return True
+    if not any(unlanded_marker in b for b in bodies):
+        body = _render_unlandable_comment(kind, repo, num, plan_id, head, issue_number,
+                                          withholders, unlanded_marker)
+        ok, _ = _post_comment_once(forge, repo, num, body, unlanded_marker)
+        if not ok:
+            _page_unlandable_write(repo, slug, num, head, keep, "comment")
+            return True
+    st, pull = forge.get_pull(repo, num)
+    if st != 200 or not isinstance(pull, dict):
+        # Never fall through to the confirm write below on an unreadable
+        # pre-close read (round-2 finding 2): that would post "Confirmed:
+        # the close above completed" — and, worse, leave the reopen guard
+        # trusting it forever — for a close that was never even attempted.
+        raise Undecidable("cannot read the PR before closing it")
+    if (pull.get("state") or "").lower() != "closed":
+        st, _ = _retry_write(lambda: forge._request(
+            "PATCH", f"/repos/{repo}/pulls/{num}", body={"state": "closed"}))
+        if st not in (200, 201):
+            _page_unlandable_write(repo, slug, num, head, keep, "close")
+            return True
+        _log(f"{repo}#{num} {head[:12]} closed (D2 {kind}, can never land)")
+    ok, _ = _post_comment_once(
+        forge, repo, num, confirmed_marker + "\n\nConfirmed: the close above completed.",
+        confirmed_marker)
+    if ok:
+        _clear_pending_confirm(slug, num)
+    else:
+        _save_pending_confirm(slug, num, plan_id, head)
+        _page_unlandable_write(repo, slug, num, head, keep, "confirm")
+    return True
+
+
+def _drop_wip_prefix(forge, repo, slug, num, pr, head):
+    """D1: strip a leading `WIP:`/`[WIP]` title prefix once every other
+    check holds, right before checks 10 (mergeable) and 11 (main state) —
+    Forgejo reports a WIP-titled PR as not mergeable, so check 10 must be
+    held back exactly as check 11 is (round-3 finding). `fleetforge` has no
+    title verb, so the PATCH goes straight through its transport, the
+    `fleet-rebase` `_close_relanded` / plan 0176 D2 close precedent. Returns
+    `(pr, aborted, dropped)`: `aborted` True means the merge must not
+    proceed this pass — the PATCH failed, the re-read failed, the head
+    moved, or the title still reads as WIP — and the next pass decides
+    afresh (with no PATCH needed once the prefix is already gone).
+
+    Each failure is logged once per (PR, head, reason) through
+    `_first_report`, never on every pass (plan 0229 round-2 finding 6): the
+    PATCH is attempted again next pass regardless, so a log line that never
+    stops repeating would say nothing a human did not already know."""
+    title = pr.get("title") or ""
+    m = _WIP_RE.match(title)
+    if not m:
+        return pr, False, False
+    status, _ = forge._request("PATCH", f"/repos/{repo}/pulls/{num}",
+                               body={"title": title[m.end():]})
+    if status not in (200, 201):
+        if _first_report(slug, num, head, "wip-prefix-patch"):
+            _log(f"{repo}#{num} {head[:12]} WIP-prefix PATCH refused by the forge (HTTP {status})")
+        return pr, True, False
+    st, fresh = forge.get_pull(repo, num)
+    if st != 200 or not isinstance(fresh, dict):
+        if _first_report(slug, num, head, "wip-prefix-reread"):
+            _log(f"{repo}#{num} {head[:12]} could not re-read the PR after dropping WIP")
+        return pr, True, False
+    fresh.setdefault("number", num)
+    new_head = (fresh.get("head") or {}).get("sha") or ""
+    if new_head != head:
+        if _first_report(slug, num, head, "wip-prefix-moved"):
+            _log(f"{repo}#{num} {head[:12]} head moved to {new_head[:12]} while dropping WIP")
+        return fresh, True, False
+    if _WIP_RE.match(fresh.get("title") or ""):
+        if _first_report(slug, num, head, "wip-prefix-still-wip"):
+            _log(f"{repo}#{num} {head[:12]} still reads as WIP after the PATCH")
+        return fresh, True, False
+    return fresh, False, True
+
+
+def _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why, token, impl_cache):
     num = listed.get("number")
     st, pr = forge.get_pull(repo, num)
     if st != 200 or not isinstance(pr, dict):
@@ -981,31 +1688,62 @@ def _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why):
     if not _SHA_OK.match(head):
         raise Undecidable("PR carries no head sha")
     pr.setdefault("number", num)
-    kind = decide_tests if _TESTS_LINE.search(pr.get("body") or "") else decide_src
+    is_tests = bool(_TESTS_LINE.search(pr.get("body") or ""))
+    if is_tests and not _PLAN_LINE.search(pr.get("body") or ""):
+        plan_id, why = _one_marker(_TESTS_LINE, pr.get("body"), "Tests-for:")
+        # t1 and t3/t3b/t4 (the shape of a lane) must hold before D2 may act
+        # (plan 0229 round-2 finding 3): a pull request that merely carries
+        # a `Tests-for:` line in its body — on the wrong base, outside
+        # `tests/lane/`, on a critical path, or authored by anyone else —
+        # is never D2's to close, and falls through to the ordinary refusal
+        # `decide_tests` gives it below instead.
+        if why is None and (pr.get("base") or {}).get("ref") == "main":
+            try:
+                _tests_pr_file_shape(forge, repo, pr, roles)
+            except Refuse:
+                pass
+            else:
+                if _maybe_close_unlandable(forge, repo, slug, pr, num, head, plan_id,
+                                           roles, token, keep, impl_cache):
+                    return
+    kind = decide_tests if is_tests else decide_src
     try:
-        _plan_id, discharged = kind(forge, repo, pr, head, roles, main_rec, main_why)
+        if kind is decide_tests:
+            _plan_id, discharged = kind(forge, repo, pr, head, roles, main_rec, main_why,
+                                       check_mergeable=False, check_main_state=False)
+        else:
+            _plan_id, discharged = kind(forge, repo, pr, head, roles, main_rec, main_why)
     except OwnerMerge as r:
         if _first_report(slug, num, head, r.check, r.kind):
             _log(f"{repo}#{num} {head[:12]} not merged at check {r.check}: {r.why}")
         _page_owner_ready(repo, slug, num, head, r, keep)
         return
     except Refuse as r:
-        if _first_report(slug, num, head, r.check, r.kind):
-            _log(f"{repo}#{num} {head[:12]} not merged at check {r.check}: {r.why}")
-        if r.kind == "not-usable":
-            # D3: a PR is actually held by the unusable record — page once
-            # per repository per episode, not merely because the record is
-            # unusable (`once()` no longer pages on the per-repository read
-            # alone).
-            keep.add(_marker(f"{slug}--mainstate").name)
-            _page_once(f"{slug}--mainstate", "fleet-merge cannot decide",
-                       f"{repo}: main's test state is not readable ({main_why})")
+        _report_refuse(repo, num, head, slug, r, keep, main_why)
         return
+    dropped_wip = False
+    if kind is decide_tests:
+        pr, aborted, dropped_wip = _drop_wip_prefix(forge, repo, slug, num, pr, head)
+        if aborted:
+            return
+        # Checks 10 and 11, held back above: re-read against the PR as it
+        # stands after the WIP-prefix drop (round-3 finding), not the stale
+        # pre-PATCH copy — Forgejo reports a WIP-titled PR as unmergeable, so
+        # checking 10 any earlier would refuse every WIP-titled lane before
+        # this PATCH ever ran.
+        try:
+            _check_mergeable(pr)
+            _check_main_state(forge, repo, main_rec, main_why)
+        except Refuse as r:
+            _report_refuse(repo, num, head, slug, r, keep, main_why)
+            return
     st, _ = forge.merge_pull(repo, num, head)
     if st in (200, 201, 204):
         if discharged:
             _log(f"{repo}#{num} {head[:12]} merged "
                  f"(check 9: {discharged} lane tests discharged as {GAP_CLASS})")
+        elif dropped_wip:
+            _log(f"{repo}#{num} {head[:12]} merged (dropped WIP prefix)")
         else:
             _log(f"{repo}#{num} {head[:12]} merged (all checks hold)")
         _clear(f"{slug}--{num}")
@@ -1038,9 +1776,21 @@ def once():
         _page_once("conf", "fleet-merge cannot read repos.conf", "no repository was checked")
         return 0
     _clear("conf")
+    global _alarm_failed_this_pass
+    _alarm_failed_this_pass = False
+    # The hold's episode ends with the first pass whose read works, even when
+    # no PR reaches check 4b in it.
+    if got[0] and _probe_critical_read(got[0][0]):
+        _clear(_CRITICAL_READ)
     for repo in got[0]:
         slug = repo.replace("/", "-")
         keep = set()
+        # Per repository per pass (plan 0229 round-2 finding 7): whether
+        # the plan's implementation has merged, for every withheld tests
+        # PR that shares a plan — never re-walked more than once per plan
+        # here even when several of that plan's lanes are withheld in the
+        # same pass.
+        impl_cache = {}
         # A `--mainstate` marker pending from an earlier pass has to survive
         # every exit from this iteration, including the two `_clear_stale`
         # calls below that run before the per-repository main-health read
@@ -1077,11 +1827,17 @@ def once():
                 continue
             key = f"{slug}--{num}"
             try:
-                _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why)
+                _handle(forge, repo, slug, listed, roles, keep, main_rec, main_why, token,
+                       impl_cache)
                 _clear(key)
             except Undecidable as e:
                 keep.add(_marker(key).name)
                 _page_once(key, "fleet-merge cannot decide", f"{repo}#{num}: {e}")
+        # The confirm retry queue D2 leaves behind when a close completed
+        # but its confirm comment failed (round-2 finding 1): these pull
+        # requests are closed, so they are no longer in `prs` above, and
+        # nothing else would ever revisit them.
+        _retry_pending_confirms(forge, repo, slug, keep)
         _clear_stale(slug, keep)
         _forget_closed(slug, {str(p.get("number")) for p in prs})
     return 0

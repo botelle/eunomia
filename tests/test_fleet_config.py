@@ -928,6 +928,15 @@ def test_followup_triage_batch_defaults_to_ten_and_change_is_logged_like_dispatc
                        ).fetchall() == [("followup_triage_batch", None, "20")]
 
 
+def test_env_fallback_for_a_key_with_a_default_and_no_env(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    assert "env" not in mod.SETTINGS["credits_intakebot_job_usd"]
+    monkeypatch.setenv("FLEET_CREDITS_INTAKEBOT_JOB_USD", "200")
+    monkeypatch.setenv("FLEET_CREDITS_INTAKEBOT_MONTHLY_USD", "200")
+    assert mod._env_fallback("credits_intakebot_job_usd") == (5, "default")
+    assert mod._env_fallback("credits_intakebot_monthly_usd") == (25, "default")
+
+
 # --------------------------------------------- plan 0100: lane_run_cap
 
 
@@ -1114,3 +1123,143 @@ def test_main_tests_context_prefix_still_gets_sets_and_defaults(tmp_path, monkey
     capsys.readouterr()
     assert mod.cmd_show(_ns(key="main_tests_context_prefix", json=True, repo=None)) == 0
     assert json.loads(capsys.readouterr().out)["value"] == "CI / x"
+
+
+# --------------------------------------------- plan 0320: review_slots
+
+
+def test_review_slots_accepts_and_canonicalises(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    changed, value = mod.set_value(con, "review_slots", "claude=1,codex=12")
+    assert changed and value == "claude=1,codex=12,gemini=3,muse=3"
+    assert con.execute("SELECT value FROM fleet_setting WHERE key='review_slots'"
+                       ).fetchall() == [("claude=1,codex=12,gemini=3,muse=3",)]
+    assert mod.parse_review_slots(value) == {"claude": 1, "codex": 12, "gemini": 3, "muse": 3}
+    assert mod._validate_review_slots("muse=2, claude = 4") == "claude=4,codex=3,gemini=3,muse=2"
+
+
+@pytest.mark.parametrize("bad", ["claude=0", "claude=13", "claude=-1", "claude=2.5",
+                                 "claude=true", "openai=3", "claude=3,claude=4", "claude",
+                                 "claude=", "", "claude=3,", 7, True])
+def test_review_slots_refuses_before_any_write(tmp_path, monkeypatch, bad):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    with pytest.raises(ValueError):
+        mod.set_value(con, "review_slots", bad)
+    assert con.execute("SELECT COUNT(*) FROM fleet_setting").fetchone() == (0,)
+    assert con.execute("SELECT COUNT(*) FROM fleet_setting_change").fetchone() == (0,)
+    assert _events(tmp_path) == []
+
+
+def test_review_slots_names_the_unknown_pool(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="'claud'"):
+        mod.set_value(mod.connect(), "review_slots", "claud=6")
+
+
+def test_review_slots_set_changes_only_the_pools_it_names(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    mod.set_value(con, "review_slots", "claude=2,gemini=7")
+    changed, value = mod.set_value(con, "review_slots", "codex=5")
+    assert changed and value == "claude=2,codex=5,gemini=7,muse=3"
+    assert mod.set_value(con, "review_slots", "codex=5") == (False, value)    # no-op: no row
+    assert con.execute("SELECT COUNT(*) FROM fleet_setting_change").fetchone() == (2,)
+
+
+def test_review_slots_get_without_a_row_is_the_default_all_threes(tmp_path, monkeypatch, capsys):
+    mod = _fc(tmp_path, monkeypatch)
+    assert "env" not in mod.SETTINGS["review_slots"]
+    assert mod._env_fallback("review_slots") == ("claude=3,codex=3,gemini=3,muse=3", "default")
+    assert mod.main(["get", "review_slots", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["value"] == "claude=3,codex=3,gemini=3,muse=3" and out["source"] == "default"
+    assert mod.main(["set", "review_slots", "codex=5"]) == 0
+    assert mod.main(["get", "review_slots", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert out["value"] == "claude=3,codex=5,gemini=3,muse=3" and out["source"] == "fleet_setting"
+    assert mod.main(["set", "review_slots", "openai=3"]) == 1
+
+
+def test_review_slots_ignores_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLEET_REVIEW_SLOTS", "claude=9")
+    mod = _fc(tmp_path, monkeypatch)
+    assert mod._env_fallback("review_slots")[1] == "default"
+
+
+def test_review_slots_write_appends_one_event(tmp_path, monkeypatch):
+    mod = _fc(tmp_path, monkeypatch)
+    con = mod.connect()
+    mod.set_value(con, "review_slots", "codex=5", actor="cli:operator")
+    (ev,) = _events(tmp_path, "fleet-setting-changed")
+    assert ev["detail"] == {"key": "review_slots", "old": None,
+                            "new": "claude=3,codex=5,gemini=3,muse=3"}
+    state, skipped = mod.replay_events([json.dumps(ev["detail"])])
+    assert state == {"review_slots": "claude=3,codex=5,gemini=3,muse=3"} and skipped == 0
+
+
+def test_two_sets_of_different_pools_both_survive(tmp_path, monkeypatch):
+    """The second `set` starts while the first holds its write transaction. The
+    merge reads the stored value only after the write lock is taken, so the
+    second lays its pool over the first's result, not over the old value."""
+    import threading
+    mod = _fc(tmp_path, monkeypatch)
+    mod.connect().close()
+    inside, release = threading.Event(), threading.Event()
+    real_emit = mod._emit_event
+    first = []
+
+    def slow_emit(con, actor, detail):
+        if not first:
+            first.append(1)
+            inside.set()
+            assert release.wait(20)
+        return real_emit(con, actor, detail)
+
+    monkeypatch.setattr(mod, "_emit_event", slow_emit)
+    errors = []
+
+    def run(raw):
+        try:
+            con = mod.connect()
+            mod.set_value(con, "review_slots", raw)
+            con.close()
+        except BaseException as e:                              # noqa: BLE001
+            errors.append(e)
+
+    t1 = threading.Thread(target=run, args=("codex=5",))
+    t1.start()
+    assert inside.wait(20)                       # t1 holds its write transaction
+    t2 = threading.Thread(target=run, args=("claude=2",))
+    t2.start()
+    t2.join(0.5)
+    assert t2.is_alive()                         # t2 waits on t1's write lock
+    release.set()
+    t1.join(20)
+    t2.join(20)
+    assert errors == []
+    con = mod.connect()
+    assert con.execute("SELECT value FROM fleet_setting WHERE key='review_slots'"
+                       ).fetchone() == ("claude=2,codex=5,gemini=3,muse=3",)
+    assert con.execute("SELECT COUNT(*) FROM fleet_setting_change").fetchone() == (2,)
+
+
+def test_fleet_config_loads_without_reviewslots_and_only_review_slots_needs_it(tmp_path, monkeypatch):
+    # The broker deploys fleet-config by file list; a missing companion must not
+    # disable every other key.
+    src = (Path(__file__).resolve().parent.parent / "bin")
+    for name in ("fleet-config", "fleetlib.py"):
+        (tmp_path / name).write_text((src / name).read_text())
+    ldr = importlib.machinery.SourceFileLoader("fc_no_rs", str(tmp_path / "fleet-config"))
+    fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("fc_no_rs", ldr))
+    ldr.exec_module(fc)
+    assert fc.SETTINGS["dispatch_cap"]["validate"]("2") is not None
+    assert fc.SETTINGS["review_slots"]["default"] == "claude=3,codex=3,gemini=3,muse=3"
+    with pytest.raises(FileNotFoundError):
+        fc.SETTINGS["review_slots"]["validate"]("codex=2")
+
+
+def test_review_slots_default_literal_matches_reviewslots():
+    rs = _load("reviewslots.py", "rs_for_default")
+    assert _load("fleet-config", "fc_for_default").SETTINGS["review_slots"]["default"] == rs.default_value()

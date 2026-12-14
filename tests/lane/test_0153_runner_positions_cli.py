@@ -78,6 +78,11 @@ def contains_name(line, name):
 @pytest.mark.parametrize('position', POSITIONS)
 def test_claude_runner_can_be_configured_and_resolved(cli, runner, position):
     result = cli('set', 'default', position, runner, '--actor', 'lane-0153')
+    if runner == 'api-sonnet' and position in REVIEWERS and result.returncode != 0:
+        # Plan 0279 D1 refuses it here: no review spawn path supplies an API key.
+        # Accepted until that plan's work is on main, refused after it.
+        assert 'no review spawn path that supplies an API key' in result.stderr
+        return
     succeeds(result)
     assert len(result.stdout.strip().splitlines()) == 1
 

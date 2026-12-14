@@ -25,7 +25,11 @@
       "family": "fable",
       "provenance": "us-hosted"
     },
-    "gemini-4-argon-high": {
+    "claude-fable-5-2": {
+      "family": "fable",
+      "provenance": "us-hosted"
+    },
+    "gemini-4-neon-high": {
       "family": "google",
       "provenance": "us-hosted"
     },
@@ -109,6 +113,14 @@
       "family": "north",
       "provenance": "ca-open"
     },
+    "gpt-6.3-astra": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
+    "gpt-6.2-sol": {
+      "family": "openai",
+      "provenance": "us-hosted"
+    },
     "gpt-6.1-sol": {
       "family": "openai",
       "provenance": "us-hosted"
@@ -133,7 +145,7 @@
       "family": "openai",
       "provenance": "us-hosted"
     },
-    "gemini-3.8-flash-high": {
+    "gemini-4-carbon-high": {
       "family": "google",
       "provenance": "us-hosted"
     },
@@ -169,9 +181,11 @@
       "families": [],
       "models": [
         "claude-fable-5-1",
+        "claude-fable-5-2",
+        "gpt-6.3-astra",
         "gpt-6-astra",
         "muse-wonder-1.0",
-        "gemini-4-argon-high",
+        "gemini-4-neon-high",
         "z-ai/glm-5.3-20260816"
       ],
       "provenance": []
@@ -180,6 +194,7 @@
       "families": [],
       "models": [
         "claude-opus-5-5",
+        "gpt-6.2-sol",
         "gpt-6.1-sol",
         "gpt-5.6-sol"
       ],
@@ -192,7 +207,7 @@
         "claude-sonnet-5",
         "gpt-6.1-terra",
         "gpt-5.6-terra",
-        "gemini-3.8-flash-high",
+        "gemini-4-carbon-high",
         "gemma4:31b"
       ],
       "provenance": []
@@ -204,6 +219,21 @@
         "gpt-6-luna",
         "gpt-5.6-luna",
         "gemma3:12b"
+      ],
+      "provenance": []
+    },
+    "reads-pictures": {
+      "families": [],
+      "models": [
+        "claude-haiku-4-5",
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "gemma4:31b",
+        "qwen3.8:27b-q8_0",
+        "gpt-6-astra",
+        "gemini-4-neon-high"
       ],
       "provenance": []
     }

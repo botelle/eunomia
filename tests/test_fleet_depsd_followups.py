@@ -379,6 +379,7 @@ def test_an_oversized_post_body_is_413_and_closes_the_connection(DEPSD, tmp_path
     DEPSD._handle_followup_decision_post(handler, ctx)
     assert handler.status == 413
     assert handler.close_connection is True
+    assert handler.response_headers.get("Connection") == "close"
 
 
 def test_a_post_with_no_content_length_is_413_and_closes_the_connection(DEPSD, tmp_path):
@@ -389,6 +390,7 @@ def test_a_post_with_no_content_length_is_413_and_closes_the_connection(DEPSD, t
     DEPSD._handle_followup_decision_post(handler, ctx)
     assert handler.status == 413
     assert handler.close_connection is True
+    assert handler.response_headers.get("Connection") == "close"
 
 
 def test_the_bind_address_peer_also_authenticates(DEPSD, tmp_path):

@@ -43,6 +43,8 @@ class FakeForge:
         self.list_ok = True
         self.governance = None     # text, or None for "no governance.yaml"
         self.governance_status = None   # set to e.g. 500 to simulate unreadable
+        self.post_code = 201       # what post_status answers
+        self.hidden_from_index = set()   # plan ids the git tree omits
 
     def deps_posts(self):
         return [p for p in self.posts if p[3] == deps.CONTEXT]
@@ -73,7 +75,8 @@ class FakeForge:
 
     def list_contents(self, repo, d, ref=None):
         assert d == "plans"
-        return 200, [{"name": f"{i}.md"} for i in self.plans]
+        return 200, [{"name": f"{i}.md"} for i in self.plans
+                     if i not in self.hidden_from_index]
 
     @staticmethod
     def _sha_for(text):
@@ -91,7 +94,7 @@ class FakeForge:
             entries = [
                 {"path": f"{pid}.md", "type": "blob",
                  "sha": f"unreadable-{pid}" if text is None else self._sha_for(text)}
-                for pid, text in self.plans.items()]
+                for pid, text in self.plans.items() if pid not in self.hidden_from_index]
             return 200, {"tree": entries, "truncated": False}
         entries = [{"path": "plans", "type": "tree", "sha": "plans-tree"}]
         if self.governance_status is not None:
@@ -135,7 +138,9 @@ class FakeForge:
 
     def post_status(self, repo, sha, state, description, context):
         self.posts.append((sha, state, description, context))
-        n = len(self.posts) + 100
+        if self.post_code not in (200, 201):
+            return self.post_code, None
+        n = 1 + max([x["id"] for xs in self.statuses.values() for x in xs] + [100])
         self.statuses.setdefault(sha, []).insert(0, {
             "id": n, "context": context, "status": state,
             "description": description, "creator": {"login": self.login}})
@@ -348,6 +353,34 @@ def test_a_pr_with_no_plan_change_gets_no_lint_status(env):
     assert env.lint_posts() == []
 
 
+def test_a_readme_beside_a_clean_plan_is_success(env):
+    """eunomia#1809, the ares#182 shape: the PR edits plans/README.md (no
+    front matter, by design) and a real plan. Only the plan is linted."""
+    env.plans["README"] = "# Plans\n\nHow this repo files plans.\n"
+    env.plans["0999-x"] = _valid_plan("0999-x")
+    pr(env, 1, "plan and readme", files=["plans/README.md", "plans/0999-x.md"])
+    deps.once()
+    assert last_lint(env, "sha1") == ("success", "0 problems")
+
+
+def test_a_pr_changing_only_the_readme_gets_no_lint_status(env):
+    env.plans["README"] = "# Plans\n"
+    pr(env, 1, "readme only", files=["plans/README.md"])
+    deps.once()
+    assert env.lint_posts() == []
+
+
+def test_a_broken_plan_beside_a_readme_still_fails(env):
+    """The filter must not swallow a real plan's problem."""
+    env.plans["README"] = "# Plans\n"
+    env.plans["0999-x"] = _broken_plan("0999-x")
+    pr(env, 1, "plan and readme", files=["plans/README.md", "plans/0999-x.md"])
+    deps.once()
+    state, desc = last_lint(env, "sha1")
+    assert state == "failure"
+    assert "README" not in desc
+
+
 def test_an_unreadable_governance_yaml_is_pending_and_pages_once(env):
     env.plans["0999-x"] = _valid_plan("0999-x")
     env.governance_status = 500
@@ -391,3 +424,101 @@ def test_a_bad_plan_already_on_main_does_not_fail_an_unrelated_pr(env):
     pr(env, 1, "adds 0999-x only", files=["plans/0999-x.md"])
     deps.once()
     assert last_lint(env, "sha1") == ("success", "0 problems")
+
+
+# ------------------------------------------------- plan 0274 D5: fail closed
+def _foreign(fake, sha, state="success", ident=1000):
+    fake.statuses[sha].insert(0, {"id": ident, "context": deps.CONTEXT, "status": state,
+                                  "description": "anything", "creator": {"login": "implbot"}})
+
+
+def test_a_newer_status_from_another_login_is_asserted_over_and_paged_once(env):
+    env.plans["0999-x"] = plan_text("0999-x", "draft")
+    pr(env, 1, "Plan: 0999-x")
+    deps.once()
+    assert last(env, "sha1")[0] == "failure" and env.pages == []
+    _foreign(env, "sha1")
+    deps.once()
+    assert [p[1] for p in env.deps_posts()] == ["failure", "failure"]
+    assert len(env.pages) == 1 and "overridden" in env.pages[0][0]
+    deps.once()
+    deps.once()
+    assert len(env.deps_posts()) == 2, "nothing new, nothing posted"
+    assert len(env.pages) == 1, "the marker survives _clear_stale while the head is open"
+
+
+def test_the_override_page_comes_again_for_a_new_head(env):
+    pr(env, 1, "plain", sha="h1")
+    deps.once()
+    _foreign(env, "h1")
+    deps.once()
+    env.prs[0]["sha"] = "h2"
+    deps.once()
+    _foreign(env, "h2", ident=2000)
+    deps.once()
+    assert len(env.pages) == 2
+
+
+def test_a_failed_post_pages_once_per_episode_and_a_success_ends_it(env):
+    pr(env, 1, "plain")
+    env.post_code = 403
+    deps.once()
+    deps.once()
+    cannot = [p for p in env.pages if p[0] == "fleet-deps cannot post"]
+    assert len(cannot) == 1 and REPO in cannot[0][1] and "403" in cannot[0][1]
+    env.post_code = 201
+    deps.once()
+    assert len(env.deps_posts()) == 3 and last(env, "sha1")[0] == "success"
+    env.prs[0]["sha"] = "sha-new"
+    env.post_code = 403
+    deps.once()
+    cannot = [p for p in env.pages if p[0] == "fleet-deps cannot post"]
+    assert len(cannot) == 2, "a new episode pages again"
+
+
+def test_a_dependency_plan_the_index_skipped_is_not_called_missing(env):
+    env.plans["0998-dep"] = plan_text("0998-dep", "done")
+    env.plans["0999-x"] = plan_text("0999-x", "ready", ["0998-dep"])
+    pr(env, 1, "Plan: 0999-x")
+    env.hidden_from_index = {"0998-dep"}            # readable, but not indexed
+    deps.once()
+    assert last(env, "sha1") == ("pending", "cannot read plan 0998-dep")
+    assert len(env.pages) == 1
+
+
+def test_an_unreadable_dependency_plan_is_pending(env):
+    env.plans["0998-dep"] = None
+    env.plans["0999-x"] = plan_text("0999-x", "ready", ["0998-dep"])
+    pr(env, 1, "Plan: 0999-x")
+    deps.once()
+    assert last(env, "sha1") == ("pending", "cannot read plan 0998-dep")
+
+
+def test_a_dependency_plan_that_is_really_absent_is_still_failure(env):
+    env.plans["0999-x"] = plan_text("0999-x", "ready", ["0998-dep"])
+    pr(env, 1, "Plan: 0999-x")
+    deps.once()
+    assert last(env, "sha1")[0] == "failure" and "0998-dep" in last(env, "sha1")[1]
+
+
+def test_a_document_written_before_the_covers_caps_is_read_with_them_dropped(tmp_path, monkeypatch):
+    """plan 0278 round 3: a pre-cap document (more than 32 covers, an id over 64
+    characters) is still a meeting result. `_documents` validates against the
+    schema without the `covers` caps, or the plan would post no status at all."""
+    import json
+    plan = "0001-x"
+    d = tmp_path / "meetings" / plan / "abc"
+    d.mkdir(parents=True)
+    (d / "findings.json").write_text(json.dumps({"plan": plan, "generated_at": "t"}))
+    monkeypatch.setattr(deps.meet.lib, "work_root", lambda: tmp_path)
+    seen = []
+
+    def validate(doc, schema):
+        props = schema["properties"]["lanes"]["items"]["properties"]["tests"]["items"]["properties"]
+        seen.append([props[n].get("maxItems") for n in ("covers", "covers_unknown")]
+                    + [props["covers"]["items"].get("maxLength"), props["covers_note"].get("maxLength")])
+        return []
+    monkeypatch.setattr(deps.meet.lane, "validate_schema", validate)
+    docs, bad = deps._documents(plan)
+    assert bad is None and len(docs) == 1
+    assert seen == [[None, None, None, None]]

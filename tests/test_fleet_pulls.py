@@ -586,3 +586,79 @@ def test_status_json_reports_counts(env, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["by_state"].get("open") == 1
     assert out["by_state"].get("closed") == 1
+
+
+# ------------------------------- plan 0278 D11 — a resumed window skips nothing
+def test_a_window_finished_in_a_later_sweep_ends_at_its_own_start(env):
+    _completed_state(env)
+    env.fp.PAGE = 2
+    clock = env.clock()
+    stamps = iter(["2030-01-01T00:00:00Z", "2030-01-01T00:10:00Z",
+                   "2030-01-01T00:20:00Z", "2030-01-01T00:30:00Z", "2030-01-01T00:40:00Z"])
+    env.monkeypatch.setattr(env.fp, "_now", lambda: next(stamps))
+    pages = [[_item(2), _item(3)], [_item(4), _item(5)], [_item(6)]]
+    # Two sweeps each read one page and run out of budget; the third finishes.
+    env.fp.BUDGET_SECONDS = 10
+    env.sync(pages[:3], clock=clock, seconds_per_call=11)
+    first = env.sync_row()
+    assert first["window_started_at"] == "2030-01-01T00:00:00Z"
+    clock.t = 0.0
+    env.sync(pages, clock=clock, seconds_per_call=11)
+    assert env.sync_row()["window_page"] == 3
+    clock.t = 0.0
+    env.fp.BUDGET_SECONDS = 60
+    env.sync(pages, clock=clock, seconds_per_call=0)
+    done = env.sync_row()
+    assert done["complete_through"] == "2030-01-01T00:00:00Z"
+    assert done["window_started_at"] is None and done["window_since"] is None
+    # The next window reads from before that start, so an update made in
+    # between is read.
+    env.sync([[_item(7)]])
+    assert env.forge.calls[0][3] == env.fp._iso_minus("2030-01-01T00:00:00Z",
+                                                      env.fp.OVERLAP_SECONDS)
+
+
+def test_the_column_is_added_to_a_database_created_without_it(tmp_path):
+    fc = _load("fleet-collect")
+    con = sqlite3.connect(tmp_path / "old.db")
+    old = fc.SCHEMA.replace("window_started_at TEXT,", "")
+    assert "window_started_at" not in old.split("pull_request_sync (")[1].split(");")[0]
+    con.executescript(old)
+    fc.migrate_pull_request_sync(con)
+    fc.migrate_pull_request_sync(con)          # idempotent
+    cols = {r[1] for r in con.execute("PRAGMA table_info(pull_request_sync)")}
+    assert "window_started_at" in cols
+
+
+def test_status_and_show_read_a_database_without_window_started_at(tmp_path, capsys):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+CREATE TABLE pull_request (repo TEXT, number INTEGER, state TEXT, opened_at TEXT, closed_at TEXT,
+  merged_at TEXT, author TEXT, plan_marker TEXT, intakebot_marker TEXT, filed_by_user TEXT,
+  filed_by_name TEXT, forge_updated_at TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE pull_request_sync (id INTEGER PRIMARY KEY, attempted_at TEXT, succeeded_at TEXT,
+  error TEXT, complete_through TEXT, backfill_page INTEGER, walk_started_at TEXT,
+  repos_digest TEXT, window_since TEXT, window_page INTEGER, created_at TEXT, updated_at TEXT);
+INSERT INTO pull_request_sync (id, succeeded_at) VALUES (1, 'x');""")
+    con.commit()
+    con.close()
+    mod = _load("fleet-pulls")
+    assert mod.main(["--db", str(db), "status", "--json"]) == 0
+    assert '"window_started_at": null' in capsys.readouterr().out
+
+
+def test_a_window_pending_at_the_upgrade_does_not_advance_past_its_unknown_start(env):
+    before = _completed_state(env)
+    env.fp.PAGE = 2
+    since = env.fp._iso_minus(before, env.fp.OVERLAP_SECONDS)
+    # A pre-0278 sweep left a window on page 2 and no window_started_at.
+    env.con.execute("UPDATE pull_request_sync SET window_since=?, window_page=2, "
+                    "window_started_at=NULL WHERE id=1", (since,))
+    env.con.commit()
+    env.monkeypatch.setattr(env.fp, "_now", lambda: "2031-01-01T00:00:00Z")
+    env.sync([[_item(2), _item(3)], [_item(4)]])
+    done = env.sync_row()
+    assert done["window_since"] is None and done["window_page"] is None
+    assert done["complete_through"] == before      # not the finishing sweep's time

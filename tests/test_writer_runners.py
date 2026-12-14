@@ -22,7 +22,7 @@ BIN = Path(__file__).resolve().parent.parent / "bin"
 # base runner's own `writer_argv`, so they are writers too; `sub-haiku`, like
 # every Claude runner, is not.
 WRITERS = ("sub-codex", "sub-codex-sol", "sub-codex-terra", "sub-codex-luna",
-          "sub-antigravity", "sub-antigravity-flash", "sub-muse")
+           "sub-codex-astra", "sub-antigravity", "sub-antigravity-flash", "sub-muse")
 
 PLAN = """---
 id: 0001-x
@@ -657,20 +657,20 @@ def test_a_repos_own_row_wins_over_default_and_a_disabled_seat_spends_nothing(
     con = models.connect(str(tmp_path / "fleet.db"))
     models.disable(con, "default", "tester", 1, actor="cli:test")
     con.close()
-    assert set(orch.seat_spend("operator/x", positions=("implementer", "tester", "plan_reviewer"))) == {"gemini", "gemini-argon"}  # argon seats spend argon's own limit too
+    assert set(orch.seat_spend("operator/x", positions=("implementer", "tester", "plan_reviewer"))) == {"gemini"}  # a neon seat spends no model-own limit (`_MODEL_ACCOUNT` names argon only)
 
 
 def test_a_repo_wholly_on_other_vendors_spends_no_claude(orch, tmp_path):
     _seed(orch, tmp_path, [("default", "implementer", "sub-codex"),
                            ("default", "code_reviewer", "sub-antigravity"),
                            ("default", "plan_reviewer", "sub-muse")])
-    assert set(orch.seat_spend("operator/x", positions=("implementer", "code_reviewer", "plan_reviewer"))) == {"codex", "gemini", "gemini-argon", "muse"}
+    assert set(orch.seat_spend("operator/x", positions=("implementer", "code_reviewer", "plan_reviewer"))) == {"codex", "gemini", "muse"}
 
 
 def test_an_unresolvable_seat_is_unknown(orch, tmp_path, monkeypatch):
     def boom(repo, env=None):
         raise orch.Stop("no implementer runner configured")
-    monkeypatch.setattr(orch, "resolved_implementer_env", boom)
+    monkeypatch.setattr(orch, "_read_implementer_runner", boom)
     assert orch.seat_accounts("operator/x") == {orch.SEAT_UNKNOWN}
 
 

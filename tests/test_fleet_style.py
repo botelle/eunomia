@@ -397,10 +397,11 @@ def test_a_binary_under_paths_routes_full_and_under_binary_paths_is_allowed(g, t
     base = head
     head = g.commit({"app/Art/logo.png": b"\x89PNG-new\x00\x02"})
     assert _route(tmp_path, g, base, head)["position"] == "style_reviewer"
-    # a text file that only matches binary_paths is not allowed
+    # plan 0277 D5: a binary suffix is itself a signal, whatever the bytes and
+    # whatever git's numstat says, so a `.png` that holds text is binary here too
     base = head
     head = g.commit({"app/Art/readme.png": "text, not binary"})
-    assert _route(tmp_path, g, base, head)["position"] == "code_reviewer"
+    assert _route(tmp_path, g, base, head)["position"] == "style_reviewer"
 
 
 # ---------------------------------------------------------------- png / evidence
@@ -759,3 +760,102 @@ def test_the_module_names_no_model():
               BIN.parent / "docs" / "style-review.md"):
         text = f.read_text().lower()
         assert not any(w in text for w in ("fable", "opus", "sonnet")), f
+
+
+# ------------------------------------------------- plan 0277 D5: binary-ness, fails closed
+def _entry(**over):
+    entry = json.loads(json.dumps(ENTRY))
+    entry.update(over)
+    return entry
+
+
+def test_a_png_under_paths_is_binary_even_when_a_nested_gitattributes_says_diff(g, tmp_path, monkeypatch):
+    entry = _entry(paths=["ios/Theme/**"])
+    base = g.commit({"ios/Theme/.gitattributes": "* diff\n", "ios/Theme/a.swift": "a"})
+    head = g.commit({"ios/Theme/icon.png": b"\x89PNG\r\n\x1a\nno newline here\x00\x01"})
+    # the caller's work tree is checked out at head, where the attribute applies
+    monkeypatch.chdir(g.path)
+    probe = subprocess.run(["git", "diff", "--numstat", base, head], capture_output=True,
+                           text=True, cwd=g.path).stdout
+    assert not probe.startswith("-\t-\t"), "the fixture must make git print the binary as text"
+    out = _route(tmp_path, g, base, head, entry=entry)
+    assert out["position"] == "code_reviewer"
+    assert any("ios/Theme/icon.png" in r and "binary" in r for r in out["reasons"])
+
+
+def test_a_nul_bearing_file_with_no_binary_suffix_is_binary(g, tmp_path, monkeypatch):
+    entry = _entry(paths=["ios/Theme/**"])
+    base = g.commit({"ios/Theme/.gitattributes": "* diff\n", "ios/Theme/a.swift": "a"})
+    head = g.commit({"ios/Theme/data.dat": b"text then\x00nul"})
+    monkeypatch.chdir(g.path)
+    out = _route(tmp_path, g, base, head, entry=entry)
+    assert out["position"] == "code_reviewer"
+    assert any("ios/Theme/data.dat" in r and "binary" in r for r in out["reasons"])
+
+
+def test_a_changed_path_with_no_numstat_record_is_undecided(g, tmp_path):
+    base = _base(g)
+    head = g.commit({"app/Theme/a.swift": "b"})
+    ch = g.changes(base, head) + [{"filename": "app/Theme/ghost.swift", "status": "modified"}]
+    with pytest.raises(fs.Undecided, match="ghost.swift"):
+        _route(tmp_path, g, base, head, changes=ch)
+
+
+def test_a_deleted_text_file_under_paths_is_style(g, tmp_path):
+    base = _base(g)
+    head = g.commit({}, delete=["app/Theme/a.swift"])
+    out = _route(tmp_path, g, base, head)
+    assert out["position"] == "style_reviewer", out["reasons"]
+
+
+def test_a_deleted_nul_bearing_file_is_binary(g, tmp_path):
+    entry = _entry(paths=["app/Theme/**"])
+    base = g.commit({"app/Theme/n.dat": b"x\x00y", "app/Theme/a.swift": "a"})
+    head = g.commit({}, delete=["app/Theme/n.dat"])
+    out = _route(tmp_path, g, base, head, entry=entry)
+    assert out["position"] == "code_reviewer"
+    assert any("app/Theme/n.dat" in r and "binary" in r for r in out["reasons"])
+
+
+def test_a_gitlink_is_undecided(g, tmp_path):
+    base = _base(g)
+    g.run("update-index", "--add", "--cacheinfo", f"160000,{base},app/Theme/sub")
+    g.run("commit", "-q", "-m", "gitlink")
+    head = g.run("rev-parse", "HEAD")
+    ch = [{"filename": "app/Theme/sub", "status": "added"}]
+    with pytest.raises(fs.Undecided, match="not a regular blob"):
+        _route(tmp_path, g, base, head, changes=ch)
+
+
+@pytest.mark.parametrize("declared,changed", [
+    ("ios/**", "ios/Theme/.gitattributes"), ("a/**", "a/b/c/.gitattributes")])
+def test_a_gitattributes_change_is_never_style(g, tmp_path, declared, changed):
+    entry = _entry(paths=[declared])
+    stay = changed.split("/")[0] + "/keep.swift"
+    base = g.commit({stay: "a"})
+    head = g.commit({changed: "* text\n"})
+    out = _route(tmp_path, g, base, head, entry=entry)
+    assert out["position"] == "code_reviewer"
+    assert any(changed in r and ".gitattributes" in r for r in out["reasons"])
+
+
+@pytest.mark.parametrize("pattern", ["ios/Theme/.gitattributes", "ios/*/.git*"])
+def test_a_pattern_that_can_name_gitattributes_is_refused_at_declaration(tmp_path, pattern):
+    assert ".gitattributes" in _refused(tmp_path, paths=[pattern])
+
+
+def test_a_pattern_ending_in_a_double_star_is_still_accepted(tmp_path):
+    cfg = fs.load_config(_config(tmp_path, _entry(paths=["ios/**"])))
+    assert cfg[REPO]["paths"] == ["ios/**"]
+
+
+def test_the_blob_test_alone_sees_a_nul_on_either_side(g):
+    base = g.commit({"x.dat": b"a\x00b", "y.dat": "plain", "z.dat": "plain"})
+    head = g.commit({"y.dat": b"c\x00d", "w.dat": "new"}, delete=["x.dat"])
+    git = fs.Git(g.git_dir)
+    assert git.is_binary(base, head, "x.dat") is True        # NUL on the base side only
+    assert git.is_binary(base, head, "y.dat") is True        # NUL on the head side only
+    assert git.is_binary(base, head, "w.dat") is False       # added text: no base side
+    assert git.is_binary(base, head, "z.dat") is False
+    with pytest.raises(fs.Undecided, match="neither side"):
+        git.is_binary(base, head, "nope.dat")

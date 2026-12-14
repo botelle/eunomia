@@ -44,20 +44,28 @@ Every refusal names the check that failed. Nothing is pushed on any of them.
 | 3 session | a live `branch` lease holds the branch, a live dispatch lease holds the plan, or the ledger is unreadable | wait for the session, or release its lease if it is dead. A live orchestrator refuses even a `stale-base` red, because its worktree is on the branch (ADR-0005) |
 | 4 already on main | `main` is an ancestor of the head | nothing to do; the red is real |
 | 4 conflict | the rebase conflicts | rebase by hand; the reply lists the paths |
-| 4 plans-only | `main` moved only in `plans/` | see below |
+| 4 ci-ignored | `main` moved only in paths CI's push filter ignores, `plans/` and `docs/adr/` | see below |
 | push | the lease push was refused (the branch moved), or ssh failed | read git's message in the reply and ask again |
 
 Approval is checked again immediately before the push, and the push is
 `--force-with-lease` against the head SHA that was checked.
 
-### Plans-only
+### CI-ignored
 
 `.forgejo/workflows/ci.yml` judges a force-push by the rebase delta (its
-comment, case (c)). If `main` moved only in `plans/`, that delta is plans-only,
-CI's path filter skips the `CI / tests` suite, and the new head carries no such
-status (`Plans / lint` still runs). That is worse than the red it replaces,
-because `dispatch-review` treats a missing status as honest absence. The verb
-refuses instead. It also refuses an empty delta (the tree would be unchanged).
+comment, case (c)), and its `on.push.paths-ignore` lists `plans/**` and
+`docs/adr/**`. If `main` moved only under those prefixes, the delta is
+ci-ignored, CI's path filter skips the `CI / tests` suite, and the new head
+carries no such status (`Plans / lint` still runs for `plans/`). That is worse
+than the red it replaces, because `dispatch-review` treats a missing status as
+honest absence. The verb refuses instead, naming the prefixes the delta touched.
+It also refuses an empty delta (the tree would be unchanged).
+
+The prefixes are `CI_IGNORED_PREFIXES` in `bin/fleet-rebase`, and a test pins
+them to `ci.yml`'s list, so widening the CI filter fails a test until check 4
+learns it. One rule serves every `dispatch` repository: refusing an ADR-only
+delta where CI would have run is the safe direction (rebase by hand), while a
+wrongly-allowed push leaves a head with no `CI / tests` status at all.
 
 A `rebase` comment older than the head commit is never acted on and gets no
 reply: the head moved after you asked, so repost `rebase` if you still want it.
@@ -122,11 +130,18 @@ Refusals (nothing is pushed on any of them):
 |---|---|---|
 | 1 open, base, fork | as for `rebase` | not this verb's |
 | 2 not approved | no undismissed approval | use `rebase` |
-| 3 session | a live branch or dispatch lease, or an unreadable ledger | as for `rebase` |
 | 4 nothing to re-land, already on main | the head is already in `main`, or contains it | nothing to do |
 | 4 conflict | the replay conflicts; the reply lists the paths | needs a session, below |
 | push | the guard or the push was refused | read the message in the reply |
 | open | the branch was pushed but the pull request was not opened | open it from the branch named in the reply |
+
+`reland` has no session check (`rebase`'s check 3). That check guards ADR-0005's
+hazard, a branch rewritten under a live worktree, and `reland` never writes the
+head branch: it replays the head SHA read at the gate in a temporary clone and
+pushes a new `-relanded-<n>` branch. An approved pull request nearly always has
+a live orchestrator, so the check would refuse the case `reland` exists for. A
+bare `reland` comment is also not an instruction to that steward: it acks it once
+as consumed by this sweep and runs nothing.
 
 A conflict is never resolved mechanically: it is a judgement about two changes.
 To re-land with conflicts, instruct the steward to "rebase onto main on a fresh

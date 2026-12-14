@@ -35,9 +35,11 @@ it — and comes only from a `stamp`-written `session_link` row.
 
 WHAT NEVER REACHES STDOUT. Only one piece of transcript text is ever printed:
 the `wrap_up` `ask`, capped at 300 characters and passed through
-`bin/fleet-collect`'s own `_redact` first (plan 0238 Boundaries) — the same
-credential-shaped patterns `bin/orchestrator`'s redaction uses. Titles are
-short, operator-chosen labels, not conversation text, and are not redacted.
+`bin/fleet-collect`'s own `_redact` first (plan 0238 Boundaries). `_redact`
+applies the governed list (`fleet-leak-watch`'s FINDINGS and PARANOID_FINDINGS,
+the conf's `content` rows) and then its own `_SECRETISH` shapes (plan 0271).
+Titles are short, operator-chosen labels, not conversation text, and are not
+redacted.
 """
 import argparse
 import importlib.machinery
@@ -64,7 +66,7 @@ def _load(filename, modname):
 
 
 # fleet-collect, by path — the one source of `_redact` (plan 0238 Boundaries:
-# the SAME patterns bin/orchestrator's redaction uses, not a second copy) and
+# the governed conf list plus fleet-collect's own shapes, not a second copy) and
 # of `fleet_slug`/`register_functions`/the `dispatch`/`dispatch_session` views
 # this file reads but never writes (Boundaries: "change nothing in
 # bin/fleet-collect").

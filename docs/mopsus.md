@@ -37,6 +37,28 @@ the fleet's dispatch thread; composing a brief means reading a log file and a
 database, and effort like that does not belong on the thread whose whole
 value is that it checks and moves on.
 
+## Keeping the Claude family table current (plan 0262 D3)
+
+Every call to `sweep()` kicks off `fleet-families refresh` (plan 0261) —
+DETACHED, through the same `_try_start_locked` the review probe and retry use
+(ADR-0016 §4): a refresh is a real subprocess call to the installed `claude`,
+one per family, too slow to run inline on a 5-minute cycle. At most one
+refresh runs fleet-wide at a time; a cycle that finds the lock already held
+(`locks/families-refresh.lock`) starts nothing — the one already running
+covers it. `sweep()` never waits for it. A non-zero exit, a missing `claude`,
+or any other failure is appended by the detached child to
+`<fleet-dir>/mopsus/families-refresh.log`; this is log-and-continue, never a
+reason the sweep itself fails. This is how a Claude runner's `model`
+(`bin/orchestrator`, plan 0262 D1) stays in step with the installed CLI with
+no human running `fleet-families refresh` by hand.
+
+The detached child never forwards whatever `PATH` it inherited — a test's
+scripted `claude` stand-in, or a real one a test runner's own shell happens
+to have, must never answer this probe. `FLEET_FAMILIES_CLAUDE_PATH` is the
+one explicit override: unset, as every host is until the owner adds it to
+`launchd/org.eunomia.mopsus.plist`, the child gets no `PATH` at all and
+`fleet-families` logs "no claude on PATH"; set, it is used exactly as given.
+
 ## Modes (`config/mopsus.conf`)
 
 One repo per line: `<owner/repo|default> = <mode>`.
@@ -307,7 +329,7 @@ on and a resume would run straight back into the limit.
 same scan dedupe uses; with none, this section does not apply). The failed
 lease is still the plan's dispatch lease, and reads as orphaned. The repo's
 review path is not held. No request already waits for the lease. The
-review-retry slot is free. Both limits. Then `review-requeued` is recorded,
+every review pool slot the plan's seats may spend is free (`bin/reviewslots.py`, all or none). Both limits. Then `review-requeued` is recorded,
 and only then the `resume_request` row is written. `fleet-watch`'s orphan
 sweep respawns the orchestrator with `--resume` on the same branch and pull
 request, and retires the dead lease. mopsus releases nothing.
@@ -323,8 +345,8 @@ limit reached`.
 page has already gone out. A stop held behind a closed gate is paged once
 with the hold on its brief, as a `quota` hold is, and resumed with no second
 page when the gate opens. A check that cannot be made yet (the lease has not
-orphaned, which takes a few minutes; the forge did not answer; the slot is
-taken) is waited on silently and paged once after 60 minutes, with what it
+orphaned, which takes a few minutes; the forge did not answer; a review pool is
+full) is waited on silently and paged once after 60 minutes, with what it
 waited on. A request `fleet-watch` has not picked up in 60 minutes is paged
 once too: it needs the plan still `ready`, a free slot and the implementer's
 gate open.
@@ -363,22 +385,22 @@ unconditionally, and the gate is `bin/fleet-quota`'s.
   the reason on a fresh brief. A gate that cannot be judged (no row) keeps the
   failure held.
 - **Probing (D4).** Every closed gate that is due is probed through
-  `run_probe`, detached under the review-retry lock: `model:<bucket>` with the
-  stopped attempt's model, `session`/`weekly` with `QUOTA_PROBE_MODEL`
-  (`claude-sonnet-5`). A `vendor:<account>` gate is never probed, plan 0184 or
-  not (`_gate_probe_model` returns `None` for it, docs/quota-gate.md D1:
-  "mopsus probes no vendor gate") — `run_probe` reaches a vendor account only
-  through `~/agent/dispatch-review.py --probe-limit`, and that path fetches a
-  Claude credential and runs the `claude` CLI regardless of what `--model`
-  names, so a codex/gemini/muse model string handed to it would run under the
-  REVIEWER's own Claude account, never the operator's vendor one (plan 0184
-  Boundaries: never reopen one account from another account's probe or
-  snapshot). A `vendor:<account>` gate opens by the meter alone
-  (`fleet-quota observe`), exactly as before this plan. Due at `resets_at` + 2
-  minutes, then every `review_probe_minutes`; with no `resets_at`, every
-  `review_probe_minutes`. An answered probe opens the gate `by probe`, and
-  only that gate — a review probe that answers also opens its own model's
-  gate, never another account's. An error opens nothing.
+  `run_probe`, detached under one slot in the pool of the account it probes (`session`, `weekly` and
+  `model:<bucket>` all probe a Claude login: the `claude` pool): `model:<bucket>` with the
+  stopped attempt's model (always a Claude bucket — `fquota.model_scope` names
+  none other), `session`/`weekly` with `QUOTA_PROBE_MODEL` (`claude-sonnet-5`).
+  A `vendor:<account>` gate is never probed, plan 0184 or not (`_gate_probe_model`
+  returns `None` for it, docs/quota-gate.md D1: "mopsus probes no vendor gate") —
+  not because `run_probe` cannot reach a non-Claude harness (plan 0248, it
+  can, for a review-stop probe), but because the probe runs as a REVIEWER's
+  login, a different account's window from the operator's own
+  `vendor:<account>` gate (plan 0184 Boundaries: never reopen one account
+  from another account's probe or snapshot). A `vendor:<account>` gate opens
+  by the meter alone (`fleet-quota observe`), exactly as before this plan.
+  Due at `resets_at` + 2 minutes, then every `review_probe_minutes`; with no
+  `resets_at`, every `review_probe_minutes`. An answered probe opens the gate
+  `by probe`, and only that gate — a review probe that answers also opens its
+  own model's gate, never another account's. An error opens nothing.
 
 ## A broken review path (plan 0095, ADR-0018)
 
@@ -402,7 +424,7 @@ row, so the held queue above never sees it.
 - **Resumed on the same probe (D4).** 0094's probe loop skips `review-path:*`. On
   the first sweep that finds the gate open, in any repo mode but `off`, mopsus
   checks in order: the PR is open at the recorded head and the dispatch lease is
-  orphaned; the single review-retry slot is free; `review_retry_limit` is not
+  orphaned; every review pool slot is free; `review_retry_limit` is not
   reached for the repo, PR and head. It then emits `review-requeued` (with
   `cause: review-path`) and writes the `resume_request`, which `fleet-watch`
   consumes with `resume=True`. The entry becomes `{"resumed": true}`. A forge
@@ -443,14 +465,26 @@ A forge read that fails drops the row from THIS cycle — it never admits the
 row as eligible. The queue comes back oldest first, a PR carrying a
 `Plan: ` marker ahead of a bare session PR.
 
-**The reset probe (`run_probe`, D2, ADR-0016 §3).** At most once per model
-per `review_probe_minutes`, mopsus runs `~/agent/dispatch-review.py
+**The reset probe (`run_probe`, D2, ADR-0016 §3, plan 0248).** At most once
+per model per `review_probe_minutes`, mopsus runs `~/agent/dispatch-review.py
 --probe-limit --model <model>` — the same dispatcher a real review uses, so
-mopsus never holds a Claude credential of its own. Exit 0 records `reset`,
-exit 75 records `held`, anything else (a timeout, a spawn failure) records
-`error` — into a `review_probe` row (`model`, `at`, `outcome`). An `error` is
-never read as a reset; ADR-0016 §3 is explicit that only an ANSWERED probe
-counts.
+mopsus never holds a Claude credential of its own. For a model a registered
+`local_cli` runner declares under a single harness (`_probe_harness`: codex,
+antigravity or muse), it adds `--probe-harness <h>` and, with the stopped
+attempt's own ordinal, `--ordinal <n>` — the ordinal is never defaulted away,
+because it is the account a Codex, antigravity or muse login is seated under
+(plan 0033 D0). This repo's own contract ends at that argv: talos's
+`dispatch-review.py` (plan 0061) is the one that reads `--probe-harness`/
+`--ordinal` and runs the probe as THAT stopped ordinal's reviewer account,
+through that model's own harness, never under mopsus's own Claude
+credential — a talos-side behaviour this repo relies on but does not itself
+check (nothing here spawns talos for real; the test suite stubs
+`subprocess.run` at the argv). Every other model (a Claude bucket, an
+ambiguous or hosted declaration) keeps the argv exactly as before. Exit 0
+records `reset`, exit 75 records `held`, anything else (a timeout, a spawn
+failure) records `error` — into a `review_probe` row (`model`, `at`,
+`outcome`). An `error` is never read as a reset; ADR-0016 §3 is explicit
+that only an ANSWERED probe counts.
 
 **One retry, recorded first (`_attempt_retry`, D3).** Only a probe that comes
 back `reset` triggers a retry, and only on the oldest queued row. Before
@@ -466,14 +500,40 @@ act before the record exists" rule `plan-requeued` follows above.
   `fleet-watch`'s `orphan_sweep` is the one consumer (see below) — mopsus
   spawns nothing itself for this kind.
 
-Both the probe and the retry run DETACHED, under one fleet-wide lock file
-(`locks/review-retry.lock`) — never inside the sweep itself (ADR-0016 §4: at
-most one retried review runs fleet-wide, and reviews share one subscription
-with every interactive session). The lock's fd is inherited across `exec`
-into a `mopsus _review-lock-run` child rather than re-acquired, so there is
-no window between "confirmed free" and "the child holds it" for a second
-caller (the cron sweep and `mopsus review-probe`, D7, both reach this same
-path) to slip through.
+A codex, antigravity or muse reset retries unconditionally: `_attempt_retry`
+checks only `review_path_held` (a broken dispatch path, above) and
+`review_retry_limit`, never the model's `vendor:<account>` gate (D4 above:
+that gate stays the meter's, un-probed). If the probe's own one-off answer
+came back `reset` while the account's gate is still closed — the meter has
+not reopened it yet — the retried review runs into the same limit and is
+held again, having spent one of the bounded `review_retry_limit` attempts
+for nothing. Nothing here widens the probe to open or wait on that gate
+(plan 0184 Boundaries); a vendor account that answers once and then holds
+again is read the same as any other `held` outcome, and costs an attempt
+the same way a Claude retry that holds again does.
+
+Both the probe and the retry run DETACHED, holding slots in the review pools
+(`bin/reviewslots.py`, plan 0320, ADR-0038) — never inside the sweep itself.
+There is one pool per vendor account (`claude`, `codex`, `gemini`, `muse`), each
+`review_slots` slots large (a `fleet-config` key, default 3 each, set by the
+owner), so reviews in different accounts run side by side and ADR-0016 §4's "one
+retried review at a time, fleet-wide" is now "up to a pool's size per account".
+A retry takes one slot in the pool of every account its row's seats may spend
+(every active ordinal of the position, since a retry may run any seat with no
+standing review; a seat chosen only when it runs takes every member's pool, one
+that cannot be placed takes every pool, an API-key or local seat takes none). A
+gate probe takes one slot in its own account's pool (`session`, `weekly` and
+`model:<bucket>` probe through a Claude login: the `claude` pool). The slots are
+taken all or none, non-blocking, with nothing waited on while another is held.
+Their fds are inherited across `exec` into a `mopsus _review-lock-run` child
+(a comma-separated list) rather than re-acquired, so there is no window between
+"confirmed free" and "the child holds them" for a second caller (the cron sweep,
+`mopsus review-probe`, D7, and the review queue all reach the same pools); the
+child holds its whole set from the start, for its probe and, on a reset, its
+retry, and takes nothing of its own. A spend that misses writes the "mopsus wants
+a pool" marker naming every pool it needs, which holds the queue's newer jobs
+back from those pools until it gets in. The drain and the families refresh
+are outside the pools (they keep their own lock files).
 
 **A review that ended without a verdict (plan 0127, ADR-0021).** A
 `review_attempt` row with `outcome='no-verdict'` is retried once, by the same
@@ -500,8 +560,7 @@ path as above (head check, same reviewer, resume request or `--post`,
   (ADR-0028 §1); the old "any review at the head settles a `quota` row" rule
   is gone.
 
-Both kinds take the same `locks/review-retry.lock`, one at a time, oldest row
-first. Only `quota` rows close a model's gate (`review_stop_sweep`) or widen a
+Both kinds take slots in the same review pools, oldest row first. Only `quota` rows close a model's gate (`review_stop_sweep`) or widen a
 failure to `review-quota`; the orchestrator's `review dispatch failed` text is
 never read.
 
@@ -551,7 +610,8 @@ head an earlier drain already retried: it stopped at the limit again, and only a
 answered probe on the one-row sweep resets it.
 
 The drain is a detached `mopsus _review-drain-run` under its own
-`review-drain.lock`, never `review-retry.lock`, so probes, `no-verdict` retries
+`review-drain.lock`, and takes no slot in the review pools (outside the pools,
+as it was outside the one lock), so probes, `no-verdict` retries
 and other buckets carry on. The bucket is reserved — its entry in
 `mopsus.state.json` (`review_drains[<transition id>]`) set to `started` — BEFORE
 the classification scan below runs, not after: that scan costs one forge read

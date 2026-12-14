@@ -120,6 +120,9 @@ file scans nothing and pages):
 """
 import datetime as _dt
 import argparse
+import contextlib
+import fcntl
+import base64
 import fnmatch
 import http.client
 import importlib.machinery
@@ -133,6 +136,7 @@ import socket
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import time
 import sys
 import urllib.request
@@ -1309,6 +1313,17 @@ def _fm_cache_save(cache):
         pass                              # a cache: the next read refetches
 
 
+def _main_is_readable(forge, repo):
+    """True only on a 200 for `repo`'s main branch: the one answer that tells a
+    missing directory on a readable main from a repository the token cannot see
+    (Forgejo answers 404 for both). Any other answer keeps the repo unreadable."""
+    try:
+        st, body = forge.get_branch(repo, "main")
+    except Exception:
+        return False
+    return st == 200 and isinstance(body, dict)
+
+
 def plan_files(repo, token):
     """[(path, front_matter)] for plans/*.md on MAIN. Templates skipped.
 
@@ -1323,6 +1338,14 @@ def plan_files(repo, token):
     st, body = lister(repo, "plans", ref="main") if lister else (0, None)
     if st != 200 or not isinstance(body, list):
         st, body = forge.list_contents(repo, "plans", ref="main")
+    if st == 404 and _main_is_readable(forge, repo):
+        # No plans/ on a main this token can read: a repository enrolled for
+        # dispatch (reviews) that has never had a plan. That is "no plans",
+        # not "unreadable" — reporting it unreadable listed 19 such repos in
+        # fleet-depsd's holds endpoint and made attest-dependency.sh refuse
+        # every attestation (2026-12-01). A 404 on main itself still means
+        # the token cannot see the repository, so it stays unreadable.
+        return []
     if st != 200 or not isinstance(body, list):
         return None                      # unreadable: caller skips the repo
     cache = _fm_cache_load()
@@ -1748,18 +1771,17 @@ def _redispatch_start(repo, path, fm, pr, comment, token, dry_run=False):
 
 
 def _branch_on_origin(repo, path, branch, token):
-    """True/False for whether `branch` exists on `repo`'s origin, confirmed
-    by reading the plan file itself at `ref=branch` — the same `get_contents`
-    verb `_plan_by_id` already reads at `ref="main"`, now pointed at the
-    candidate branch: a nonexistent ref 404s exactly as a missing path would,
-    and every branch this ever runs on forked from a main that carries
-    `path` (D1/D2 of plan 0091 read this as "the PR read this cycle", not a
-    later guess). `None` if the read was inconclusive (neither a 200 nor a
-    404) — a guessed answer here is worse than the skipped cycle None forces
-    on the caller, because either wrong guess strands the plan (a `--resume`
-    with nothing on origin to adopt, or a fresh branch stepping on commits
-    that were the point of resuming)."""
-    st, body = _forge(token).get_contents(repo, path, ref=branch)
+    """True/False for whether `branch` exists on `repo`'s origin, read by
+    asking the forge for the branch itself (`get_branch`, Forgejo
+    `GET /repos/{o}/{r}/branches/{b}`) — not by reading the plan file at
+    `ref=branch`, which reads a plan renumbered on `main`, or moved on the
+    branch, as "branch absent" (eunomia#619). `None` if the read was
+    inconclusive (neither a 200 nor a 404) — a guessed answer here is worse
+    than the skipped cycle None forces on the caller, because either wrong
+    guess strands the plan (a `--resume` with nothing on origin to adopt, or a
+    fresh branch stepping on commits that were the point of resuming).
+    `path` is kept for the callers that still pass it; it is not read."""
+    st, body = _forge(token).get_branch(repo, branch)
     if st == 200 and isinstance(body, dict):
         return True
     if st == 404:
@@ -2423,8 +2445,18 @@ _LOG_TAIL_BYTES = 8192
 LANE_REPORT_PHASES = frozenset({
     "test-lanes",
     "meeting-done",
+    # plan 0278 D3: `meeting-triage` (written before `fleet-triage`, a model
+    # session, starts) is deliberately NOT here: the plan is spending until
+    # `meeting-triaged` closes it. `_last_phase` pairs the two.
+    "meeting-triaged",
     "meeting-refused",
     "triage-refused",
+    # The third failure's page. It spends nothing; the steward that wrote it is
+    # back to polling and backing off, so the phase before it is its state.
+    "meeting-failed",
+    # The steward could not take or write the marker. Nothing is spent; it is
+    # polling and backing off, so the phase before it is its state.
+    "meeting-marker-error",
 })
 
 
@@ -2449,10 +2481,17 @@ def _last_phase(path, skip=LANE_REPORT_PHASES):
         return None          # empty, or one line longer than the tail we read
     if start:
         lines = lines[1:]    # the first line of a cut tail may be a fragment
+    closed = 0               # `meeting-triaged` lines seen, each closing a `meeting-triage`
     for line in reversed(lines):
         parts = line.split()
         if len(parts) < 2:
             return None
+        if parts[1] == "meeting-triaged":
+            closed += 1
+            continue
+        if parts[1] == "meeting-triage" and closed:
+            closed -= 1      # a triage that ended says nothing of the steward's state
+            continue
         if parts[1] not in skip:
             return parts[1]
     return None              # only report lines in the tail: unknown, so live
@@ -2724,6 +2763,60 @@ def _review_path_allows(repo, dry_run=False):
     return allowed
 
 
+def _auto_implementer_seat_allows(repo, plan_id, dry_run=False):
+    """Plan 0264 D3: the implementer seat's own gate, checked once per plan
+    per cycle right before `spawn`/`_redispatch_start` — the only other site
+    (besides the orchestrator's own `launch=True` call, each phase) that
+    launches an implementer. A read that resolves, or a seat holding no
+    `auto-…` value at all, lets the dispatch go on exactly as before; the
+    orchestrator's own `resolve_auto(launch=True)` call records the pick and
+    clears any hold row. A read that holds escalates to one `launch=True`
+    call only when this seat's `auto_hold` row is missing, of another tier,
+    or past its own `next_check` — so a 60-second cycle does not run the
+    backoff up on its own. That call is the one that writes the row and
+    sends the page; `plan-blocked` here never pages (`page=False`) — the
+    seat's own page (plan 0237 D3) is the page."""
+    fm = _fleet_models()
+    try:
+        raw, _layer = fm.resolve_repo(repo, "implementer")
+    except (fm.NotConfigured, fm.UnknownRunner):
+        return True             # no row, or resolve() itself refuses it: not this gate
+    parsed = fm.parse_auto_value(raw) if raw else None
+    if parsed is None:
+        return True
+    tier, preferred = parsed
+    # A read never needs a connection at all (`resolve_auto`'s read branch
+    # never touches `con`) — only the `launch=True` escalation below opens
+    # one, and only when it is actually due.
+    res = fm.resolve_auto(None, repo, "implementer", 1, tier,
+                          preferred=preferred, launch=False)
+    if res["runner"] is None:
+        con = fm.connect()
+        try:
+            due = True
+            try:
+                row = con.execute(
+                    "SELECT next_check FROM auto_hold WHERE repo=? AND "
+                    "position='implementer' AND ordinal=1 AND tier=?",
+                    (repo, tier)).fetchone()
+                if row is not None:
+                    due = lib.parse_ts(row[0]) <= lib.now_utc()
+            except sqlite3.OperationalError:
+                pass                  # no table yet: due, same as no row
+            if due:
+                res = fm.resolve_auto(con, repo, "implementer", 1, tier,
+                                      preferred=preferred, launch=True)
+        finally:
+            con.close()
+    if res["runner"] is not None:
+        return True
+    if not dry_run:
+        reasons = res["held"]["reasons"] if res["held"] else {}
+        _report_blocked(repo, plan_id, "auto-hold:implementer#1",
+                        "auto-hold", "auto-hold", reasons, page=False)
+    return False
+
+
 def _review_path_finish(dry_run=False):
     """Re-probe every closed review-path gate this cycle has not probed (each
     needs an opener), page the transitions once, and name the held repos."""
@@ -2816,6 +2909,243 @@ def _record_page(title, body, delivered, detail, label):
         pass
 
 
+# ------------------------------------------------- model-policy preview/reseat
+# Plan 0247 D4/D5: `config/model-policy.json` lives in THIS repository, so a
+# pull request changing it is only ever on this one — never a repo from
+# config/repos.conf, which is why this is a literal constant and not a loop
+# over `repos()`.
+POLICY_HOME_REPO = "operator/eunomia"
+POLICY_FILE_PATH = "config/model-policy.json"
+
+
+def _fleet_models():
+    """`bin/fleet-models`, loaded lazily like `_fleet_repo`/`_orchestrator_module`
+    above, for the same reason: this file is `SourceFileLoader`'d from
+    directories that do not ship the rest of `bin/`."""
+    loader = importlib.machinery.SourceFileLoader(
+        "fleet_models_for_watch", str(BIN / "fleet-models"))
+    mod = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader("fleet_models_for_watch", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def _policy_state_dir():
+    d = lib.fleet_dir() / "policy-preview"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _read_json_state(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _policy_pr_state_path(repo, number):
+    """One file per (repo, PR number) — the head and the rendered comment's
+    own digest last POSTED for it, so a cycle with neither changed posts
+    nothing (plan 0247 D4)."""
+    key = hashlib.sha256(f"{repo}#{number}".encode()).hexdigest()[:16]
+    return _policy_state_dir() / f"pr-{key}.json"
+
+
+def _policy_content_state_path(digest):
+    """One file per candidate policy CONTENT digest — the preview rows last
+    computed for that exact file, read back by `policy_reseat_sweep` as the
+    "last comment posted for that policy digest" a live move must agree
+    with (plan 0247 D5)."""
+    d = _policy_state_dir() / "content"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{digest}.json"
+
+
+def _policy_applied_state_path():
+    return _policy_state_dir() / "applied.json"
+
+
+def _render_policy_comment(rows):
+    """Plan 0247 D4's comment body: a `Do not merge` first line only when a
+    row is `blocked`, the `moves`/`blocked` rows (by repository), then a
+    `narrowed`/`widened` count — or, with no rows at all, `No seat changes.`"""
+    blocked = sorted((r for r in rows if r["outcome"] == "blocked"),
+                     key=lambda r: (r["repo"], r["position"], r["ordinal"]))
+    moves = sorted((r for r in rows if r["outcome"] == "moves"),
+                   key=lambda r: (r["repo"], r["position"], r["ordinal"]))
+    narrowed = sum(1 for r in rows if r["outcome"] == "narrowed")
+    widened = sum(1 for r in rows if r["outcome"] == "widened")
+    lines = []
+    if blocked:
+        lines.append(f"Do not merge: {len(blocked)} seat(s) would have no "
+                     "model. Set each to an allowed runner, or withdraw the "
+                     "rule.")
+        lines.append("")
+    lines.append("Seat changes if this merges")
+    lines.append("")
+    if not rows:
+        lines.append("No seat changes.")
+        return "\n".join(lines)
+    for r in blocked:
+        lines.append(f"- {r['repo']}: {r['position']}#{r['ordinal']} BLOCKED "
+                     "— no allowed runner left")
+    for r in moves:
+        lines.append(f"- {r['repo']}: {r['position']}#{r['ordinal']} moves to "
+                     f"{r['to']}")
+    lines.append("")
+    lines.append(f"narrowed: {narrowed}, widened: {widened}")
+    return "\n".join(lines)
+
+
+def policy_preview_sweep(token, dry_run=False, post_comment=None):
+    """Plan 0247 D4. For every OPEN pull request on `POLICY_HOME_REPO` that
+    changes `POLICY_FILE_PATH`, comments the seat changes merging it would
+    make — never a block on the merge itself (only branch protection does
+    that; Boundaries). `post_comment`, given, replaces `bin/orchestrator`'s
+    own verb — the recorder the test suite hands this.
+
+    `list_pull_files` is short-circuited on the state file's own recorded
+    head: a fixed head's changed-file set cannot change cycle to cycle, so
+    once a pull request is known, at this exact head, to touch or not touch
+    `POLICY_FILE_PATH`, that one call is skipped on every later cycle with
+    the same head (review of eunomia#1716) — `get_pull` is not: it is the
+    one call that tells this sweep whether the head is still the same."""
+    if post_comment is None:
+        post_comment = _orchestrator_module().post_comment
+    forge = _forge(token)
+    for item in _pull_items(POLICY_HOME_REPO, token):
+        if item == "unreadable":
+            warn(f"{POLICY_HOME_REPO}: policy preview sweep could not list "
+                 "pull requests this cycle")
+            return
+        if item in ("end", "capped"):
+            return
+        for pr in item:
+            if (pr.get("state") or "").lower() != "open":
+                continue
+            number = pr.get("number")
+            state_path = _policy_pr_state_path(POLICY_HOME_REPO, number)
+            prior = _read_json_state(state_path)
+            st, body = forge.get_pull(POLICY_HOME_REPO, number)
+            if st != 200 or not isinstance(body, dict):
+                continue
+            head = ((body.get("head") or {}).get("sha")) or ""
+            if not head:
+                continue
+            if prior and prior.get("head") == head:
+                touches = prior.get("touches", True)
+            else:
+                st, files = forge.list_pull_files(POLICY_HOME_REPO, number)
+                if st != 200 or not isinstance(files, list):
+                    continue
+                names = {f.get("filename") for f in files if isinstance(f, dict)}
+                touches = POLICY_FILE_PATH in names
+            if not touches:
+                if not dry_run:
+                    state_path.write_text(json.dumps({"head": head, "touches": False}))
+                continue
+            st, contents = forge.get_contents(POLICY_HOME_REPO, POLICY_FILE_PATH,
+                                               ref=head)
+            if st != 200 or not isinstance(contents, dict):
+                warn(f"{POLICY_HOME_REPO}#{number}: cannot read "
+                     f"{POLICY_FILE_PATH} at {head[:7]}")
+                continue
+            try:
+                raw = base64.b64decode(contents.get("content") or "")
+            except (ValueError, TypeError):
+                continue
+            fd, tmp_path = tempfile.mkstemp(prefix="fleet-watch-policy-preview-",
+                                            suffix=".json")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                fm = _fleet_models()
+                con = fm.connect()
+                try:
+                    try:
+                        rows = fm.preview(con, tmp_path)["rows"]
+                    except fm.PolicyRefused as e:
+                        rows = None
+                        comment_body = (f"Seat changes if this merges\n\n"
+                                        f"{POLICY_FILE_PATH} at this head does "
+                                        f"not load: {e}")
+                finally:
+                    con.close()
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            if rows is not None:
+                comment_body = _render_policy_comment(rows)
+                if not dry_run:
+                    digest = hashlib.sha256(raw).hexdigest()
+                    _policy_content_state_path(digest).write_text(
+                        json.dumps({"rows": rows}))
+            comment_digest = hashlib.sha256(comment_body.encode()).hexdigest()
+            if prior and prior.get("head") == head and prior.get("digest") == comment_digest:
+                continue
+            if dry_run:
+                continue
+            if not post_comment(POLICY_HOME_REPO, number, comment_body, forge=forge):
+                # Not recorded: the next cycle must see neither a matching
+                # `head` nor a matching `digest` here and try again, rather
+                # than a failed post being mistaken for a delivered one that
+                # need not repeat (review of eunomia#1716).
+                warn(f"{POLICY_HOME_REPO}#{number}: policy preview comment "
+                     "not posted — will retry next cycle")
+                continue
+            state_path.write_text(json.dumps({"head": head, "touches": True,
+                                              "digest": comment_digest}))
+
+
+def policy_reseat_sweep(dry_run=False):
+    """Plan 0247 D5. Once the shipped `config/model-policy.json`'s own
+    content changes, moves every seat it now denies — but only to the
+    runner plan 0247 D4's own comment for that exact content already
+    announced, read back from `_policy_content_state_path` (see its
+    docstring and `fleet-models`'s `reseat`)."""
+    fm = _fleet_models()
+    try:
+        shipped = fm.POLICY_PATH.read_bytes()
+    except OSError as e:
+        warn(f"policy reseat: cannot read {fm.POLICY_PATH} ({e})")
+        return
+    digest = hashlib.sha256(shipped).hexdigest()
+    applied_path = _policy_applied_state_path()
+    prior = _read_json_state(applied_path)
+    if prior and prior.get("sha256") == digest:
+        return
+    promised_rows = (_read_json_state(_policy_content_state_path(digest)) or {}).get("rows")
+    promised = {(r["repo"], r["position"], r["ordinal"]): r["to"]
+               for r in (promised_rows or ()) if r.get("outcome") == "moves"}
+    con = fm.connect()
+    try:
+        try:
+            result = fm.reseat(con, actor="fleet-watch", source="policy",
+                               dry_run=dry_run, promised=promised)
+        except Exception as e:                       # noqa: BLE001
+            warn(f"policy reseat failed ({e.__class__.__name__}: {e}) — "
+                 "will retry next cycle")
+            return
+    finally:
+        con.close()
+    if not dry_run:
+        for row in result:
+            seat = f"{row['repo']} {row['position']}#{row['ordinal']}"
+            if row["outcome"] == "blocked":
+                _notify_once(f"policy-blocked-{row['repo']}-{row['position']}-"
+                             f"{row['ordinal']}",
+                             "Seat has no model the policy allows", seat)
+            elif row["outcome"] == "mismatch":
+                _notify_once(f"policy-mismatch-{row['repo']}-{row['position']}-"
+                             f"{row['ordinal']}-{digest[:12]}",
+                             "Policy reseat move was not announced",
+                             f"{seat}: would set {row['would_set']!r}, "
+                             f"promised {row['promised']!r}")
+        applied_path.write_text(json.dumps({"sha256": digest}))
+
+
 def notify(title, body, label=LABEL_WATCH):
     """True when the page was delivered (or stderr is the configured channel).
     False on a delivery failure — callers must not consume a one-shot on it.
@@ -2835,6 +3165,14 @@ def notify(title, body, label=LABEL_WATCH):
     spam every cycle) but the RECORD reflects the truth — nobody was actually
     paged — the same reading `bin/orchestrator`'s own notify() gives a blank
     channel."""
+    try:
+        # Plan 0283: a digest or log page is recorded, not sent, and counts as
+        # delivered so no caller retries it. An orchestrator that will not load
+        # is a page, never a quiet drop.
+        if _orchestrator_module().hold_back(title, body, extra={"unit": label}):
+            return True
+    except Exception:                                     # noqa: BLE001
+        pass
     angelia = os.environ.get("FLEET_ANGELIA_URL", "").strip()
     url = os.environ.get("FLEET_NTFY_URL", "")
     if not angelia and not url:
@@ -2864,7 +3202,11 @@ def notify(title, body, label=LABEL_WATCH):
         req = urllib.request.Request(url, data=f"{title}: {body}".encode(),
                                      method="POST")
         urllib.request.urlopen(req, timeout=5).read()
-        _record_page(title, body, True, "", label)
+        # Delivered by the FALLBACK. Keep why angelia did not: 2026-11-18..25
+        # angelia answered no send for a week and every row here read `""`,
+        # because the ntfy success overwrote the reason.
+        _record_page(title, body, True,
+                     f"ntfy after {detail}" if detail else "", label)
         return True
     except Exception as e:
         # r8 M3: a schemeless FLEET_NTFY_URL ("ntfy.sh/topic" — an easy paste)
@@ -3258,23 +3600,36 @@ def lane_exe():
     return os.environ.get("FLEET_LANE", str(BIN / "fleet-lane"))
 
 
-_MERGE_SCAN_PAGES = 10
+# Plan 0268. The walk reads `main` newest first until it has seen the plan's
+# commit, so a merge however far back is found; this cap only bounds a walk
+# that cannot reach it. 60 pages of 50 is 3,000 commits: main had 2,438 on
+# 2026-12-05, and eunomia#1272's merge (the oldest a ready plan has needed) was
+# 760 back, 16 pages. A walk this deep happens once per plan file, because
+# what it finds is remembered (`plan_merge_proof`).
+_MERGE_SCAN_PAGES = 60
+_MERGE_PAGE = 50
 
 
-def _merge_commit_of(forge, repo, sha):
-    """The merge commit on main that brought `sha` in, or None.
+def _walk_for_merge(forge, repo, sha):
+    """Where the merge that brought `sha` into main is. Returns one of:
+
+    ("found", merge_sha)  a first-parent merge on main, as before;
+    ("none", None)        the listing reached `sha` and no first-parent merge
+                          brought it in — that cannot change as main grows;
+    ("short", n)          the cap or a failed page ended the walk before
+                          `sha`, after `n` commits. Says nothing about `sha`.
 
     A path-filtered log of main yields the BRANCH commit for a merge-commit
     merge, and `/commits/{sha}/pull` matches only a PR's `merged_commit_id` —
     the merge commit — so the branch commit finds no PR. Walk main (newest
     first) and follow main's FIRST-parent line. A `sha` that is itself on that
-    line landed by rebase/fast-forward, so no merge brought it in: None (a later
-    merge whose branch merely forked after it must not be credited). Otherwise
+    line landed by rebase/fast-forward, so no merge brought it in. Otherwise
     of the first-parent merges whose second parent reaches `sha` take the
     OLDEST: the first to bring it in; later ones only carry it along."""
     parents, order = {}, []
     for page in range(1, _MERGE_SCAN_PAGES + 1):
-        st, commits = forge.list_commits(repo, sha="main", page=page, limit=50)
+        st, commits = forge.list_commits(repo, sha="main", page=page,
+                                         limit=_MERGE_PAGE)
         if st != 200 or not isinstance(commits, list) or not commits:
             break
         for c in commits:
@@ -3284,15 +3639,30 @@ def _merge_commit_of(forge, repo, sha):
                   if isinstance(p, dict)]
             parents[c["sha"]] = ps
             order.append(c["sha"])
-    line, n = [], order[0] if order else None
-    while n in parents and n not in line:
-        line.append(n)
-        n = parents[n][0] if parents[n] else None
-    if sha in line:
-        return None
-    merges = [m for m in line if len(parents[m]) > 1]
-    found = [m for m in merges if _reaches(parents, parents[m][1], sha)]
-    return found[-1] if found else None
+        if sha not in parents:
+            continue
+        line, n = [], order[0]
+        while n in parents and n not in line:
+            line.append(n)
+            n = parents[n][0] if parents[n] else None
+        # The line may end at a commit not listed yet. That is fine: a listing
+        # shows every descendant of `sha` before `sha` itself, so once `sha` is
+        # in it, any merge that brought `sha` in is already listed and on the
+        # line, and the unlisted rest of main cannot hold one. The walk stops
+        # here and never reads main to its root.
+        if sha in line:
+            return "none", None
+        merges = [m for m in line if len(parents[m]) > 1]
+        found = [m for m in merges if _reaches(parents, parents[m][1], sha)]
+        return ("found", found[-1]) if found else ("none", None)
+    return "short", len(order)
+
+
+def _merge_commit_of(forge, repo, sha):
+    """The merge commit `_walk_for_merge` finds, or None for both other
+    results — the shape `bin/orchestrator`'s test of this check reads."""
+    kind, val = _walk_for_merge(forge, repo, sha)
+    return val if kind == "found" else None
 
 
 def _reaches(parents, start, target):
@@ -3308,6 +3678,148 @@ def _reaches(parents, start, target):
     return False
 
 
+# `plan_merge_proof` (plan 0268): where a plan file's newest commit's merge is.
+# A POINTER, never the proof: a row only says which merge commit to check, and
+# every `ok` is re-proven from the forge in the same call. fleet.db is a local
+# file any process of this user can write. fleet-watch is the only writer.
+_PROOF_DB_WARNED = False
+
+
+def _merge_proof_db(action, repo, path, commit_sha=None, outcome=None,
+                    merge_sha=None, pr=None):
+    """The one place `plan_merge_proof` is read or written. `get` returns the
+    row as a dict or None; `put` upserts; `delete` removes. A database that is
+    missing, locked or unwritable returns None/False and says so once per
+    cycle on stderr — it never changes a verdict."""
+    global _PROOF_DB_WARNED
+    try:
+        con = sqlite3.connect(str(_resume_request_db_path()), timeout=5)
+        try:
+            con.execute("""CREATE TABLE IF NOT EXISTS plan_merge_proof (
+                  repo TEXT NOT NULL, path TEXT NOT NULL,
+                  commit_sha TEXT NOT NULL, outcome TEXT NOT NULL,
+                  merge_sha TEXT, pr INTEGER,
+                  created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                  PRIMARY KEY (repo, path))""")
+            if action == "get":
+                r = con.execute(
+                    "SELECT commit_sha, outcome, merge_sha, pr FROM "
+                    "plan_merge_proof WHERE repo=? AND path=?",
+                    (repo, path)).fetchone()
+                return (dict(zip(("commit_sha", "outcome", "merge_sha", "pr"), r))
+                        if r else None)
+            if action == "put":
+                now = time.time()
+                con.execute(
+                    "INSERT INTO plan_merge_proof (repo, path, commit_sha, "
+                    "outcome, merge_sha, pr, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(repo, path) DO UPDATE "
+                    "SET created_at=CASE WHEN commit_sha=excluded.commit_sha "
+                    "THEN created_at ELSE excluded.created_at END, "
+                    "commit_sha=excluded.commit_sha, outcome=excluded.outcome, "
+                    "merge_sha=excluded.merge_sha, pr=excluded.pr, "
+                    "updated_at=excluded.updated_at",
+                    (repo, path, commit_sha, outcome, merge_sha, pr, now, now))
+            elif action == "delete":
+                con.execute("DELETE FROM plan_merge_proof WHERE repo=? AND path=?",
+                            (repo, path))
+            con.commit()
+            return True
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError) as e:
+        if not _PROOF_DB_WARNED:
+            _PROOF_DB_WARNED = True
+            warn(f"plan_merge_proof unavailable ({e.__class__.__name__}) — "
+                 "merge proofs are found by walking main this cycle")
+        return None if action == "get" else False
+
+
+def _merged_by_detail(pr, path, human):
+    """"" when `pr` was merged by the `merger` account, else why not."""
+    by = pr.get("merged_by")
+    login = ((by or {}).get("login") or "") if isinstance(by, dict) else ""
+    if login.lower() != human:
+        return (f"PR #{pr.get('number')} that last changed {path} was "
+                f"merged by {login or 'nobody readable'!r}, not {human!r}")
+    return ""
+
+
+def _total_commits(forge, repo, base, head):
+    st, body = forge.compare_commits(repo, base, head)
+    n = body.get("total_commits") if st == 200 and isinstance(body, dict) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _verify_merge(forge, repo, path, sha, merge, human):
+    """Step 2 of plan 0268 D2, from the forge alone. Returns (True, "") when
+    `merge` is a two-parent merge that brought `sha` into main, through a pull
+    request merged into `main` by the `merger` account; else (False, why).
+    The second item of a pass is that pull request's number."""
+    if not isinstance(merge, str) or not _SHA_RE.match(merge):
+        return False, "no readable merge commit"
+    st, commits = forge.list_commits(repo, sha=merge, limit=1)
+    c = commits[0] if st == 200 and isinstance(commits, list) and commits else None
+    ps = [p.get("sha") for p in ((c or {}).get("parents") or [])
+          if isinstance(p, dict)]
+    if not isinstance(c, dict) or c.get("sha") != merge or len(ps) != 2 \
+            or not all(isinstance(p, str) and _SHA_RE.match(p) for p in ps):
+        return False, f"{merge[:12]} is not a readable two-parent merge"
+    before = _total_commits(forge, repo, ps[0], sha)
+    within = _total_commits(forge, repo, ps[1], sha)
+    if before is None or within is None:
+        return False, f"could not compare {sha[:12]} with merge {merge[:12]}"
+    if before < 1:
+        return False, f"{sha[:12]} was already on main before merge {merge[:12]}"
+    if within != 0:
+        return False, f"merge {merge[:12]}'s branch does not hold {sha[:12]}"
+    st, pr = forge.get_commit_pull(repo, merge)
+    if isinstance(pr, list):
+        pr = pr[0] if len(pr) == 1 else None
+    if st != 200 or not isinstance(pr, dict):
+        return False, f"no pull request found for merge {merge[:12]} (HTTP {st})"
+    base = pr.get("base")
+    if pr.get("merge_commit_sha") != merge or not isinstance(base, dict) \
+            or base.get("ref") != "main":
+        return False, (f"PR #{pr.get('number')} is not a merge of {merge[:12]} "
+                       "into main")
+    why = _merged_by_detail(pr, path, human)
+    return (False, why) if why else (True, pr.get("number"))
+
+
+def _prove_indirect_merge(forge, repo, path, sha, human):
+    """`sha` has no pull request of its own. Find the merge that brought it in
+    (a remembered pointer, else the walk), prove it from the forge, and
+    remember what the walk found. Returns (ok, detail)."""
+    row = _merge_proof_db("get", repo, path)
+    if row and row["commit_sha"] == sha:
+        if row["outcome"] == "none":
+            return False, (f"no merge on main brought in {sha[:12]}, the last "
+                           f"change to {path} (a merge made outside the forge "
+                           "has no record of who made it)")
+        if row["outcome"] == "found":
+            ok, _n = _verify_merge(forge, repo, path, sha, row["merge_sha"], human)
+            if ok:
+                return True, ""
+            _merge_proof_db("delete", repo, path)
+    kind, val = _walk_for_merge(forge, repo, sha)
+    if kind == "short":
+        return False, (f"the walk of main stopped short after {val} commits "
+                       f"without reaching {sha[:12]}, the last change to {path} "
+                       "— this does not say no pull request exists")
+    if kind == "none":
+        _merge_proof_db("put", repo, path, sha, "none")
+        return False, (f"no merge on main brought in {sha[:12]}, the last "
+                       f"change to {path} (a merge made outside the forge "
+                       "has no record of who made it)")
+    ok, num = _verify_merge(forge, repo, path, sha, val, human)
+    if not ok:
+        return False, num
+    _merge_proof_db("put", repo, path, sha, "found", val,
+                    num if isinstance(num, int) else None)
+    return True, ""
+
+
 def plan_merged_by_human(repo, path, token):
     """ADR-0019 §2, plan 0106 D6: was the LAST change to this plan file on main
     merged by the `merger` role (the human)? Returns (ok, detail).
@@ -3316,7 +3828,11 @@ def plan_merged_by_human(repo, path, token):
     first, so a later agent-merged edit or a `done`->`ready` re-flip is caught —
     and the PR that commit landed through. Only `merged_by` is trusted: not the
     PR's approvals (two agent approvals can satisfy an autonomous repo's rule),
-    its title, or any status. Anything unreadable or unfound is a refusal."""
+    its title, or any status. Anything unreadable or unfound is a refusal.
+
+    A commit with no pull request of its own was brought in by a merge commit
+    (plan 0268): that merge is proven from the forge on every call, and
+    `plan_merge_proof` only says where to look."""
     human = ROLES["merger"].account.lower()
     try:
         forge = _forge(token)
@@ -3328,23 +3844,16 @@ def plan_merged_by_human(repo, path, token):
             return False, f"the newest commit touching {path} has no readable sha"
         st, pr = forge.get_commit_pull(repo, sha)
         if st != 200 or not isinstance(pr, (dict, list)) or not pr:
-            merge = _merge_commit_of(forge, repo, sha)
-            if merge:
-                st, pr = forge.get_commit_pull(repo, merge)
+            return _prove_indirect_merge(forge, repo, path, sha, human)
     except Exception:                            # noqa: BLE001 — unreadable is a refusal
         return False, f"forge read failed looking up the merge of {path}"
     if isinstance(pr, list):
         pr = pr[0] if len(pr) == 1 else None
-    if st != 200 or not isinstance(pr, dict):
+    if not isinstance(pr, dict):
         return False, (f"no pull request found for commit {sha[:12]} "
                        f"(HTTP {st}) — cannot show a human merged {path}")
-    by = pr.get("merged_by")
-    login = ((by or {}).get("login") or "") if isinstance(by, dict) else ""
-    if login.lower() != human:
-        return False, (f"PR #{pr.get('number')} that last changed {path} was "
-                       f"merged by {login or 'nobody readable'!r}, not "
-                       f"{human!r}")
-    return True, ""
+    why = _merged_by_detail(pr, path, human)
+    return (False, why) if why else (True, "")
 
 
 def _human_merge_gate(repo, path, plan_id, token, dry_run=False):
@@ -3564,8 +4073,14 @@ def lane_sweep(token, dry_run=False):
 MEETING_LABEL_PREFIX = "org.eunomia.fleet-meet."
 MEETING_WINDOW_DAYS = 14
 MEETING_RETRY_SECS = 30 * 60
-MEETING_MARKER_STALE_SECS = 3600
+# A marker's holder runs fleet-meet and then fleet-triage, each up to
+# MEET_TIMEOUT (3600 s) plus its kill grace, and the sweep's job cannot refresh
+# the marker while it waits. A marker older than that chain belongs to a job
+# that died. Anything shorter let a LIVE meeting lose its marker to a second
+# one, whose own release then unlinked the replacement (plan 0278 round 2).
+MEETING_MARKER_STALE_SECS = 2 * 3600 + 900
 EXIT_MEET_LATER = 75
+EXIT_MEET_HOST = 4     # plan 0278 D3: fleet-meet's HostError, a failure and not a refusal
 # The stderr lines fleet-meet prints when a forge read dies in transport.
 _FORGE_LATER_RE = re.compile(r"listing did not finish|could not read \S+#\d+")
 
@@ -3622,10 +4137,36 @@ def _read_json(path):
         return None
 
 
-def _meeting_take_marker(key):
-    """True when this sweep now owns the plan's marker. A marker older than an
-    hour belongs to a job that died: it is replaced, and the replacement logged."""
+@contextlib.contextmanager
+def _meeting_lock(path, wait=True):
+    """Serialise the check-then-replace on one marker. Without it two takers can
+    both read the same stale marker, one replaces it, and the other then unlinks
+    the FIRST taker's fresh marker: both hold the plan and both write its
+    `findings.json`. The lock is its own file, never the marker, and is held only
+    for the few calls below. An unlockable file raises OSError: contention is
+    the caller's False, and an error must not read as contention, or a lock that
+    never opens silently prevents every meeting."""
+    fd = os.open(str(Path(str(path) + ".lock")), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)                       # closing drops the lock
+
+
+def _meeting_take_marker(key, token=None):
+    """True when this sweep now owns the plan's marker. A marker older than
+    MEETING_MARKER_STALE_SECS belongs to a job that died: it is replaced, and the
+    replacement logged. `token`, when given, is written into the marker so its
+    holder can later release only its own (`_meeting_release_marker`). False
+    means another holder has it; a lock or marker file that cannot be opened,
+    written or replaced raises OSError, which is not contention."""
     path = _meeting_dir() / f"{key}.running"
+    with _meeting_lock(path):
+        return _meeting_take_marker_locked(key, path, token)
+
+
+def _meeting_take_marker_locked(key, path, token):
     for _ in range(2):
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -3640,20 +4181,73 @@ def _meeting_take_marker(key):
                  f"({int(age)}s old — its job died)")
             try:
                 path.unlink()
-            except OSError:
-                return False
+            except FileNotFoundError:
+                pass                    # replaced or released under us: look again
             continue
-        except OSError:
-            return False
         with os.fdopen(fd, "w") as fh:
-            fh.write(str(int(time.time())))
+            fh.write(token if token is not None else str(int(time.time())))
         return True
     return False
 
 
-def _meeting_spawn(repo, plan_id, pr, head, pair, key, lanes=()):
+def _meeting_release_marker(path, token, wait=True):
+    """Unlink the marker only while it is still the one `token` wrote: a marker
+    replaced as stale since belongs to its new holder. `wait=False` is for a
+    signal handler: it may have interrupted this very process while it holds the
+    lock on another descriptor, and flock would then block on itself forever. The
+    lock busy, the marker is left, and goes stale like any dead holder's."""
+    try:
+        with _meeting_lock(path, wait):
+            if Path(path).read_text(encoding="utf-8") != token:
+                return
+            Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _meeting_job_lanes(orch, repo, plan_id, head, forge, lanes, heads_out=None):
+    """The sweep's lanes plus every lane (met or not run) the findings document
+    for this head already records, so a re-meeting never drops a lane an earlier
+    meeting had (plan 0278 D4). A recorded lane is re-validated first: one that
+    is no longer a lane of the plan (closed and retargeted, re-authored) would
+    make `fleet-meet` refuse the whole named set, and a refusal is permanent.
+
+    Only a read that ESTABLISHES a recorded lane is gone (404/410) or no longer
+    a lane leaves it out. A read that does not answer (any other status, an
+    exception, the meet module that will not load) returns None: the caller defers the
+    re-meeting rather than replace the document without that lane."""
+    out = set(lanes)
+    try:
+        recorded = orch.recorded_lane_prs(plan_id, head)
+    except Exception:                                    # noqa: BLE001 — no document
+        recorded = []
+    extra = [n for n in recorded if n not in out]
+    if extra:
+        try:
+            fm, roles = orch._meet_module(), lib.agent_roles()
+        except Exception:                                # noqa: BLE001
+            return None
+        for n in extra:
+            try:
+                st, pull = forge.get_pull(repo, n)
+                if st in (404, 410):
+                    continue
+                if st != 200 or not isinstance(pull, dict):
+                    return None
+                if fm.lane_problem(pull, plan_id, roles) is None:
+                    out.add(n)
+                    if heads_out is not None:
+                        heads_out[n] = ((pull.get("head") or {}).get("sha")) or ""
+            except Exception:                            # noqa: BLE001
+                return None
+    return sorted(out)
+
+
+def _meeting_spawn(repo, plan_id, pr, head, pair, key, lanes=(), token=None):
     argv = [sys.executable, str(BIN / "fleet-watch"), "--meeting-job",
             repo, plan_id, str(pr), head, pair]
+    if token:
+        argv += ["--meeting-token", token]
     if lanes:
         argv += ["--meeting-lanes", ",".join(str(n) for n in lanes)]
     child = dict(_child_env(), EUNOMIA_SESSION=f"meet-{slug_of(plan_id)}-{uuid.uuid4().hex[:8]}",
@@ -3707,44 +4301,84 @@ def meeting_sweep(token, dry_run=False):
         try:
             if orch is None:
                 orch = _orchestrator_module()
-            if orch.findings_current(plan_id, merged_head, repo, forge):
-                continue
-            heads = []
+            heads, live = [], set()
+            fm, roles = orch._meet_module(), lib.agent_roles()
             for n in sorted(lane_prs):
                 st, body = forge.get_pull(repo, n)
+                if st in (404, 410):
+                    continue            # gone: one deleted lane must not stop the rest
                 if st != 200 or not isinstance(body, dict):
-                    heads = None
+                    heads = None        # unreadable is not gone: wait for the next sweep
                     break
+                if fm.lane_problem(body, plan_id, roles) is not None:
+                    # Retargeted or re-authored since its event: naming it would
+                    # make `fleet-meet` refuse the whole set, permanently.
+                    continue
+                live.add(n)
                 heads.append(f"{n}:{((body.get('head') or {}).get('sha')) or ''}")
+            if heads is not None:
+                lane_prs = live
+            current = bool(heads is not None
+                           and orch.findings_current(plan_id, merged_head, repo, forge,
+                                                     sorted(lane_prs)))
         except Exception as e:
             warn(f"meeting sweep: {repo} {plan_id}: {e.__class__.__name__}: {e}")
             continue
         if heads is None:
             continue
-        pair = hashlib.sha256(
-            "|".join([merged_head] + heads).encode()).hexdigest()[:16]
+        # A current document ends it. Retrying a failed fleet-triage on a current
+        # document is plan 0298's (split out of plan 0278 D3).
+        if current:
+            continue
+        extra_heads = {}
+        job_lanes = _meeting_job_lanes(orch, repo, plan_id, merged_head, forge,
+                                       sorted(lane_prs), extra_heads)
+        if job_lanes is None:
+            warn(f"meeting sweep: {repo} {plan_id}: a recorded lane could not be "
+                 "read; the meeting waits for the next sweep")
+            continue
+        if not job_lanes:
+            continue                    # every lane it knew is gone; nothing to meet
+        # The pair names every lane the job passes, not only the sweep's own: a
+        # refusal caused by an extra recorded lane is permanent for THAT set, and
+        # must not outlast the lane's removal (plan 0278 round 2).
+        pair = hashlib.sha256("|".join(
+            [merged_head] + heads
+            # a recorded-only lane is named WITH its head: a refusal recorded
+            # for one head must not suppress the retry once that lane moves
+            + [f"x{n}:{extra_heads.get(n, '')}" for n in job_lanes
+               if n not in lane_prs]).encode()).hexdigest()[:16]
         key = _meeting_key(repo, plan_id)
         state = _read_json(_meeting_dir() / f"{key}.state") or {}
         if state.get("pair") == pair:
-            if state.get("code") == 1:
+            # A state written before plan 0278 has no "what": its exit 1 may have
+            # been a host failure (fleet-meet exited 1 for both then), which is
+            # not a refusal. It is met once more; a true refusal exits 1 again,
+            # is recorded with "what", and is paged once.
+            if state.get("code") == 1 and "what" in state:
                 continue                # paged; not retried for this pair
-            if (state.get("code") == EXIT_MEET_LATER
+            if (state.get("code") in (EXIT_MEET_LATER, EXIT_MEET_HOST)
                     and time.time() - float(state.get("ts") or 0) < MEETING_RETRY_SECS):
                 continue
         if dry_run:
             print(f"DRY-RUN would meet {repo} {plan_id} against #{impl.get('number')}")
             continue
-        if not _meeting_take_marker(key):
+        # Not `token`: that is the forge credential this sweep keeps using for
+        # every later plan in the loop.
+        marker_token = uuid.uuid4().hex
+        try:
+            if not _meeting_take_marker(key, marker_token):
+                continue
+        except OSError as e:
+            warn(f"meeting sweep: {repo} {plan_id}: the meeting marker could not be "
+                 f"taken ({e.__class__.__name__}: {e})")
             continue
         try:
             _meeting_spawn(repo, plan_id, impl.get("number"), merged_head, pair, key,
-                           sorted(lane_prs))
+                           job_lanes, marker_token)
         except OSError as e:
             warn(f"meeting sweep: {repo} {plan_id}: job would not start ({e})")
-            try:
-                (_meeting_dir() / f"{key}.running").unlink()
-            except OSError:
-                pass
+            _meeting_release_marker(_meeting_dir() / f"{key}.running", marker_token)
             continue
         started += 1
         print(f"meeting sweep: started the meeting for {repo} {plan_id} "
@@ -3752,39 +4386,93 @@ def meeting_sweep(token, dry_run=False):
     return started
 
 
-def meeting_job(repo, plan_id, pr, head, pair, lanes=()):
+_MEETING_KILL_GRACE_SECS = 15
+
+
+def _run_meeting_child(argv, timeout):
+    """subprocess.run, but the child runs in its own process group and a timeout
+    ends the whole group: SIGTERM first, so `fleet-meet` kills its lane runner
+    (which runs in a session of its own) and sweeps its nonce, then SIGKILL after
+    a grace. `subprocess.run` kills only the child, leaving that runner alive for
+    the retry to run beside (plan 0278 round 3). Raises TimeoutExpired as run does."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for sig, wait in ((signal.SIGTERM, _MEETING_KILL_GRACE_SECS), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:
+                break
+            try:
+                p.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+def meeting_job(repo, plan_id, pr, head, pair, lanes=(), token=None):
     """The supervised job: fleet-meet, then on exit 0 fleet-triage. Records the
     outcome for the sweep, pages once on a failure, and always releases the
-    marker."""
+    marker.
+
+    Plan 0278: the lanes passed to fleet-meet are the sweep's, which already
+    holds every lane the findings document records (re-validated, see
+    `_meeting_job_lanes`). A signal-killed fleet-meet is a failure (exit 4).
+    Exit 1 is a refusal, paged once and not retried for this pair. Exit 4, a
+    timeout or an OSError is a failure: retried every MEETING_RETRY_SECS, and
+    paged as "failed" once, after three in a row. fleet-triage's exits are as
+    before plan 0278: 0 and 3 end the job, anything else is paged "refused";
+    retrying its failures is plan 0298's. `token` is the one the sweep wrote into
+    the marker: the job releases only a marker that still carries it (a marker
+    replaced as stale belongs to its new holder). A job started without one (an
+    older sweep's) releases unconditionally, as before."""
     key = _meeting_key(repo, plan_id)
     code, tail = 1, ""
     prior = _read_json(_meeting_dir() / f"{key}.state") or {}
     already_paged = prior.get("pair") == pair and bool(prior.get("paged_later"))
+    fails = int(prior.get("fails") or 0) if prior.get("pair") == pair else 0
+    lanes = sorted({int(n) for n in lanes})
     argv = [sys.executable, str(BIN / "fleet-meet"), repo, plan_id, "--impl", str(pr)]
     for n in lanes:
         argv += ["--lane", str(n)]
+    what, triaging = "fleet-meet", False
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
+        r = _run_meeting_child(argv, 3600)
         code, tail = r.returncode, (r.stderr or r.stdout or "")[-200:]
-        what = "fleet-meet"
+        if code < 0:
+            code = EXIT_MEET_HOST
         if code == 0:
-            r = subprocess.run([sys.executable, str(BIN / "fleet-triage"), repo,
-                                plan_id, "--impl-sha", head],
-                               capture_output=True, text=True, timeout=3600)
+            triaging = True
+            r = _run_meeting_child([sys.executable, str(BIN / "fleet-triage"), repo,
+                                    plan_id, "--impl-sha", head], 3600)
             code, what = r.returncode, "fleet-triage"
             tail = (r.stderr or r.stdout or "")[-200:]
             if code == 3:
                 code = 0
     except (OSError, subprocess.TimeoutExpired) as e:
-        what, tail = "meeting job", f"{e.__class__.__name__}: {e}"
+        # A fleet-triage timeout or OSError arrives after fleet-meet succeeded:
+        # the findings are current, so the sweep never retries it. It is the
+        # same refusal-style page as any other fleet-triage failure, not an
+        # exit-4 retry that nothing will make (plan 0298 owns retrying it).
+        code, tail = EXIT_MEET_HOST, f"{e.__class__.__name__}: {e}"
+        what = "fleet-triage" if triaging else "meeting job"
     try:
-        state = {"pair": pair, "code": code, "ts": time.time()}
+        # A fleet-triage exit that is not 0 or 3 is a refusal, as before plan 0278.
+        triage_refused = what == "fleet-triage" and code != 0
+        fails = fails + 1 if code == EXIT_MEET_HOST and not triage_refused else 0
+        state = {"pair": pair, "code": code, "ts": time.time(), "fails": fails,
+                 "what": what}
         # fleet-meet's 75 is also the ordinary "no lane read yet" (silent); only
         # a forge read that did not finish says so on stderr. That one retries
         # every MEETING_RETRY_SECS, so page the first for this pair, not each.
         forge_later = (code == EXIT_MEET_LATER and what == "fleet-meet"
                        and bool(_FORGE_LATER_RE.search(tail)))
-        if forge_later:
+        if forge_later or (prior.get("pair") == pair and prior.get("paged_later")
+                           and code == EXIT_MEET_HOST):
             state["paged_later"] = True
         (_meeting_dir() / f"{key}.state").write_text(json.dumps(state),
                                                      encoding="utf-8")
@@ -3792,17 +4480,27 @@ def meeting_job(repo, plan_id, pr, head, pair, lanes=()):
             notify("Merged-implementation meeting delayed",
                    f"{repo} {plan_id}: the forge did not answer in time; "
                    f"retrying every {MEETING_RETRY_SECS // 60} minutes")
-        if code not in (0, EXIT_MEET_LATER):
+        if code == EXIT_MEET_HOST and fails == 3 and not triage_refused:
+            notify("Merged-implementation meeting failed",
+                   f"{repo} {plan_id}: {what} failed three times in a row for #{pr} "
+                   f"at {head[:8]} — retrying every {MEETING_RETRY_SECS // 60} "
+                   f"minutes. {tail.strip()}")
+        elif triage_refused or code not in (0, EXIT_MEET_LATER, EXIT_MEET_HOST):
             notify("Merged-implementation meeting refused",
                    f"{repo} {plan_id}: {what} exited {code} for #{pr} at "
                    f"{head[:8]} — not retried for this pair of heads. {tail.strip()}")
         print(f"meeting job: {repo} {plan_id} #{pr} {what} exit {code}")
     finally:
-        try:
-            (_meeting_dir() / f"{key}.running").unlink()
-        except OSError:
-            pass
-    return 0 if code in (0, EXIT_MEET_LATER) else code
+        if token:
+            _meeting_release_marker(_meeting_dir() / f"{key}.running", token)
+        else:
+            try:
+                (_meeting_dir() / f"{key}.running").unlink()
+            except OSError:
+                pass
+    refused = (what == "fleet-triage" and code != 0) or code not in (
+        0, EXIT_MEET_LATER, EXIT_MEET_HOST)
+    return code if refused else 0
 
 
 def _lane_sha(rec):
@@ -5183,6 +5881,8 @@ def _sweep_redispatch(repo, plan_id, rec, token, live, cap, waiting, hold,
     if gate is None:
         return 0
     path, fm = gate
+    if not _review_path_allows(repo, dry_run=False):
+        return 0                     # eunomia#806: held — nothing starts or retires
     if not _redispatch_start(repo, path, fm, pr, comment, token):
         # spawn() pages its own failure: fail-assign when no lease existed
         # (the comment is NOT spent), fail-redispatch when one did (it is).
@@ -6063,6 +6763,79 @@ def main_health_sweep(allow, token, dry_run=False):
     return held
 
 
+def _branch_on_origin_state(plan_id):
+    """The `.blocked-state` line of a `branch-on-origin` block."""
+    return f"feat/{slug_of(plan_id)}|branch-on-origin"
+
+
+def _blocked_state(repo, plan_id):
+    try:
+        return _blocked_state_file(repo, plan_id).read_text().strip()
+    except OSError:
+        return ""
+
+
+def _branch_on_origin_detail(plan_id, pr_open=False):
+    """The fixed detail, recomputed on every report. With `pr_open` (the replay
+    on the open-PR path) the guidance is the one that works once a marked pull
+    request exists and no lease is held: the plan-less "keep the commits under
+    another name and delete the branch" route would close that pull request
+    and leave the plan stuck, not dispatch it fresh."""
+    branch = f"feat/{slug_of(plan_id)}"
+    if pr_open:
+        return (f"{branch} is on origin and a pull request carrying "
+                f"`Plan: {plan_id}` is open on it, but no lease is held, so "
+                "nothing resumes the branch and `respawn` is not read. Merge "
+                "the pull request through review as usual; or close it and "
+                f"delete {branch}, then post `redispatch` on the closed pull "
+                "request to dispatch fresh; or set the plan to `abandoned`. "
+                "The entry clears when the branch is gone")
+    return (f"{branch} is already on origin and no pull request carries "
+            f"`Plan: {plan_id}`, so nothing is dispatched onto it. No lease "
+            "is held, so opening a pull request on the branch and posting "
+            "`respawn` does not work. Either keep the commits under another "
+            f"name (push the branch as any name other than {branch}) and "
+            f"delete {branch} — the next cycle dispatches fresh, and the kept "
+            "work is brought in by hand or through the plan text; or delete "
+            f"{branch} deliberately, discarding its commits; or set the plan "
+            "to `abandoned`. The entry clears when the branch is gone")
+
+
+def _report_branch_on_origin(repo, plan_id, dry_run=False, pr_open=False):
+    """Report (and page once per episode) a plan whose `feat/<slug>` is on
+    origin. An episode starts whenever the recorded blocker changes to this
+    one, so the page marker an earlier overlap or dependency block left is
+    cleared first: the owner is told about the branch."""
+    dep = f"feat/{slug_of(plan_id)}"
+    detail = _branch_on_origin_detail(plan_id, pr_open=pr_open)
+    warn(f"{repo}: {plan_id} blocked on {dep} (branch-on-origin) — {detail}")
+    if dry_run:
+        print(f"DRY-RUN blocked {repo} {plan_id} on {dep} "
+             f"(branch-on-origin) — {detail}")
+        return
+    if _blocked_state(repo, plan_id) != _branch_on_origin_state(plan_id):
+        _clear_notified(_marker_key("blocked", repo, plan_id))
+    _report_blocked(repo, plan_id, dep, "branch", "branch-on-origin", detail)
+
+
+def _overlap_held(repo, plan_id, fm, plans, inflight, token, dry_planned,
+                  dry_run):
+    """plan 0171: not onto a file an in-flight plan is changing. True when
+    held (reported)."""
+    block = _plan_overlap_block(repo, plan_id, fm, plans, inflight,
+                                token, extra=dry_planned)
+    if block is None:
+        return False
+    dep, form, reason, detail, pr_num = block
+    warn(f"{repo}: {plan_id} blocked on {dep} ({reason}) — {detail}")
+    if dry_run:
+        print(f"DRY-RUN blocked {repo} {plan_id} on {dep} "
+             f"({reason}) — {detail}")
+    else:
+        _report_blocked(repo, plan_id, dep, form, reason, detail, pr=pr_num)
+    return True
+
+
 def _dispatch_one(repo, path, fm, plans, plans_by_id, inflight, token,
                   dry_run=False, dry_lanes=None, dry_planned=None):
     """One plan's dependency/overlap/dedupe/review-path/human-merge checks and
@@ -6110,19 +6883,6 @@ def _dispatch_one(repo, path, fm, plans, plans_by_id, inflight, token,
             _report_blocked(repo, plan_id, dep, form, reason, detail,
                             page=(reason != "orphan"), orphans=orphans)
         return False
-    # plan 0171: not onto a file an in-flight plan is changing
-    block = _plan_overlap_block(repo, plan_id, fm, plans, inflight,
-                                token, extra=dry_planned)
-    if block is not None:
-        dep, form, reason, detail, pr_num = block
-        warn(f"{repo}: {plan_id} blocked on {dep} ({reason}) — {detail}")
-        if dry_run:
-            print(f"DRY-RUN blocked {repo} {plan_id} on {dep} "
-                 f"({reason}) — {detail}")
-        else:
-            _report_blocked(repo, plan_id, dep, form, reason, detail,
-                            pr=pr_num)
-        return False
     if dry_run and (repo, slug_of(plan_id)) in dry_lanes:
         warn(f"{repo}: {plan_id} shares a branch lane with a plan "
              "already counted this dry-run — an armed run dispatches "
@@ -6135,11 +6895,31 @@ def _dispatch_one(repo, path, fm, plans, plans_by_id, inflight, token,
         return False                 # plan 0211: unreadable — neither clear nor report
     redispatch = None
     if pr is None:
+        # eunomia#719: a branch already on origin is never dispatched onto
+        # fresh. Checked before the overlap hold, so a plan whose branch is
+        # pushed reads `branch-on-origin`, never overlap.
+        on = _branch_on_origin(repo, path, f"feat/{slug_of(plan_id)}", token)
+        if on is None:
+            warn(f"{repo}: branch read for {plan_id} unreadable — not "
+                 "spawning this cycle")
+            return False
+        if on:
+            _report_branch_on_origin(repo, plan_id, dry_run=dry_run)
+            return False
+        if _overlap_held(repo, plan_id, fm, plans, inflight, token,
+                         dry_planned, dry_run):
+            return False
         if not dry_run:
             _clear_blocked(repo, plan_id)
     elif (pr.get("state") or "").lower() == "open":
         if not dry_run:
-            _clear_blocked(repo, plan_id)
+            if _blocked_state(repo, plan_id) == _branch_on_origin_state(plan_id):
+                # an open PR does not clear it, and `blocked.json` is rebuilt
+                # from this cycle's reports: say it again (a no-op for the
+                # event and the page) and leave the state file alone
+                _report_branch_on_origin(repo, plan_id, pr_open=True)
+            else:
+                _clear_blocked(repo, plan_id)
         return False             # open: `respawn`'s case, never ours
     else:
         # a closed/merged marked PR is done, unless the owner says
@@ -6171,6 +6951,11 @@ def _dispatch_one(repo, path, fm, plans, plans_by_id, inflight, token,
                                 detail, page=False,
                                 pr=newest.get("number"))
             return False
+        # eunomia#1220: the overlap hold is judged only for a plan that
+        # would otherwise dispatch — never for a stuck one, above
+        if _overlap_held(repo, plan_id, fm, plans, inflight, token,
+                         dry_planned, dry_run):
+            return False
         if not dry_run:
             _clear_blocked(repo, plan_id)
         redispatch = (newest, comment)
@@ -6178,6 +6963,8 @@ def _dispatch_one(repo, path, fm, plans, plans_by_id, inflight, token,
         return False                 # plan 0095: this repo's review path is held
     if not _human_merge_gate(repo, path, plan_id, token, dry_run=dry_run):
         return False                 # ADR-0019 §2: a human merged this plan
+    if not _auto_implementer_seat_allows(repo, plan_id, dry_run=dry_run):
+        return False                 # plan 0264 D3: the implementer seat holds
     pin = None
     if redispatch:
         started = _redispatch_start(repo, path, fm, *redispatch, token,
@@ -6442,7 +7229,8 @@ def cycle(dry_run=False):
     cycle: a PR opened between cycles must be seen by the next one."""
     global _pulls_memo, _plans_memo, _stat_secs, _stat_pages, _rp_state
     global _stat_finished_released, _stat_finished_pending, _stat_finished_failed
-    global _hold_memo
+    global _hold_memo, _PROOF_DB_WARNED
+    _PROOF_DB_WARNED = False
     global _stat_phase_question, _stat_phase_orphan, _stat_phase_lane
     global _stat_phase_meeting, _stat_phase_main_health, _stat_phase_dispatch
     _stat_secs, _stat_pages = 0.0, 0
@@ -6662,6 +7450,21 @@ def _cycle(dry_run=False):
     except Exception as e:                       # never gate dispatch on it
         warn(f"question sweep failed ({e.__class__.__name__}: {e}) — continuing")
     _stat_phase_question = time.monotonic() - _phase_t
+    # Gated on POLICY_HOME_REPO being itself a configured, enabled dispatch
+    # repository (plan 0247 D4/D5) — never scanned when the operator has
+    # disabled or dropped it from config/repos.conf, the same gate every
+    # other repo-scoped sweep in this cycle is already held to.
+    if POLICY_HOME_REPO in allow:
+        try:
+            policy_preview_sweep(token, dry_run=dry_run)   # plan 0247 D4
+        except Exception as e:                   # never gate dispatch on it
+            warn(f"policy preview sweep failed ({e.__class__.__name__}: {e}) — "
+                 "continuing")
+        try:
+            policy_reseat_sweep(dry_run=dry_run)           # plan 0247 D5
+        except Exception as e:                   # never gate dispatch on it
+            warn(f"policy reseat sweep failed ({e.__class__.__name__}: {e}) — "
+                 "continuing")
     # plan 0181 D4: a checkpoint after every top-level phase below, so a wake
     # does not wait out a whole cycle on a host where cycles run longer than
     # `FLEET_WATCH_INTERVAL` and the sleep tick never gets a turn. `inflight`
@@ -7332,6 +8135,10 @@ def main(argv=None):
     ap.add_argument("--meeting-lanes", default="", metavar="N,N,...",
                     help="internal (plan 0175): the lane PRs the sweep read, "
                          "passed to fleet-meet one --lane each")
+    ap.add_argument("--meeting-token", default="", metavar="TOKEN",
+                    help="internal (plan 0278): the token the sweep wrote into the "
+                         "meeting marker; the job releases only a marker that "
+                         "still carries it")
     args = ap.parse_args(argv)
     dry = args.dry_run
     if args.meeting_job:
@@ -7344,7 +8151,7 @@ def main(argv=None):
         except ValueError:
             ap.error(f"--meeting-lanes {args.meeting_lanes!r} is not a "
                      "comma list of PR numbers")
-        return meeting_job(r, p, n, h, pair, lanes)
+        return meeting_job(r, p, n, h, pair, lanes, args.meeting_token or None)
     if args.pins_only:
         # Deliberately OUTSIDE _single_instance() (r1 L3). Sharing the dispatch
         # watcher's lock had three effects, all wrong: this unit held it across

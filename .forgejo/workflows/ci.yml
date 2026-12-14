@@ -191,13 +191,15 @@ on:
 # step's log (plan 0245). Also
 # revert if a red log names one of the *shared, not redirectable* paths above.
 # This trigger does not expire: the signature means the same thing whenever it
-# appears.
+# appears. The ordered check in the `tests` step's comment comes first.
 concurrency:
   group: eunomia-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # `tests` runs on `cihost`, the macOS host, only. It used to run on
+  # `tests` asks for the `ci` kind, so any host whose runner answers `ci`
+  # can take it (ADR-0035, plan 0288). It needs only python3, git and
+  # network. It used to run on
   # `cihost-linux` as well, for plan 0024 Track A's host-vs-container
   # comparison. That comparison is recorded in docs/fleet-history.md, and
   # ADR-0007 was amended on 2026-11-08 to drop the second full-suite run:
@@ -205,13 +207,14 @@ jobs:
   # cihost CPU for a column nobody reads. `probe-reach` below still runs on
   # both labels, because it checks what the container itself can reach.
   #
-  # The matrix stays, with one label, so the status keeps its name
-  # (`CI / tests (cihost)`) and CI_LABEL keeps working for plans.yml.
+  # The matrix stays, with one label, so the status is `CI / tests (ci)`
+  # (the readers match the `CI / tests` prefix) and CI_LABEL keeps working
+  # for plans.yml's pinned copy.
   tests:
     strategy:
       fail-fast: false
       matrix:
-        label: [cihost]
+        label: [ci]
     name: tests (${{ matrix.label }})
     runs-on: ${{ matrix.label }}
     timeout-minutes: 10
@@ -315,10 +318,19 @@ jobs:
           scratch="${RUNNER_TEMP:-/tmp}/0113-r${GITHUB_RUN_ID:-0}-${CI_LABEL:-tests}"
           rm -rf "$scratch"
           mkdir -p "$scratch/tmp" "$scratch/pip"
+          # Plan 0288: off cihost (buildhost's `ci` account) there is no
+          # ~/dev/.fleet, and bin/fleet-models refuses without it. Point
+          # EUNOMIA_FLEET_DIR (bin/fleetlib.py fleet_dir) at an empty directory
+          # under this run's scratch instead, so no fleet.db outlives the run
+          # or is shared with another. The cleanup step removes it. plans.yml's
+          # lint job carries the same two lines; test_the_two_ci_jobs_share_host_setup
+          # checks both for them.
+          mkdir -p "$scratch/fleet"
           {
             echo "TMPDIR=$scratch/tmp"
             echo "PIP_CACHE_DIR=$scratch/pip"
             echo "EUNOMIA_0113_SCRATCH=$scratch"
+            echo "EUNOMIA_FLEET_DIR=$scratch/fleet"
           } >> "$GITHUB_ENV"
           echo "scratch: $scratch"
 
@@ -374,6 +386,10 @@ jobs:
           # Eight and not `auto`: cihost has 16 cores and also serves models.
           # Runs on different branches overlap (plan 0113), so two of them
           # are sixteen workers. That figure has not been measured on cihost.
+          # The opshost figures above are the only timing on record: the suite
+          # has not been timed on buildhost, so -n 8 and the job's 10-minute
+          # timeout are carried over, not sized for it. Read the TIMING line
+          # of a buildhost run before trusting either.
           #
           # One seed, one shuffled order, divided between the workers:
           # pytest-randomly hands every worker the controller's seed. So one
@@ -392,13 +408,15 @@ jobs:
           #      Passing there is two tests sharing something on the host (a
           #      port, a fixed path, a launchd label); fix the test, and if
           #      it cannot be fixed the same day, drop `-n 8` until it is.
-          #   2. If it passes locally with `-n 8` AND with `-n 0`, it is not
-          #      this change. That is D5's case: two runs overlapping.
-          #   3. A test that "ran longer than 300s" is neither. The slowest
+          #   2. A test that "ran longer than 300s" is neither. The slowest
           #      test takes about three minutes alone and fails its limit
           #      (tests/conftest.py) when the host is busy; seen on opshost on
           #      2026-11-13 at a load average above 80. Re-run before
           #      reverting anything.
+          #   3. If it passes locally with `-n 8` AND with `-n 0`, it is not
+          #      this change. That is D5's case: two runs overlapping. One
+          #      passing re-run does not rule out a cross-worker race in the
+          #      change itself, so a failure that comes back is not D5's case.
           .venv/bin/python -m pytest -q -rs -n 8
           end=$(date +%s)
           echo "TIMING label=$CI_LABEL step=tests seconds=$((end - start))"
@@ -479,6 +497,9 @@ jobs:
   # `privileged: false`, `valid_volumes: []`). Until that config lands,
   # `cihost-linux` simply does not run for a given push, which is the
   # operator bringing the label up, not a failure of this job.
+  #
+  # Stays on cihost (plan 0288): it is evidence about cihost's own paths
+  # (`/Users/operator/agent`, `/opt/homebrew/var/forgejo/data`), ADR-0007.
   probe-reach:
     strategy:
       fail-fast: false
@@ -656,25 +677,37 @@ jobs:
           exit 0
 
   # Plan 0097: run the calls talos makes into eunomia, as programs, against
-  # THIS checkout's bin/. `cihost` only: the bare repositories exist only
-  # there. `needs: tests` so it never overlaps `tests (cihost)` in this run's
-  # own checkout — plan 0113's measurements (docs/fleet-history.md, "What two
+  # THIS checkout's bin/. `cihost` only: that runner holds the ssh key the
+  # clone below uses. `needs: tests` orders it after `tests (ci)`. `tests` no
+  # longer runs on cihost, so the two jobs no longer share a checkout and the
+  # ordering is not needed for that; it stays so a red suite stops this job
+  # early. It once kept the two off each other — plan 0113's measurements (docs/fleet-history.md, "What two
   # eunomia runs share") are about separate RUNS not colliding, not about
   # whether two JOBS of the SAME run share a checkout directory on this
   # self-hosted runner; the concurrency group above serialises RUNS, not jobs
   # within a run, so `needs:` is what keeps these two jobs off each other
-  # regardless of how that unmeasured intra-run question would resolve. No
-  # secrets: the runner and Forgejo both run as `operator`, so talos is read by
-  # a plain `file://` clone. The clone is the job's only git operation against
-  # that root; it never writes there.
+  # regardless of how that unmeasured intra-run question would resolve. Since
+  # 2026-11-29 Forgejo runs on its own host and the runner stayed on cihost, so
+  # talos is read over ssh, not by `file://` from the forge's disk. No secret
+  # is passed to the job: ssh uses the key cihost's `~/.ssh/config` already
+  # names for forge.example. That key is a `operator` user key and can write;
+  # the talos clone is not the job's only git operation against the forge: the
+  # `baseline` fixture in tests/test_talos_contract_live.py also clones
+  # operator/eunomia with the same key. The talos clone's remote is removed
+  # straight after. A read-only deploy key would be needed on both repositories.
+  #
+  # Stays on cihost (plan 0288): buildhost's `ci` account holds no forge key, so
+  # the ssh clone would fail there. It can move once the `ci` account has a
+  # read-only forge key, or the clone goes over HTTPS with the job token.
   talos-contract:
     name: talos-contract
     needs: tests
     runs-on: cihost
     timeout-minutes: 5
     env:
-      # cihost's Forgejo app.ini `ROOT`.
-      FORGEJO_REPOS_ROOT: /opt/homebrew/var/forgejo/data/forgejo-repositories
+      # Where the forge serves git. A `file://` prefix of a directory holding
+      # operator/<repo>.git works too, for a run off the runner.
+      FORGE_GIT_BASE: ssh://git@forge.example:2222
       # The runner id seeded as the owner default for both reviewer positions.
       # Taken from bin/fleet-models's catalog (bin/orchestrator RUNNERS): a
       # hosted, pinned runner, which the reviewer positions require.
@@ -689,7 +722,7 @@ jobs:
       # Plan 0113 D2: the venv, the talos clone and FLEET_DB below are already
       # under $RUNNER_TEMP, but the `install` step's pip install still used
       # the host's default pip cache, and pytest's base temp still followed
-      # the host's default TMPDIR — both shared with `tests` and `lint`. Same
+      # the host's default TMPDIR — both shared with other runs on cihost. Same
       # per-run+per-job key as the `tests` job's own scratch step.
       - name: per-run scratch (plan 0113)
         shell: bash
@@ -707,13 +740,11 @@ jobs:
         shell: bash
         run: |
           start=$(date +%s)
-          if [ ! -d "$FORGEJO_REPOS_ROOT" ]; then
-            echo "::error::$FORGEJO_REPOS_ROOT is missing"
-            exit 1
-          fi
           rm -rf "$RUNNER_TEMP/talos"
-          git clone --depth 1 --branch main \
-            "file://$FORGEJO_REPOS_ROOT/operator/talos.git" "$RUNNER_TEMP/talos"
+          # BatchMode: a key the forge refuses fails here, it never prompts.
+          GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+            git clone --depth 1 --branch main \
+            "$FORGE_GIT_BASE/operator/talos.git" "$RUNNER_TEMP/talos"
           # hygiene, so nothing later can push through it
           git -C "$RUNNER_TEMP/talos" remote remove origin
           echo "talos commit: $(git -C "$RUNNER_TEMP/talos" rev-parse HEAD)"

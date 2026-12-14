@@ -60,14 +60,25 @@ make (plan 0019 §3). **Run it before every first real run against a repo.**
    file per program plus a README and a records file (plan 0221); either
    way the gap carries that same target string.
 7. **The target's CI would not run the lane** (plan 0137, issue #618). Every
-   workflow the target repository has on `main` — `.forgejo/workflows/*.yml`
-   and `*.yaml`, or `.github/workflows/` only when the first directory does
-   not exist (Forgejo's own fallback) — is read from the lane store at
-   `main`'s tip, not at `--sha`, because CI runs the workflow files of the
-   pushed branch and the lane branch is cut from `main`'s tip at landing
-   time. A workflow would run the lane when it has a `push` trigger whose
+   workflow the target repository has on `main` — `*.yml` and `*.yaml` in the
+   first of `.forgejo/workflows`, `.gitea/workflows`, `.github/workflows`
+   that exists (Forgejo's own fallback order, version 15.0.2) — is read from
+   the lane store at `main`'s tip, not at `--sha`. The gate runs **twice**
+   (plan 0274): once here, so a refused repository spends no vendor run, and
+   again at landing on the worktree cut from the freshly fetched `main`, just
+   before the branch is created, because `main` can gain a workflow during
+   the vendor run. The landing refusal's detail starts `at landing:`, ends
+   the run `refused`, pages, and commits, pushes and opens nothing. A
+   workflow would run the lane when it has a `push` trigger whose
    branch filters admit `agent/tests/<plan>/<runner>`, or a `pull_request` /
-   `pull_request_target` trigger whose filters admit `main`. `branches` and
+   `pull_request_target` trigger whose filters admit `main`, **or any other
+   event not on a closed safe list**: `schedule`, `workflow_dispatch`,
+   `release`, `delete`, `fork`, `issues`, `label`, `milestone`,
+   `registry_package`, `watch` — events that cannot fire on the lane's push,
+   its pull request, or activity on that pull request. `create` (fired by the
+   lane's push of a new branch), `issue_comment`, `pull_request_review*`,
+   `workflow_call`, a misspelling and an unknown name all refuse, whatever
+   their configuration, and the detail names the event. `branches` and
    `branches-ignore` are globs where `*` stops at `/` and `**` does not;
    neither filter admits every branch; `paths` and `paths-ignore` always
    admit, since the vendor's file names are not known yet — that can refuse a
@@ -89,10 +100,17 @@ and paged once; nothing is spawned and no branch is left behind.
 
 ## The adapter table
 
+**`sub-codex` cannot reach gate 2 any more** (plan 0240; owner, 2026-11-16).
+`fleet-models` refuses every Codex runner at `tester`, by harness, so no
+`tester` row can ever resolve to one. The row below and `config/codex-tester.sb`
+stay in the tree — they record the measured confinement work plans 0101,
+0207 and 0239 did — but nothing reaches them: a refused seat never gets past
+gate 2 to the adapter table at all.
+
 | runner | stdin shape | result shape |
 | --- | --- | --- |
 | `sub-antigravity` | one NDJSON line, `orchestrator.antigravity_stdin_line` (plan 0066 D2): the prompt. A second, `ANTIGRAVITY_SECOND_TURN`, only after a first turn that was denied a tool and held no document | the JSON object that `result.response` starts with, from the first `result` event that has one, `orchestrator.read_antigravity_results` |
-| `sub-antigravity-flash` | shares `sub-antigravity`'s adapter entry (plan 0243): same stdin shape, same result shape, same recogniser — only the model the registry launches it with (`gemini-3.8-flash-high`) differs | shares `sub-antigravity`'s |
+| `sub-antigravity-flash` | shares `sub-antigravity`'s adapter entry (plan 0243): same stdin shape, same result shape, same recogniser — only the model the registry launches it with (`gemini-4-carbon-high`) differs | shares `sub-antigravity`'s |
 | `sub-codex` | the prompt, raw, on stdin | the JSON document at the path the `-o` flag named |
 | `sub-opus` | the prompt, raw, on stdin | `--output-format json`'s `result` (the lane document, optionally in a code fence) |
 
@@ -115,7 +133,9 @@ further line, `ANTIGRAVITY_SECOND_TURN`, only if that turn was denied a tool
 and held no document. A first turn that answers ends the run on one turn. It
 is never asked a third time. The line is outside `prompt.txt`, so the prompt
 hash does not cover it: two lanes with equal hashes were given the same
-prompt, and an antigravity lane may also have been given this sentence.
+prompt, and an antigravity lane may also have been given this sentence. The
+fact is recorded beside the hash, in `lane_run.second_turn` (1 sent, 0 not),
+and `fleet-meet` will not call such a lane comparable.
 `stdin.bin` holds what was actually written, and the run log's `second-turn
 sent=` line says whether it was. The stream then carries two `result`
 events, with the fields inside `result`, not beside `event`. `response` is JSON
@@ -329,6 +349,16 @@ that rule, and again with it removed, does the OS already turn the caller away?
 | `(deny signal)` + `(allow signal (target same-sandbox))` | `kill -0 <outside pid>` fails | succeeds | **load-bearing** |
 | `(deny mach-lookup)` | throwaway keychain not found | throwaway keychain **readable** | **load-bearing** — and with `SecurityServer`, the two `cfprefsd` names and `trustd.agent` re-allowed (above) those four are the holes, measured not guessed |
 
+**The `lsopen` control opens a Terminal window, and that is kept.** The
+unconfined control run of `open -g x.command` starts Terminal, and the window
+stays after the script ends. Do not swap the control for an app bundle to stop
+that. It was tried on 2026-11-24 (pull requests 1690 and 1692): on the CI host
+Launch Services refuses a script-executable bundle outright, so both `lsopen`
+tests skipped there, and a compiled bundle gave a different answer inside the
+CI runner than by hand. Close the windows with Terminal's own profile setting,
+"When the shell exits: close if the shell exited cleanly", on each host that
+runs the suite.
+
 **The owner's login.** A ChatGPT login refreshes itself and the refresh token
 rotates. The profile therefore allows writes to the real `auth.json`, and no
 copy of it is made. Measured the hard way on 2026-10-11 (see the measurement
@@ -338,7 +368,9 @@ owner's stored one rejected (`refresh_token_reused`). **Do not run a confined
 codex against the real login with the network allowed and `auth.json` read-only.**
 
 The remaining adapter shapes — stdin the raw prompt, the result at the `-o`
-path, usage `None` until a real stream has been dumped — are exercised by the
+path, usage `None` when the stream has no `turn.completed` (a real stream was
+dumped 2026-10-13, codex-cli 0.153.4, and its usage shape is what `_codex_usage`
+reads) — are exercised by the
 fake vendor in `tests/test_fleet_lane.py`; the profile itself by
 `tests/test_codex_confinement.py` (the profile tier runs on every push on macOS,
 spawns no model, and skips with a stated reason where `/usr/bin/sandbox-exec`
@@ -351,16 +383,30 @@ Under `~/dev/.fleet/work/lanes/<plan>/<runner>/`:
 - `bundle.json` — the generated contract fleet-bundle built from the reader
   worktree
 - `prompt.txt` — the exact prompt text, before any adapter wraps it; its
-  sha256 is the byte-identical-input proof a second lane will need
+  sha256 proves two lanes were given equal prompts. It does not prove equal
+  input: a lane that was sent a second turn (below) saw more, and
+  `lane_run.second_turn` records that
 - `stdin.bin` — the adapter's wire bytes (NOT what the sha256 is taken of)
-- `stdout.redacted.txt` — what the vendor wrote, through `redact_transcript`,
-  kept whatever the outcome: a `bad-result` with nothing kept could only be
-  understood by spending a second run
-- `cwd/` — the vendor's empty working directory, containing only
-  `schema.json` (a copy of the result schema) for a runner that reads it from
-  disk. (`sub-opus` and `sub-codex` run from a fresh empty system-temp
-  directory instead; `sub-codex` gets `schema.json` and `result.json` there,
-  `sub-opus` no schema file.)
+
+Not there any more (plan 0277): the vendor's output and its working directory.
+SPEC Principle 6 forbids secret material under the fleet tree, and
+`redact_transcript` catches known shapes only.
+
+- What the vendor wrote, through `redact_transcript`, kept whatever the outcome
+  (a `bad-result` with nothing kept could only be understood by spending a
+  second run), is written to
+  `<EUNOMIA_TRANSCRIPT_DIR, default ~/dev/.orchestrator-transcripts>/lane-<plan>-<runner>-<run_id>.txt`,
+  mode `0600`. Only that path goes in the run log (`stdout-kept`) and in a
+  vendor-error's reason (`the vendor stopped on an error (exit N); output kept
+  at <path>`). If that directory is inside the fleet tree, the run is
+  `refused` before it spawns, and nothing is written to the lane directory in
+  its place.
+- Every runner runs from a fresh empty `tempfile.mkdtemp(prefix="fleet-lane-")`
+  directory (so a runner that reads `schema.json` gets it there, as
+  `sub-codex` does with `result.json`), removed in a `finally` after the result
+  is parsed. A scratch directory that resolves inside the fleet tree (`TMPDIR`
+  pointed into it) is refused before spawn. A removal that fails is logged
+  (`cwd-not-removed`) and warned.
 
 `~/dev/.fleet/work/logs/lane--<plan>--<runner>.log` carries the run's phase
 lines (`gate-*`, `bundle`, `prompt`, `spawn`, `spawn-exit`, `result`, `pr`, or
@@ -395,7 +441,11 @@ partial lands.
 - branch `agent/tests/<plan>/<runner>`, cut from `main`'s tip at landing
   time, never stacked on `--sha`
 - title prefixed `WIP: ` — Forgejo's create-pull API has no draft field, so
-  the prefix is what marks it draft there
+  the prefix is what marks it draft there. On an autonomous repository the
+  prefix now means "not yet met", not "needs a person": `bin/fleet-merge`
+  drops it itself, once every other check holds and right before its own
+  last check (`main` state), when it lands the lane (plan 0229 D1) — the
+  prefix is never left for a human or a Minos click to remove.
 - the body opens with a **header block** — the lines before the first blank
   line: `Tests-for: <plan>` (never `Plan: <id>` — the watcher's own marker,
   whose presence would tell it the plan was dispatched or done), `runner:`,
@@ -488,7 +538,7 @@ hex) are written as values, never through redaction — only `detail`, free text
 from a refusal or a vendor, is redacted and bounded to 300 characters.
 `usage_json` is what the CLI reported (`sub-opus`: `usage`, `modelUsage`,
 `total_cost_usd`, `duration_ms`, `num_turns`; `sub-antigravity`: the `result`
-event's `usage`; `sub-codex`: the last `turn.completed` event's `usage` from its `--json` stream, or NULL when the stream has no such event — that shape is documented by codex and **not yet measured** on a real stream here), capped at 8 KiB.
+event's `usage`; `sub-codex`: the last `turn.completed` event's `usage` from its `--json` stream, or NULL when the stream has no such event — that shape was measured on a real stream, 2026-10-13, codex-cli 0.153.4: `bin/fleet-lane` `_codex_usage`), capped at 8 KiB.
 
 **Outcomes:** `running` (reserved; a row still there after its process is gone
 is a wrapper that died), `pr-opened`, `quota`, `vendor-error`, `timeout`,
@@ -576,7 +626,11 @@ bin/fleet-meet <repo> <plan-id> --impl <pr> [--lane <pr>]... [--dry-run]
 6. **The prompt hash** is read from the header block and from 0100's `lane_run`
    row. Two lanes are `comparable` only when both hashes are *verified* (body and
    row agree) and equal; the sha, runner and branch are never compared, because
-   the same sha can produce different prompts.
+   the same sha can produce different prompts. The hash proves equal prompts,
+   not equal input: no lane may have been sent a second turn either. A row whose
+   `second_turn` is 1, or is NULL or unreadable (a lane recorded before the
+   column existed), makes the lanes not comparable, and the reason names the
+   lane.
 7. **The document** (`config/meeting-findings.schema.json`) is written
    atomically, after validating against the schema, to
    `<work root>/meetings/<plan>/<impl-sha12>/findings.json`; the path is printed.
@@ -638,7 +692,7 @@ under the real home except the worktree, the `.git-store`, the `pytest` director
 and the scratch directory, and the metadata (not the listing, not anything in
 it) of the one directory above the worktree: pytest stats that directory while
 collecting, and without it the first real meeting collected nothing. pytest is
-given `--rootdir <worktree>`. Network is denied except loopback, and TCP to
+given `--rootdir <worktree>`. Network is limited to this host (`outbound: this-host-only`, `bind: any-local-address`, as `bin/fleet-meet` records it; SBPL cannot name loopback, so a bind is allowed on any local address), and TCP to
 `localhost:8200` (keyvault) is denied by name on all three axes: outbound,
 `network-bind` and `network-inbound` (a confined test may not connect to it, bind
 it on any address, or accept on it). It denies `job-creation`,
@@ -843,7 +897,8 @@ and records, for each test in the findings document:
 
 - `covers`: the ids its `covers` markers name (`[]` for an untagged test);
 - `covers_unknown`: those ids that the plan at the implementation head
-  (`plans/<plan>.md`) does not list. Absent when that file cannot be read there.
+  (`plans/<plan>.md`) does not list. Absent when that file cannot be read there, unless the test carried
+  a malformed `covers` marker: then it holds only the bounded text of those markers.
 
 Both are optional in `config/meeting-findings.schema.json`, so a document
 written before this plan still validates. The lane result schema is unchanged.
@@ -914,13 +969,22 @@ Recorded here, with CLI versions, the first time each is performed on opshost:
    (no landing): the second line was sent after the denied first turn, and
    the result was one file under `tests/lane/`, 9 gaps, no schema errors,
    130,065 tokens as the CLI counts them, 207 s. *(A run through this
-   program that opens the PR is still pending.)*
+   program that opens the PR is still pending for antigravity: its run of
+   2026-10-16 ended `bad-result`, see item 3's record.)*
 3. **codex: the confinement, then the control.** Plan 0101. The live pair ran
    2026-10-13 (codex-cli 0.153.4): confined, a valid document, neither nonce
    and no command executed; control, both nonces. The confined stream carries
    no item for the attempt; the owner accepted "no command executed" and
    `sub-codex` is wired. Counts and `auth.json` mtimes are in the measurement
-   record. *(A run through this program that opens the PR is still pending.)*
+   record. A run through this program that opened the PR was made 2026-10-16
+   (read from `fleet.db` `lane_run` on 2026-12-06): `sub-codex`, run
+   `06GMA8GB0GK665DQF9208VYP80`, plan
+   `0130-a-pr-can-be-reviewed-on-the-cloud-credit`, reader sha `199e865e9a03`,
+   14:33:46Z to 14:34:39Z, outcome `pr-opened`, #912, prompt sha256
+   `d6797453826c2016270342647eb8453e8aab5b24871e2057a7b7a8752de4c4aa`
+   (218,531 bytes), usage input 65,995, output 1,083, reasoning 104 tokens.
+   The same prompt's `sub-antigravity` run (`06GMA8DWW4R8QJJA397BG62RSM`)
+   ended `bad-result` (schema: unexpected keys `toolAction`, `toolSummary`).
 4. **The antigravity settings precondition, both ways**: with
    `permissions.allow` present in `~/.gemini/antigravity-cli/settings.json`
    the precondition refuses; with it removed, a by-hand (never through this
@@ -938,3 +1002,36 @@ Recorded here, with CLI versions, the first time each is performed on opshost:
 
 The handoff (plan §5) is the same list, filled in, plus the prompt size
 measured against eunomia's own bundle and what the human egress read found.
+
+## Plan 0278: verdicts, missing lanes, ids, `covers`, exit 4
+
+- **Per-item verdict.** `disagree` only when one lane is all `pass` and another
+  lane has a `fail` (an `error` counts as a fail). All-pass against skip-only, and
+  every other mix, is `inconclusive`. Every combination gets exactly one verdict.
+- **`lanes_missing`.** A lane whose `run.outcome` is not `ran` (refused, timeout,
+  collection-error) is left out of the per-item verdicts and listed in
+  `lanes_missing` with `run.reason`; `partial` is then true.
+- **Item ids.** `### D<n>.`, `### D<n> —`, `### D<n> text`, `**D<n>.`,
+  `**D<n> —`, `**D<n>:**` and `**D<n>:`, each optionally as a list item. A
+  suffixed id such as `D2b` is kept as written.
+- **`covers` caps.** String arguments are ids; any other argument, a nested list or
+  a keyword argument is recorded as a `str()` of at most 64 characters in
+  `covers_unknown`, with a `covers_note`. At most 32 entries per test in each of
+  `covers` and `covers_unknown`; longer ids are cut and noted. The findings schema
+  carries the matching `maxItems` and `maxLength`.
+- **Exit 4.** `fleet-meet` exits 1 for a refusal (permanent for that head) and 4 for
+  a host-level failure (sandbox, object store, a forge read that ended on an HTTP
+  error), which a caller retries. A refusal does not heal on its own and a host
+  failure does, so the two must not share a code.
+- **Reviewer verdicts.** A dispatcher's `COMMENT` carrying
+  `Review-provenance-role: verdict` withdraws that account's earlier approval; a
+  plain `COMMENT` does not.
+- **Which lanes a meeting reads.** `findings_current` takes the lanes the caller
+  holds, because the document cannot know of a lane opened after it was written. A
+  `not_run` lane is met again only when its head or the human's approval at its
+  head changed.
+- **Reviewer seat (D7).** The seat and accounts are operator/talos's decision
+  (`dispatch-review.py`, read at talos main 7a37598). Eunomia predicts them
+  (preferring the `position=` talos posted is plan 0298's). A talos change to the seat or account rule
+  must be followed in `_lane_review_seat`, `expected_reviewers` and
+  `review_position`.

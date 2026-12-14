@@ -42,6 +42,14 @@ _forge_spec = importlib.util.spec_from_loader("fleetforge", _forge_loader)
 fleetforge = importlib.util.module_from_spec(_forge_spec)
 _forge_loader.exec_module(fleetforge)
 
+# Plan 0263 D1: the only source of "what did this id replace" — never the id's
+# own text (Boundaries).
+_families_loader = importlib.machinery.SourceFileLoader(
+    "fleetfamilies", str(Path(__file__).resolve().parent / "fleet-families"))
+_families_spec = importlib.util.spec_from_loader("fleetfamilies", _families_loader)
+fleetfamilies = importlib.util.module_from_spec(_families_spec)
+_families_loader.exec_module(fleetfamilies)
+
 DB = os.path.expanduser(os.environ.get("FLEET_DB", "~/dev/.fleet/fleet.db"))
 _DEFAULT_FORGEJO_URL = "http://forge.example:3000"
 # The default owner lives here, at this CLI's one edge, not in fleetforge.py
@@ -49,7 +57,7 @@ _DEFAULT_FORGEJO_URL = "http://forge.example:3000"
 # make sense in a repository that is not ours.
 OWNER = os.environ.get("FLEET_FORGE_OWNER", "operator")
 REPOS = os.environ.get("FLEET_REVIEW_REPOS",
-                       "agent-bus,agent-guardrails,ares,bakeoff-ongoing,"
+                       "agent-guardrails,ares,bakeoff-ongoing,"
                        "operator-net,keyvault,eunomia,infra,speakhush").split(",")
 REVIEWER = os.environ.get("FLEET_REVIEWER", "revbot")
 # Plan 0197 D4: the owner-maintained price sheet, read fresh on every
@@ -62,7 +70,16 @@ _PRICE_FIELDS = ("input", "cached_input", "cache_write_short", "cache_write_long
 # rows, kept in step by hand. The alias lives here, in the one function that
 # looks a model up, so config/model-prices.json stays exactly the owner's
 # table -- no entry a human did not approve.
-_PRICE_MODEL_ALIAS = {"gemini-4-argon-medium": "gemini-4-argon-high"}
+_PRICE_MODEL_ALIAS = {
+    "gemini-4-argon-medium": "gemini-4-argon-high",
+    # antigravity 1.5.20 ids (2026-11-30). The pricing page prices each model,
+    # not its effort level, so every effort level reads its model's -high row.
+    "gemini-4-neon-low": "gemini-4-neon-high",
+    "gemini-4-neon-medium": "gemini-4-neon-high",
+    "gemini-4-neon-xhigh": "gemini-4-neon-high",
+    "gemini-4-carbon-low": "gemini-4-carbon-high",
+    "gemini-4-carbon-medium": "gemini-4-carbon-high",
+}
 
 
 def _qualify(repo):
@@ -418,12 +435,60 @@ def _price_row_for(prices, model, date):
     return best
 
 
-def cost_for(prices, model, date, in_tok, cached_tok, cache_write_tok, out_tok):
-    """The API-equivalent cost in dollars, or None when `model` has no price
-    row, or when every one of the four token counts is None (nothing to
-    price). A count that IS known prices at 0 tokens of the others that
-    aren't, same as every other total in this module treating "unknown" and
-    "zero" as different facts only where the difference is knowable.
+# Plan 0263 D1: "at most five steps" — a bound on the walk, not a claim that
+# five Claude versions ever actually separate an unpriced id from a priced
+# one; it exists so a cycle or a long-unmaintained price sheet degrades to
+# `—` rather than walking forever.
+_PREDECESSOR_MAX_HOPS = 5
+
+
+def _predecessor_chain(model, max_hops=_PREDECESSOR_MAX_HOPS):
+    """Up to `max_hops` ids, nearest first, that `model` would walk through
+    via `fleet-families previous` (D1) — never inferred from the id's own
+    text (Boundaries: a model of another vendor has no such history, so this
+    returns `[]` for one and the caller's `—` follows from that alone).
+    Stops at the first id with no recorded predecessor, at a repeat (a
+    defensive cycle guard), or at the hop cap."""
+    seen = {model}
+    current = model
+    chain = []
+    for _ in range(max_hops):
+        predecessor = fleetfamilies.previous_for(current)
+        if predecessor is None or predecessor in seen:
+            break
+        chain.append(predecessor)
+        seen.add(predecessor)
+        current = predecessor
+    return chain
+
+
+def _price_row_for_chain(prices, model, date):
+    """(row, priced_as). `row` is `model`'s own price row (direct or via
+    `_PRICE_MODEL_ALIAS`) when it has one, with `priced_as` then `None`
+    (not an estimate). Otherwise the first predecessor's row found by
+    `_predecessor_chain`, with `priced_as` naming that predecessor's id (an
+    estimate — plan 0263 D1). `(None, None)` when nothing in the chain has a
+    row at all."""
+    row = _price_row_for(prices, model, date)
+    if row is not None:
+        return row, None
+    for predecessor in _predecessor_chain(model):
+        row = _price_row_for(prices, predecessor, date)
+        if row is not None:
+            return row, predecessor
+    return None, None
+
+
+def cost_for(prices, model, date, in_tok, cached_tok, cache_write_tok, out_tok,
+             per_request=False):
+    """(cost, priced_as). `cost` is the API-equivalent cost in dollars, or
+    None when `model` (and nothing it chains to, D1) has a price row, or
+    when every one of the four token counts is None (nothing to price). A
+    count that IS known prices at 0 tokens of the others that aren't, same
+    as every other total in this module treating "unknown" and "zero" as
+    different facts only where the difference is knowable. `priced_as` is
+    the predecessor id `cost` was actually priced at when `model` itself had
+    no row (an estimate), else `None`.
 
     `cache_write_tok` prices at the SHORT-TTL rate: every usage source this
     plan reads (talos plan 0042's wire line, and the writer transcripts
@@ -435,20 +500,29 @@ def cost_for(prices, model, date, in_tok, cached_tok, cache_write_tok, out_tok):
     `in_tok + cached_tok` decides the GPT long-context tier (plan 0197 D4's
     table): that is the model's own prompt size, which is what a vendor's own
     context-length pricing tier keys on, not the "new, non-cached" bucket this
-    module otherwise treats as `in`."""
-    row = _price_row_for(prices, model, date)
+    module otherwise treats as `in`.
+
+    Plan 0270 D3: that tier is a PER-REQUEST fact, so `long_context` applies only
+    when `per_request=True`, i.e. the counts are one request's. The default is
+    whole-run totals (every caller today: the `review` table stores one total per
+    run), priced at base rates, because a multi-turn run's cumulative input says
+    nothing about any one request's prompt size. Applying the tier to totals was
+    the 2026-09-02 single-prompt-versus-multi-turn error. Callers must not split
+    a total to fake per-request counts."""
+    row, priced_as = _price_row_for_chain(prices, model, date)
     if row is None:
-        return None
+        return None, None
     if all(v is None for v in (in_tok, cached_tok, cache_write_tok, out_tok)):
-        return None
+        return None, None
     total_in = (in_tok or 0) + (cached_tok or 0)
     lc = row.get("long_context")
-    if lc is not None and total_in > lc["threshold_input_tokens"]:
+    if per_request and lc is not None and total_in > lc["threshold_input_tokens"]:
         row = lc
     price = lambda field: row.get(field) or 0
-    return ((in_tok or 0) * price("input") + (cached_tok or 0) * price("cached_input")
+    cost = ((in_tok or 0) * price("input") + (cached_tok or 0) * price("cached_input")
             + (cache_write_tok or 0) * price("cache_write_short")
             + (out_tok or 0) * price("output")) / 1_000_000
+    return cost, priced_as
 
 
 class TokenError(RuntimeError):
@@ -620,8 +694,14 @@ def _fmt_n(v):
     return "—" if v is None else str(v)
 
 
-def _fmt_cost(v):
-    return "—" if v is None else f"${v:,.2f}"
+def _fmt_cost(v, estimated=False):
+    """A `~` prefix is the only mark an estimated figure carries (plan 0263
+    D1 Boundaries: "do not show an estimate without its mark") — never
+    omitted just because the figure also happens to round the same as an
+    exact one would."""
+    if v is None:
+        return "—"
+    return f"{'~' if estimated else ''}${v:,.2f}"
 
 
 def report(con, repo_filter=None):
@@ -672,22 +752,31 @@ def report(con, repo_filter=None):
         if val is not None:
             acc[key] = (acc[key] or 0) + val
 
-    by_pr, by_model, priced = {}, {}, 0
+    by_pr, by_model, priced, understated = {}, {}, 0, 0
     for (repo, pr, model, verdict, dismissed, submitted_at, uin, ucached, ucw,
          uout, usec, fhigh, fmed, flow) in rounds:
-        cost = cost_for(prices, model, submitted_at, uin, ucached, ucw, uout) if model else None
+        cost, priced_as = (cost_for(prices, model, submitted_at, uin, ucached, ucw, uout)
+                           if model else (None, None))
         if cost is not None:
             priced += 1
+            row, _ = _price_row_for_chain(prices, model, submitted_at)
+            lc = row.get("long_context") if row is not None else None
+            if lc is not None and (uin or 0) + (ucached or 0) > lc["threshold_input_tokens"]:
+                understated += 1
         pr_acc = by_pr.setdefault((repo, pr), {"high": None, "medium": None,
-                                               "low": None, "cost": None})
+                                               "low": None, "cost": None,
+                                               "estimated": False})
         _sum(pr_acc, "high", fhigh)
         _sum(pr_acc, "medium", fmed)
         _sum(pr_acc, "low", flow)
         _sum(pr_acc, "cost", cost)
+        if priced_as is not None:
+            pr_acc["estimated"] = True
 
         m_acc = by_model.setdefault(model or "(none)", {
             "reviews": 0, "approvals": 0, "high": None, "medium": None,
             "low": None, "tokens": None, "seconds": None, "cost": None,
+            "estimated": False, "priced_as": None,
         })
         m_acc["reviews"] += 1
         if verdict == "APPROVED" and not dismissed:
@@ -699,6 +788,9 @@ def report(con, repo_filter=None):
             _sum(m_acc, "tokens", tok)
         _sum(m_acc, "seconds", usec)
         _sum(m_acc, "cost", cost)
+        if priced_as is not None:
+            m_acc["estimated"] = True
+            m_acc["priced_as"] = priced_as
 
     print(f"{'repo':24} {'pr':>5} {'rounds':>7} {'appr':>5} "
           f"{'H':>3} {'M':>3} {'L':>3} {'cost':>10}  span")
@@ -707,11 +799,17 @@ def report(con, repo_filter=None):
         p = by_pr.get((repo, pr), {})
         print(f"{repo:24} {pr:>5} {rounds_n:>7} {appr:>5} "
               f"{_fmt_n(p.get('high')):>3} {_fmt_n(p.get('medium')):>3} "
-              f"{_fmt_n(p.get('low')):>3} {_fmt_cost(p.get('cost')):>10}  {span}")
+              f"{_fmt_n(p.get('low')):>3} "
+              f"{_fmt_cost(p.get('cost'), p.get('estimated', False)):>10}  {span}")
     total_cost = sum(p["cost"] for p in by_pr.values() if p["cost"] is not None)
+    total_estimated = any(p["estimated"] for p in by_pr.values() if p["cost"] is not None)
     print(f"\n{len(pr_rows)} pull requests, {sum(r[2] for r in pr_rows)} reviews, "
-          f"{_fmt_cost(total_cost if priced else None)} API-equivalent "
-          f"({priced} of {len(rounds)} review(s) priced)")
+          f"{_fmt_cost(total_cost if priced else None, total_estimated if priced else False)} "
+          f"API-equivalent ({priced} of {len(rounds)} review(s) priced)")
+    if understated:
+        print(f"{understated} priced review(s) passed their model's long-context threshold "
+              f"in total input and were priced at base rates because per-request usage "
+              f"is not stored, so their cost may be understated")
 
     print(f"\n{'model':28} {'reviews':>7} {'appr':>5} {'H':>3} {'M':>3} "
           f"{'L':>3} {'tokens':>10} {'seconds':>8} {'API-equivalent':>15}")
@@ -720,7 +818,10 @@ def report(con, repo_filter=None):
         print(f"{model:28} {m['reviews']:>7} {m['approvals']:>5} "
               f"{_fmt_n(m['high']):>3} {_fmt_n(m['medium']):>3} {_fmt_n(m['low']):>3} "
               f"{_fmt_n(m['tokens']):>10} {_fmt_n(m['seconds']):>8} "
-              f"{_fmt_cost(m['cost']):>15}")
+              f"{_fmt_cost(m['cost'], m['estimated']):>15}")
+    for model in sorted(by_model):
+        if by_model[model]["estimated"]:
+            print(f"estimated: {model} priced as {by_model[model]['priced_as']}")
     no_price = sum(1 for m in by_model.values() if m["cost"] is None)
     if no_price:
         print(f"\n{no_price} model(s) above show no API-equivalent cost "

@@ -36,6 +36,14 @@ RATE_RESULT = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_pushed_branch(mp, monkeypatch):
+    """mopsus's requeue reads the lease's branch from the forge (eunomia#719);
+    by default nothing is pushed. Only a test that cares overrides it."""
+    monkeypatch.setattr(mp.fwatch, "_branch_on_origin",
+                        lambda repo, path, branch, token: False)
+
+
 @pytest.fixture
 def orch(mp):
     return mp.orch
@@ -59,9 +67,14 @@ def _transcript(*records):
     return "\n".join(json.dumps(r) for r in records) + "\n"
 
 
-def _reason(orch, rec):
+def _reason(orch, rec, phase="before any work"):
+    """The reason the first run's stop writes: the unchanged prefix, the CLI's
+    message, then the phase (eunomia#757). `phase=None` is a row written before
+    the phase existed."""
     msg = orch.read_auth_rejection(_transcript({"type": "system"}, rec))
-    return None if msg is None else f"{orch.CREDENTIAL_REJECTED}: {msg}"
+    if msg is None:
+        return None
+    return f"{orch.CREDENTIAL_REJECTED}: {msg}" + (f" — {phase}" if phase else "")
 
 
 # --- 1. the credential kind ---------------------------------------------------
@@ -274,6 +287,50 @@ def test_the_owner_opens_it_and_a_held_failure_without_a_pr_is_released(
     assert mp.lib.read_lease(lease)["state"] == "released"
 
 
+@pytest.mark.parametrize("phase", ["after work began", None])
+def test_an_after_work_or_phaseless_credential_failure_is_not_requeued(
+        orch, mp, fc, fq, tmp_path, phase):
+    lease, db, conf = _mech(mp, fc, tmp_path,
+                            reason=_reason(orch, AUTH_RESULT, phase=phase))
+    _sweep(mp, db, conf)
+    # the gate still closes for both phases
+    assert fq.gate("credential", db)["state"] == "closed"
+    fq.open_gate("credential", "owner", db=db)
+    _sweep(mp, db, conf)
+    assert _events(tmp_path, "plan-requeued") == []
+    assert mp.lib.read_lease(lease)["state"] == "active"
+
+
+def test_a_token_helper_stop_on_the_first_run_is_phased_before_any_work(
+        orch, mp, fc, fq, helper, tmp_path, monkeypatch):
+    helper("exit 3")
+    monkeypatch.setattr(orch, "work_began", lambda *a: False)
+    with pytest.raises(orch.Stop) as e:
+        orch.claude_token()
+    prefix = orch.rejected_prefix("operator")
+    assert e.value.reason.startswith(prefix + ": ")      # prefix byte for byte
+    reason = orch.credential_phased(e.value.reason, "operator/x", "feat/x", tmp_path)
+    assert reason.startswith(e.value.reason) and reason.endswith("before any work")
+    # once phased it is left alone, and a non-credential reason is untouched
+    assert orch.credential_phased(reason, "operator/x", "feat/x", tmp_path) == reason
+    assert orch.credential_phased("boom", "operator/x", "feat/x", tmp_path) == "boom"
+    lease, db, conf = _mech(mp, fc, tmp_path, reason=reason)
+    _sweep(mp, db, conf)
+    fq.open_gate("credential", "owner", db=db)
+    _sweep(mp, db, conf)
+    assert len(_events(tmp_path, "plan-requeued")) == 1
+
+
+def test_a_credential_stop_after_work_began_is_phased_so(orch, helper, tmp_path,
+                                                         monkeypatch):
+    helper("exit 3")
+    monkeypatch.setattr(orch, "work_began", lambda *a: True)
+    with pytest.raises(orch.Stop) as e:
+        orch.claude_token()
+    assert orch.credential_phased(e.value.reason, "r/x", "feat/x",
+                                  tmp_path).endswith("after work began")
+
+
 def test_a_held_failure_with_a_marked_pr_is_left_alone(
         orch, mp, fc, fq, tmp_path, monkeypatch):
     lease, db, conf = _mech(mp, fc, tmp_path, reason=_reason(orch, AUTH_RESULT))
@@ -316,3 +373,18 @@ def test_no_log_event_or_page_carries_the_token(
             except OSError:
                 continue
             assert STUB not in text, p
+
+
+@pytest.mark.parametrize("wrap", [
+    "merge-main session refused: {r}",
+    "round 2: fix session refused: {r}",
+    "Follow-up for #9 refused: {r}",
+])
+def test_a_credential_stop_wrapped_by_a_pr_phase_session_says_after_work_began(
+        orch, wrap):
+    raw = f"{orch.rejected_prefix('operator')}: the token helper did not run"
+    out = orch.credential_after_work(wrap.format(r=raw))
+    assert out == wrap.format(r=raw) + " — after work began"
+    assert orch.credential_after_work(out) == out
+    assert orch.credential_after_work("round 2: fix session failed") \
+        == "round 2: fix session failed"

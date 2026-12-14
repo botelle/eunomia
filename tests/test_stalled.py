@@ -54,9 +54,20 @@ def _wire(st, monkeypatch, tmp_path):
     # recorder so tests never touch a network, while the tool's own dedupe
     # logic (which decides whether notify() is even called) is exercised for
     # real (mirrors test_mopsus.py's own wiring).
-    calls = []
-    monkeypatch.setattr(st.orch, "notify",
-                        lambda title, body: (calls.append((title, body)), True)[1])
+    #
+    # The one `fleet digest` push (plan 0283) is kept apart, in `calls.digests`:
+    # every older test here counts the per-item pages and should not have to
+    # know a run also ends with a summary.
+    class Calls(list):
+        digests = None
+
+    calls = Calls()
+    calls.digests = []
+
+    def _notify(title, body):
+        (calls.digests if title == st.DIGEST_TITLE else calls).append((title, body))
+        return True
+    monkeypatch.setattr(st.orch, "notify", _notify)
     return calls
 
 
@@ -952,7 +963,8 @@ def test_an_undelivered_page_is_retried_then_stays_silent_once_delivered(
     forge.pulls["o/r"] = [_pr(1, "head1", head_ref="feat/x")]
 
     outcomes = [False, True]
-    monkeypatch.setattr(st.orch, "notify", lambda title, body: outcomes.pop(0))
+    monkeypatch.setattr(st.orch, "notify", lambda title, body: (
+        True if title == st.DIGEST_TITLE else outcomes.pop(0)))
 
     args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
 
@@ -966,6 +978,8 @@ def test_an_undelivered_page_is_retried_then_stays_silent_once_delivered(
     assert data["pages"][0]["delivered"] is True
 
     def fail_notify(title, body):
+        if title == st.DIGEST_TITLE:
+            return True
         raise AssertionError("must not re-notify once delivered")
     monkeypatch.setattr(st.orch, "notify", fail_notify)
     assert st.run(args) == st.EXIT_STALLED
@@ -997,3 +1011,85 @@ def test_a_missing_fleet_db_is_not_a_trouble_and_finds_nothing(
     args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
     assert st.run(args) == st.EXIT_OK
     assert _wire == []
+
+
+# --- the 08:00 digest (plan 0283 D4) -------------------------------------------
+
+
+def _three_findings(st, monkeypatch):
+    monkeypatch.setattr(st, "_token", lambda: ("tok", ""))
+    forge = FakeForge()
+    monkeypatch.setattr(st, "_forge", lambda token: forge)
+    for n in (1, 2, 3):
+        forge.statuses[("o/r", f"head{n}")] = _status("success")
+    forge.pulls["o/r"] = [_pr(n, f"head{n}", head_ref=f"feat/{n}") for n in (1, 2, 3)]
+    return forge
+
+
+def test_a_run_with_three_findings_sends_exactly_one_digest(st, monkeypatch, tmp_path, _wire):
+    _three_findings(st, monkeypatch)
+    args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
+
+    assert st.run(args) == st.EXIT_STALLED
+
+    assert len(_wire.digests) == 1
+    title, body = _wire.digests[0]
+    assert title == "fleet digest"
+    assert "3 unreviewed" in body
+    assert "pages.jsonl" in body and "stalled.log" in body
+    state = json.loads((tmp_path / ".fleet" / "stalled.state.json").read_text())
+    assert state["last_digest"], "a delivered digest is timestamped in the state file"
+
+
+def test_the_digest_counts_digest_rows_since_the_last_delivered_one(st, monkeypatch, tmp_path, _wire):
+    monkeypatch.setattr(st, "_token", lambda: ("tok", ""))
+    monkeypatch.setattr(st, "_forge", lambda token: FakeForge())
+    fleet = tmp_path / ".fleet"
+    fleet.mkdir()
+    (fleet / "stalled.state.json").write_text(json.dumps(
+        {"pages": [], "troubles": [], "last_digest": "2026-12-06T08:00:00Z"}))
+    rows = [{"ts": "2026-12-06T07:00:00Z", "title": "fleet quota", "class": "digest"},
+            {"ts": "2026-12-06T09:00:00Z", "title": "fleet quota", "class": "digest"},
+            {"ts": "2026-12-06T10:00:00Z", "title": "Plan blocked", "class": "digest"},
+            {"ts": "2026-12-06T10:00:00Z", "title": "Main is red", "class": "page"}]
+    (fleet / "pages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
+
+    st.run(args)
+
+    (title, body), = _wire.digests
+    assert "1x fleet quota" in body and "1x Plan blocked" in body
+    assert "Main is red" not in body
+
+
+def test_a_run_with_no_findings_and_no_digest_rows_sends_nothing(st, monkeypatch, tmp_path, _wire):
+    monkeypatch.setattr(st, "_token", lambda: ("tok", ""))
+    monkeypatch.setattr(st, "_forge", lambda token: FakeForge())
+    args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
+
+    assert st.run(args) == st.EXIT_OK
+
+    assert _wire.digests == [] and _wire == []
+
+
+def test_a_digest_that_fails_to_send_is_retried_on_the_next_run(st, monkeypatch, tmp_path, _wire):
+    _three_findings(st, monkeypatch)
+    sent = []
+    outcomes = [False, True]
+
+    def notify(title, body):
+        if title == st.DIGEST_TITLE:
+            sent.append(title)
+            return outcomes.pop(0)
+        return True
+    monkeypatch.setattr(st.orch, "notify", notify)
+    args = _args(_repos_conf(tmp_path, "o/r"), _stalled_conf(tmp_path, default="report"))
+
+    st.run(args)
+    state = json.loads((tmp_path / ".fleet" / "stalled.state.json").read_text())
+    assert "last_digest" not in state
+    st.run(args)
+
+    assert len(sent) == 2
+    state = json.loads((tmp_path / ".fleet" / "stalled.state.json").read_text())
+    assert state["last_digest"]

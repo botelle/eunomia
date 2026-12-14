@@ -66,3 +66,4 @@ full read/write-scoped token even though every call it makes is a read,
 because no read-only credential currently exists on this fleet — a known,
 accepted gap rather than something this tool closes.
 
+**Page classes (plan 0283).** Before it sends, `_notify` asks `config/pages.conf` (through `bin/pagepolicy.py`) for the page's class. A `page` is sent as before. A `digest` or `log` page is not sent: its row is still written to the shared page log, with `delivered: false`, the class as `detail`, and a `class` key, and the function returns true so no caller retries a page that was deliberately not sent. Every row the log receives carries `class`. An unclassified title is a `page`. Orphan and trouble pages are `digest`.

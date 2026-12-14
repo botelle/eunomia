@@ -10,7 +10,7 @@
   §4 (both "different models" passages); [ADR-0019](0019-on-an-autonomous-repo-the-plan-is-the-human-approval.md)
   §3 and §4; [ADR-0021](0021-a-review-that-ended-without-a-verdict-is-retried-once.md)
   §4 ("the same reviewer" is the same ordinal); [ADR-0003](0003-adr-track.md)
-  §5 and [ADR-0004](0004-ignition-gate.md) steps 7a, 7b and 10 (named models in
+  §3 ("a different vendor on purpose", by §2's testers clause) and §5 and [ADR-0004](0004-ignition-gate.md) steps 7a, 7b and 10 (named models in
   actor rows); [ADR-0014](0014-a-pull-request-changes-one-kind-of-thing.md)
   (the new reviewer positions' `'default'` row); [ADR-0011](0011-a-runner-has-a-provenance-class.md)
   header.
@@ -18,6 +18,7 @@
   which permits Fable on API credits and requires nothing; `bin/fleet-models`;
   supersedes the unmerged first draft of this ADR, eunomia#1007.
 - **Amended by:** [ADR-0026](0026-any-runner-may-hold-any-position.md), 2026-10-22 — §2: a reviewer need not be hosted.
+- **Amended by:** [ADR-0031](0031-a-model-policy-may-scope-a-repository-group-to-paths.md) §8 — §1–§2: a model policy deny may name one seat by ordinal (`plan_reviewer#1`); nothing else about ordinals and models changes (recorded 2026-12-10).
 
 ## Context
 
@@ -28,6 +29,9 @@ model was the only source of a second view. The fleet has since grown other
 independent checks: test lanes met against the implementation (ADR-0006), a
 mediator that triages the meeting (ADR-0004), and two reviewer accounts in
 separate sessions. Model diversity can come from those, where configured.
+That includes the test lane: ADR-0003 §3 required a tester from a different
+vendor than the implementer, and that is now configuration too, not a
+requirement (§2 below).
 
 The rules tied reviewer roles to models: `revbot` read as "the Fable
 reviewer" and `rev2bot` as "the Opus reviewer". Fable's weekly limit is shared with

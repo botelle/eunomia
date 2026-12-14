@@ -262,3 +262,93 @@ def test_a_posted_question_on_a_done_plan_releases_and_pages_once(tmp_path):
     released = [e for e in _lease_events(mod) if e.get("type") == "lease-released"]
     assert len(released) == 1
     assert (released[0].get("detail") or {}).get("reason") == "plan-done"
+
+
+# ------------------------------- plan 0277 D1: no forge call for a foreign lease
+def _no_forge(mod):
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise AssertionError("settle_lease reached _forge() for a lease it does not hold")
+    mod._forge = boom
+    return calls
+
+
+def _settle_unheld(mod, write):
+    log = _Log()
+    forge_calls = _no_forge(mod)
+    token_calls = []
+    mod.token_for = lambda role: token_calls.append(role)
+    write()
+    mod.settle_lease(REPO, PLAN_ID, PLAN_PATH, LEASE, log)
+    return log, forge_calls, token_calls
+
+
+def test_a_missing_lease_record_makes_no_forge_call(tmp_path):
+    mod = S._mod(tmp_path)
+    log, forge_calls, token_calls = _settle_unheld(mod, lambda: None)
+    assert forge_calls == [] and token_calls == []
+    assert ("lease-settled", {"released": 0, "held": "unread"}) in log.notes
+
+
+def test_another_sessions_lease_makes_no_forge_call(tmp_path):
+    mod = S._mod(tmp_path)
+
+    def write():
+        S._lease(mod)
+        p = mod.lib.leases_dir() / f"{LEASE}.json"
+        rec = json.loads(p.read_text())
+        rec["holder"] = "someone-else"
+        p.write_text(json.dumps(rec))
+    log, forge_calls, token_calls = _settle_unheld(mod, write)
+    assert forge_calls == [] and token_calls == []
+    assert _rec(mod)["state"] == "active"
+    assert ("lease-settled", {"released": 0, "held": "unread"}) in log.notes
+
+
+def test_no_session_in_the_environment_makes_no_forge_call(tmp_path, monkeypatch):
+    mod = S._mod(tmp_path)
+    monkeypatch.delenv("EUNOMIA_SESSION", raising=False)
+    log, forge_calls, token_calls = _settle_unheld(mod, lambda: S._lease(mod))
+    assert forge_calls == [] and token_calls == []
+    assert ("lease-settled", {"released": 0, "held": "unread"}) in log.notes
+
+
+def test_a_record_without_a_holder_makes_no_forge_call(tmp_path):
+    mod = S._mod(tmp_path)
+
+    def write():
+        S._lease(mod)
+        p = mod.lib.leases_dir() / f"{LEASE}.json"
+        rec = json.loads(p.read_text())
+        del rec["holder"]
+        p.write_text(json.dumps(rec))
+    log, forge_calls, token_calls = _settle_unheld(mod, write)
+    assert forge_calls == [] and token_calls == []
+
+
+def test_a_lease_this_session_holds_still_reads_the_plan_and_releases(tmp_path):
+    mod = S._mod(tmp_path)
+    rec, log, calls = _settle(mod, status="done")
+    assert rec["state"] == "released" and calls == [(LEASE, "plan-done")]
+
+
+def test_the_default_authoring_helper_is_the_fixtures_failing_stub(tmp_path, monkeypatch):
+    """Built so it cannot mint the live token even when the fixture is missing:
+    HOME is empty of the default helper, and the assertion on the env value comes
+    before `token_for` is ever called."""
+    import os
+    import pytest
+    import conftest
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert os.environ.get("FLEET_AUTHOR_TOKEN_CMD") == conftest.NO_AUTHOR_TOKEN_CMD
+    mod = S._mod(tmp_path)
+    os.environ["FLEET_AUTHOR_TOKEN_CMD"] = conftest.NO_AUTHOR_TOKEN_CMD
+    marker = conftest.AUTHOR_TOKEN_MARKER
+    if os.path.exists(marker):
+        os.unlink(marker)
+    with pytest.raises(mod.TokenError):
+        mod.token_for("authoring")
+    assert os.path.exists(marker)
+    os.unlink(marker)

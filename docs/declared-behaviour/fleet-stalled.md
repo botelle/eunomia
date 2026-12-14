@@ -60,3 +60,12 @@ never runs any of the three itself.
   line per trouble, and a refusal line for any repository configured to
   an unbuilt mode.
 
+**Digest (plan 0283).** The per-item and per-trouble pages are `digest`
+class: recorded in the page log, not pushed. After its scan, and not under
+`--dry-run`, a run sends **one** push titled `fleet digest` (class `page`): the
+count of this run's findings by state (`held` excluded), the count of
+`digest`-class rows in the page log since the last delivered digest (or the
+last 24 hours when none exists) by title, and a line naming `pages.jsonl` and
+`stalled.log` for the detail. When both counts are zero nothing is sent. The
+time of the last delivered digest is kept in the state file (`last_digest`); a
+digest that is not delivered leaves it unmoved, so the next run retries it.

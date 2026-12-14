@@ -79,6 +79,7 @@ Config (env):
                         fleet sends lands in the one durable pages.jsonl.
 """
 import argparse
+import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -613,6 +614,8 @@ def _load_state():
     for key in out:
         if isinstance(data.get(key), list):
             out[key] = data[key]
+    if isinstance(data.get("last_digest"), str):
+        out["last_digest"] = data["last_digest"]
     return out
 
 
@@ -675,6 +678,59 @@ def _page_trouble(state, reason, detail, today):
         return
     orch.notify(f"fleet-stalled: {reason}", detail)
     state["troubles"].append({"reason": reason, "detail": detail, "day": today})
+
+
+# --- the digest (plan 0283 D4) ------------------------------------------------
+
+DIGEST_TITLE = "fleet digest"
+DIGEST_FALLBACK_HOURS = 24
+
+
+def _digest_rows_since(since):
+    """{title: count} of `digest`-class rows in pages.jsonl newer than `since`
+    (a `%Y-%m-%dT%H:%M:%SZ` string, which sorts as time). A missing or
+    unreadable ledger is no rows."""
+    counts = {}
+    try:
+        fh = open(orch.pages_path(), encoding="utf-8")
+    except OSError:
+        return counts
+    with fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(row, dict) and row.get("class") == "digest"
+                    and str(row.get("ts", "")) > since):
+                title = str(row.get("title", ""))
+                counts[title] = counts.get(title, 0) + 1
+    return counts
+
+
+def _send_digest(state, findings):
+    """One push for the run: its own findings by state, and the digest-class
+    rows since the last delivered digest (or the last 24 h). Nothing when both
+    are zero. `last_digest` moves only on a delivered send, so a failed digest
+    is retried — with the same rows, and any since — on the next run."""
+    now = lib.now_utc()
+    since = state.get("last_digest") or lib.ts(
+        now - datetime.timedelta(hours=DIGEST_FALLBACK_HOURS))
+    by_state = {}
+    for f in findings:
+        if f["state"] not in NEVER_PAGED:
+            by_state[f["state"]] = by_state.get(f["state"], 0) + 1
+    rows = _digest_rows_since(since)
+    if not by_state and not rows:
+        return
+    parts = []
+    parts.append("findings: " + (", ".join(f"{n} {s}" for s, n in sorted(by_state.items()))
+                                 if by_state else "none"))
+    parts.append("since " + since + ": " + (", ".join(
+        f"{n}x {t}" for t, n in sorted(rows.items())) if rows else "none"))
+    parts.append("detail: pages.jsonl, stalled.log")
+    if orch.notify(DIGEST_TITLE, "\n".join(parts)):
+        state["last_digest"] = lib.ts(now)
 
 
 # --- main --------------------------------------------------------------------
@@ -752,6 +808,7 @@ def run(args):
             _page_trouble(state, reason, detail, today)
 
     if not args.dry_run:
+        _send_digest(state, all_findings)
         _save_state(state)
 
     if troubles:

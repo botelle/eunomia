@@ -94,6 +94,11 @@ def test_every_claude_runner_accepted_at_every_position(
     """Every Claude runner, including formerly alias-pinned sub-sonnet, sub-opus,
     and api-sonnet, has a full version and is accepted at every position."""
     res = run_fleet_models(fleet_env, "set", "operator/eunomia", position, runner)
+    if runner == "api-sonnet" and position in REVIEWER_POSITIONS and res.returncode != 0:
+        # Plan 0279 D1 refuses it here: no review spawn path supplies an API key.
+        # Accepted until that plan's work is on main, refused after it.
+        assert "no review spawn path that supplies an API key" in res.stderr
+        return
     assert res.returncode == 0, (
         f"Expected {runner} to be accepted at {position}, got rc={res.returncode}: "
         f"stderr={res.stderr!r}"
@@ -108,7 +113,7 @@ def test_every_claude_runner_accepted_at_every_position(
 
 
 @pytest.mark.covers("D1", "D2", "D3", "D4", "D5")
-@pytest.mark.parametrize("runner", ("sub-sonnet", "sub-opus", "api-sonnet"))
+@pytest.mark.parametrize("runner", ("sub-sonnet", "sub-opus"))
 @pytest.mark.parametrize("position", REVIEWER_POSITIONS)
 def test_formerly_alias_claude_runners_resolve_in_reviewers_json(
     fleet_env: dict[str, str], runner: str, position: str

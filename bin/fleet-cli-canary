@@ -65,6 +65,9 @@ CLI_CANARY_CONFIG = ROOT / "config" / "cli-canary.json"
 # a test can point it at a fixture file.
 REVIEWER_PROFILE_PATH = "/usr/local/libexec/fleet/share/codex-review.sb"
 
+# Every `-D` `_startup_argv` passes.
+PROFILE_PARAMS = {"LANE", "CODEX_HOME", "CHECKOUT", "BROKER"}
+
 STARTUP_PROMPT = "Reply with the single word ok."
 STARTUP_TIMEOUT_SECONDS = 120
 LANE_TIMEOUT_SECONDS = 1800
@@ -208,11 +211,17 @@ def _codex_home():
 
 
 def _startup_argv(candidate, tail, profile, lane_dir, codex_home):
+    """`CHECKOUT` and `BROKER` are what the reviewer profile takes beyond the
+    tester's two, with the values operator/talos `reviewer-uid/review-codex`
+    `build_cmd` gives a change-only review (talos 1b4122d): the lane as the
+    checkout, and no broker. sandbox-exec ignores a `-D` a profile never reads,
+    so the tester profile gets them too."""
     filled = [t.replace("<lane>", str(lane_dir)) for t in tail]
     if profile is None:
         return (candidate, *filled)
     return ("/usr/bin/sandbox-exec", "-f", str(profile),
             "-D", f"LANE={lane_dir}", "-D", f"CODEX_HOME={codex_home}",
+            "-D", f"CHECKOUT={lane_dir}", "-D", "BROKER=0",
             candidate, *filled)
 
 
@@ -306,6 +315,13 @@ def profile_takes_param(text, name):
     return f'(param "{name}")' in text
 
 
+def profile_unknown_params(text):
+    """Params the profile reads that `_startup_argv` does not set. Such a profile
+    cannot be loaded at all, so a run would blame the candidate for a canary that
+    is out of date (2026-12-12: CHECKOUT and BROKER, on codex 0.177.3)."""
+    return sorted(set(re.findall(r'\(param "([^"]+)"\)', text)) - PROFILE_PARAMS)
+
+
 def profile_grants_auth_write(text):
     """Whether any `(allow file-write* ...)` block in the profile names both
     `CODEX_HOME` and `auth.json` — a textual check, not an SBPL evaluator, and
@@ -329,6 +345,11 @@ def _run_reviewer_startup(candidate, tail, lane_mod, orch_mod, codex_home):
     if not (profile_takes_param(text, "LANE") and profile_takes_param(text, "CODEX_HOME")):
         return {"status": "skipped",
                 "detail": f"{path} does not take both LANE and CODEX_HOME params"}
+    unknown = profile_unknown_params(text)
+    if unknown:
+        return {"status": "skipped",
+                "detail": f"{path} takes {', '.join(unknown)}, which this canary does "
+                          "not set — update _startup_argv"}
     if not profile_grants_auth_write(text):
         return {"status": "skipped",
                 "detail": f"{path} does not allow writing CODEX_HOME/auth.json — "

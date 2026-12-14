@@ -224,8 +224,8 @@ def test_a_flash_lane_run_records_the_flash_model(tmp_path):
     assert rc == 0
     (row,) = _rows(tmp_path)
     assert row["runner"] == "sub-antigravity-flash"
-    assert row["model"] == "gemini-3.8-flash-high"
-    assert row["requested_model"] == "gemini-3.8-flash-high"
+    assert row["model"] == "gemini-4-carbon-high"
+    assert row["requested_model"] == "gemini-4-carbon-high"
 
 
 def test_a_plain_antigravity_lane_run_still_records_its_own_model(tmp_path):
@@ -233,7 +233,7 @@ def test_a_plain_antigravity_lane_run_still_records_its_own_model(tmp_path):
     assert rc == 0
     (row,) = _rows(tmp_path)
     assert row["runner"] == "sub-antigravity"
-    assert row["model"] == "gemini-4-argon-high"
+    assert row["model"] == "gemini-4-neon-high"
 
 
 # ------------------------------------------------------------ the no-argon rule

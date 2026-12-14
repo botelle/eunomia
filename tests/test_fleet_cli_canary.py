@@ -392,6 +392,37 @@ def test_a_fake_codex_passes_startup_under_a_permissive_profile(cc, lane_mod, tm
     assert result["status"] == "pass", result
 
 
+@needs_sandbox_exec
+def test_the_reviewer_startup_sets_every_param_its_profile_reads(cc, lane_mod, tmp_path,
+                                                                 monkeypatch):
+    """operator/talos codex-review.sb reads CHECKOUT and BROKER; unset, real
+    sandbox-exec refuses the profile and a good candidate was reported failed."""
+    script = write_fake_codex(tmp_path / "cand", help_text=ALL_FLAGS_HELP, stream=ok_stream())
+    profile = tmp_path / "reviewer.sb"
+    profile.write_text(
+        '(version 1)\n(allow default)\n'
+        '(allow file-read* (subpath (param "LANE")) (subpath (param "CHECKOUT")))\n'
+        '(if (string=? (param "BROKER") "1") (allow file-read* (literal "/broker")))\n'
+        '(allow file-write* (literal (string-append (param "CODEX_HOME") "/auth.json")))\n')
+    monkeypatch.setattr(cc, "REVIEWER_PROFILE_PATH", str(profile))
+    orch = fake_orch(str(script))
+    result = cc._run_reviewer_startup(str(script), cc.tester_argv_tail(orch), lane_mod, orch,
+                                      tmp_path / "codex-home")
+    assert result["status"] == "pass", result
+
+
+def test_a_reviewer_profile_with_an_unknown_param_is_skipped_and_named(cc, tmp_path,
+                                                                       monkeypatch):
+    profile = tmp_path / "reviewer.sb"
+    profile.write_text(
+        '(allow file-read* (subpath (param "LANE")) (subpath (param "NEWTHING")))\n'
+        '(allow file-write* (literal (string-append (param "CODEX_HOME") "/auth.json")))\n')
+    monkeypatch.setattr(cc, "REVIEWER_PROFILE_PATH", str(profile))
+    result = cc._run_reviewer_startup("/bin/true", [], None, None, tmp_path)
+    assert result["status"] == "skipped"
+    assert "NEWTHING" in result["detail"]
+
+
 # --------------------------------------------------------------------- step 4
 
 

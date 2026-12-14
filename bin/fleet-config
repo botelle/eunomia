@@ -83,6 +83,23 @@ _lib_spec = importlib.util.spec_from_loader("fleetlib", _lib_loader)
 lib = importlib.util.module_from_spec(_lib_spec)
 _lib_loader.exec_module(lib)
 
+# `review_slots` (plan 0320) needs `POOLS` and the size bounds from
+# `reviewslots.py`. Loaded on first use inside its validator, never at import:
+# fleet-config is also deployed by file list (the broker, with fleet-watch), and
+# an import-time load would make a companion file it may not ship a requirement
+# for every key, protection verdicts included.
+_RS = None
+
+
+def _reviewslots():
+    global _RS
+    if _RS is None:
+        ldr = importlib.machinery.SourceFileLoader("reviewslots", str(BIN / "reviewslots.py"))
+        _RS = importlib.util.module_from_spec(importlib.util.spec_from_loader("reviewslots", ldr))
+        ldr.exec_module(_RS)
+    return _RS
+
+
 # Same override fleet-models honours — a `FLEET_DB` test or alternate-host
 # override must never reach the real fleet's database.
 DB = os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
@@ -347,6 +364,59 @@ def parse_lane_run_cap(value):
     return {k: int(v) for k, v in (p.split("=") for p in value.split(","))}
 
 
+def _review_slots_pieces(raw):
+    """{pool: n} for the pools `raw` names, in the order given. Same refusals as
+    `lane_run_cap`'s pieces (no bool, no float, no sign, no repeat), and stricter:
+    the pool set is closed and in code, so a mistyped name refuses by name."""
+    reviewslots = _reviewslots()
+    if not isinstance(raw, str):
+        raise ValueError("review_slots must be a string like 'claude=5,codex=3'")
+    pieces = {}
+    for piece in raw.split(","):
+        name, eq, n = (x.strip() for x in piece.partition("="))
+        if not eq:
+            raise ValueError(f"{piece.strip()!r} is not '<pool>=<n>'")
+        if name not in reviewslots.POOLS:
+            raise ValueError(f"{name!r} is not a review pool "
+                             f"(known: {', '.join(reviewslots.POOLS)})")
+        if name in pieces:
+            raise ValueError(f"pool {name!r} appears more than once")
+        if not (n.isascii() and n.isdigit()):
+            raise ValueError(f"{n!r} is not an integer")
+        if not 1 <= int(n) <= reviewslots.REVIEW_SLOTS_MAX:
+            raise ValueError(f"review_slots for {name!r} must be between 1 and "
+                             f"{reviewslots.REVIEW_SLOTS_MAX}, got {int(n)}")
+        pieces[name] = int(n)
+    return pieces
+
+
+def _validate_review_slots(raw):
+    """The canonical `<pool>=<n>` string of every pool, in `POOLS` order (plan
+    0320 D2). A pool not given takes REVIEW_SLOTS_DEFAULT. `0` is refused:
+    pausing an account is its gate's job. Reads no database; `set` merges the
+    given pieces over the stored value first (`_merge_review_slots`)."""
+    reviewslots = _reviewslots()
+    pieces = _review_slots_pieces(raw)
+    return ",".join(f"{p}={pieces.get(p, reviewslots.REVIEW_SLOTS_DEFAULT)}"
+                    for p in reviewslots.POOLS)
+
+
+def _merge_review_slots(raw, con):
+    """`raw`'s pieces laid over the current value, so `set review_slots codex=5`
+    changes codex alone. Called by `set_value` inside the write transaction."""
+    reviewslots = _reviewslots()
+    pieces = _review_slots_pieces(raw)
+    row = con.execute("SELECT value FROM fleet_setting WHERE key='review_slots'").fetchone()
+    current = reviewslots.parse(row[0] if row else None)
+    current.update(pieces)
+    return ",".join(f"{p}={current[p]}" for p in reviewslots.POOLS)
+
+
+def parse_review_slots(value):
+    """{pool: n} from a `review_slots` string."""
+    return _reviewslots().parse(value)
+
+
 # The closed key set (plan 0068 boundary: one key per plan). Each entry names
 # its validator, the env var `get`'s own fallback reads (the SAME one
 # `bin/fleet-watch` falls back to), and the default below that.
@@ -398,15 +468,14 @@ SETTINGS = {
     },
     # plan 0166 / ADR-0023 §6: what one intakebot job, and all intakebot jobs together, may
     # spend per UTC month on credits. `credits_intakebot_monthly_usd` at 0 is the kill
-    # switch for every intakebot credits spend, granted or not.
+    # switch for every intakebot credits spend, granted or not. No `env`: the intakebot worker's
+    # own environment must not be able to raise these (plan 0270 D2); `fleet-config set` only.
     "credits_intakebot_job_usd": {
         "validate": _validate_credits_intakebot_job_usd,
-        "env": "FLEET_CREDITS_INTAKEBOT_JOB_USD",
         "default": 5,
     },
     "credits_intakebot_monthly_usd": {
         "validate": _validate_credits_intakebot_monthly_usd,
-        "env": "FLEET_CREDITS_INTAKEBOT_MONTHLY_USD",
         "default": 25,
     },
     # plan 0083 D2: how many follow-up issues `bin/fleet-followups triage`
@@ -449,6 +518,17 @@ SETTINGS = {
     # wrote), and `get` answers `unset`.
     "lane_run_cap": {
         "validate": _validate_lane_run_cap,
+    },
+    # plan 0320 / ADR-0038: how many reviews may run at once in each vendor
+    # account's pool, queue and mopsus together. NO `env`: a tunable is a setting
+    # changed in Lynceus, never a committed file (a launchd plist is one). `set`
+    # merges the pools it names over the stored value (`merge`).
+    "review_slots": {
+        "validate": _validate_review_slots,
+        "merge": _merge_review_slots,
+        # A literal, so reading the default loads nothing; tests/test_review_slots.py
+        # asserts it equals `reviewslots.default_value()`.
+        "default": "claude=3,codex=3,gemini=3,muse=3",
     },
 }
 
@@ -805,6 +885,9 @@ REPO_EVENT_DETAIL_KEYS = ("key", "repo", "old", "new")
 # A subscription-scoped change (plan 0236) adds `subscription`, the same way;
 # `new` is None for an unset.
 SUBSCRIPTION_EVENT_DETAIL_KEYS = ("key", "subscription", "old", "new")
+# A host-scoped change (plan 0286) adds `host`, the same way; `new` is None
+# for an unset.
+HOST_EVENT_DETAIL_KEYS = ("key", "host", "old", "new")
 EVENT_TYPE = "fleet-setting-changed"
 
 SCHEMA = """
@@ -861,6 +944,28 @@ CREATE TABLE IF NOT EXISTS subscription_setting_change (
 );
 CREATE INDEX IF NOT EXISTS subscription_setting_change_key
   ON subscription_setting_change(subscription, key, changed_at);
+
+CREATE TABLE IF NOT EXISTS host_setting (
+  host        TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  value       INTEGER NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  updated_by  TEXT NOT NULL,
+  PRIMARY KEY (host, key)
+);
+
+CREATE TABLE IF NOT EXISTS host_setting_change (
+  host        TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  old         INTEGER,                    -- NULL on first write
+  new         INTEGER,                    -- NULL means unset
+  actor       TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_setting_change_key
+  ON host_setting_change(host, key, created_at);
 """
 
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -955,10 +1060,25 @@ def set_value(con, key, raw_value, actor="cli:unknown", source="fleet-config"):
     before writing anything. A `set` to the value already in force writes no
     row and emits no event — matching `fleet-models.set_runner`'s no-op rule."""
     _check_key(key)
-    new_value = SETTINGS[key]["validate"](raw_value)
+    merge = SETTINGS[key].get("merge")
+    if merge is None:
+        new_value = SETTINGS[key]["validate"](raw_value)
+    else:
+        # The write lock is taken BEFORE the merge reads the stored value, so two
+        # concurrent sets of different pools cannot both merge over the same old one.
+        SETTINGS[key]["validate"](raw_value)      # refuses before any lock is taken
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        try:
+            new_value = SETTINGS[key]["validate"](merge(raw_value, con))
+        except Exception:
+            con.rollback()
+            raise
     row = con.execute("SELECT value FROM fleet_setting WHERE key=?", (key,)).fetchone()
     old_value = row[0] if row else None
     if row is not None and old_value == str(new_value):
+        if merge is not None:
+            con.rollback()
         return False, new_value
     now = _now()
     con.execute(
@@ -1202,6 +1322,134 @@ def resolve_subscription_setting(key, subscription, db_path=None):
     return value, "subscription_setting", row[1]
 
 
+# ------------------------------------------------------------ host-scoped (0286)
+
+# How many jobs of each kind a host takes at once (ADR-0035). The owner sets
+# them through `bin/fleet-hosts set`, the only command that calls this write
+# path; `config/hosts.conf` supplies the starting value and the enrolment list.
+HOST_SETTINGS = ("xcode", "ci", "ci-linux", "sims")
+HOST_VALUE_MAX = 64
+
+
+def _hosts_module():
+    loader = importlib.machinery.SourceFileLoader("_fleet_config_hosts",
+                                                  str(BIN / "fleet-hosts"))
+    spec = importlib.util.spec_from_loader("_fleet_config_hosts", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _check_host(host):
+    """A host is enrolled by a reviewed row in config/hosts.conf, never by a
+    limit write (plan 0286 boundary)."""
+    if host not in _hosts_module()._load_rows():
+        raise ValueError(f"{host!r} has no row in config/hosts.conf — enrol it "
+                         "there first")
+
+
+def _check_host_key(key):
+    if key not in HOST_SETTINGS:
+        raise UnknownSetting(
+            f"{key!r} is not a host-scoped setting (known: {list(HOST_SETTINGS)})")
+
+
+def _host_value(raw):
+    """An integer 0..64. Not a bool, not a float, not '3.0'."""
+    if isinstance(raw, bool):
+        raise ValueError("not an integer from 0 to 64")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str) and re.fullmatch(r"\d+", raw.strip()):
+        value = int(raw.strip())
+    else:
+        raise ValueError(f"{raw!r} is not an integer from 0 to {HOST_VALUE_MAX}")
+    if not 0 <= value <= HOST_VALUE_MAX:
+        raise ValueError(f"{value} is not an integer from 0 to {HOST_VALUE_MAX}")
+    return value
+
+
+def _write_host_change(con, key, host, old, new, actor):
+    now = _now()
+    if new is None:
+        con.execute("DELETE FROM host_setting WHERE host=? AND key=?", (host, key))
+    else:
+        con.execute(
+            "INSERT INTO host_setting (host, key, value, created_at, updated_at, "
+            "updated_by) VALUES (?,?,?,?,?,?) ON CONFLICT(host, key) DO UPDATE SET "
+            "value=excluded.value, updated_at=excluded.updated_at, "
+            "updated_by=excluded.updated_by",
+            (host, key, new, now, now, actor))
+    con.execute(
+        "INSERT INTO host_setting_change (host, key, old, new, actor, created_at, "
+        "updated_at) VALUES (?,?,?,?,?,?,?)", (host, key, old, new, actor, now, now))
+    try:
+        _emit_event(con, actor, {"key": key, "host": host, "old": old, "new": new})
+    except Exception:
+        con.rollback()
+        raise
+    con.commit()
+
+
+def _host_row(con, key, host):
+    row = con.execute("SELECT value FROM host_setting WHERE host=? AND key=?",
+                      (host, key)).fetchone()
+    return row[0] if row else None
+
+
+def set_host_value(con, key, host, raw_value, actor="cli:unknown"):
+    """(changed, new_value). Refused before any write on a host with no
+    config/hosts.conf row, an unknown key, or a value outside 0..64; a set to
+    the value in force is a no-op."""
+    _check_host_key(key)
+    _check_host(host)
+    new_value = _host_value(raw_value)
+    old = _host_row(con, key, host)
+    if old == new_value:
+        return False, new_value
+    _write_host_change(con, key, host, old, new_value, actor)
+    return True, new_value
+
+
+def unset_host_value(con, key, host, actor="cli:unknown"):
+    """True if the owner's value was removed (the key returns to its
+    config/hosts.conf value)."""
+    _check_host_key(key)
+    _check_host(host)
+    old = _host_row(con, key, host)
+    if old is None:
+        return False
+    _write_host_change(con, key, host, old, None, actor)
+    return True
+
+
+def resolve_host_setting(host, key=None, db_path=None):
+    """The owner's value: an int for `(host, key)`, None when the owner set
+    none; with `key=None`, `{(host, key): value}` for every row. STRICT, like
+    `resolve_repo_setting`: a database that is missing, locked past the
+    timeout, or lacks the table raises ReadFailed, so the caller can fall back
+    to the last value it knew rather than read 'no row' as 'no limit'."""
+    path = db_path or DB
+    if not os.path.exists(path):
+        raise ReadFailed(f"{path} does not exist")
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = {(r[0], r[1]): r[2] for r in con.execute(
+                "SELECT host, key, value FROM host_setting")}
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise ReadFailed(f"could not read host_setting in {path}: {e}") from None
+    for (h, k), v in rows.items():
+        if k not in HOST_SETTINGS or not isinstance(v, int) or not 0 <= v <= HOST_VALUE_MAX:
+            raise ReadFailed(f"stored {k} for {h!r} is invalid: {v!r}")
+    if key is None:
+        return rows
+    _check_host_key(key)
+    return rows.get((host, key))
+
+
 def resolve_setting(key, fallback, fallback_source, db_path=None):
     """(value, source, changed_at). Tier 1: the `fleet_setting` row in an
     existing, readable database, opened READ-ONLY (this CLI is the one
@@ -1247,7 +1495,8 @@ def _env_fallback(key):
     spec = SETTINGS[key]
     if "env" not in spec and "default" not in spec:
         return None, "unset"           # plan 0100: a key with no fallback at all
-    raw = os.environ.get(spec["env"], "").strip()
+    # plan 0270 D2: a key with a default and no `env` is never read from the environment
+    raw = os.environ.get(spec["env"], "").strip() if "env" in spec else ""
     if raw:
         try:
             return spec["validate"](raw), "env"
@@ -1271,7 +1520,7 @@ def replay_events(rows):
     for detail_json in rows:
         try:
             d = json.loads(detail_json)
-            if "repo" in d or "subscription" in d:   # not ours (plan 0085, 0236)
+            if "repo" in d or "subscription" in d or "host" in d:   # not ours (0085, 0236, 0286)
                 continue
             key, new = d["key"], d.get("new")
             if key not in SETTINGS or not isinstance(new, str) or not new:
@@ -1314,6 +1563,13 @@ def _is_subscription_scoped(detail_json):
         return False
 
 
+def _is_host_scoped(detail_json):
+    try:
+        return "host" in json.loads(detail_json)
+    except (ValueError, TypeError):
+        return False
+
+
 def reconstruct_fleet_setting(con, ledger_complete=True):
     """Rebuild `fleet_setting` from the ledger's `fleet-setting-changed`
     events, as `fleet-collect` has ingested them into the `event` table of
@@ -1334,7 +1590,8 @@ def reconstruct_fleet_setting(con, ledger_complete=True):
     fallback, not read an empty table as 'configured to nothing'),
     "reconstructed", "refused", or "compared"."""
     rows = [r for r in _ledger_rows(con)
-            if not _is_repo_scoped(r[0]) and not _is_subscription_scoped(r[0])]
+            if not _is_repo_scoped(r[0]) and not _is_subscription_scoped(r[0])
+            and not _is_host_scoped(r[0])]
     report = {"action": "none", "events": len(rows), "rows": 0, "skipped": 0,
               "differs": [], "ledger_only": [], "table_only": []}
     if not rows:
@@ -1547,6 +1804,110 @@ def describe_subscription_reconstruction(report, limit=10):
         lines.append(f"subscription_setting: {report['skipped']} "
                      "subscription-scoped event(s) could not be read and "
                      "were skipped")
+    return lines
+
+
+def replay_host_events(rows):
+    """Fold host-scoped `fleet-setting-changed` events, in ledger order, into
+    `{(host, key): value}` (plan 0286). `new: null` is a delete. The host is
+    deliberately not checked against config/hosts.conf here: a restore must
+    not depend on a file that may since have lost the row."""
+    state, skipped = {}, 0
+    for detail_json in rows:
+        try:
+            d = json.loads(detail_json)
+            if "host" not in d:
+                continue
+            host, key, new = d["host"], d["key"], d.get("new")
+            if not isinstance(host, str) or not host:
+                raise ValueError
+            _check_host_key(key)
+            if new is not None:
+                if isinstance(new, bool) or not isinstance(new, int):
+                    raise ValueError
+                _host_value(new)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        if new is None:
+            state.pop((host, key), None)
+        else:
+            state[(host, key)] = new
+    return state, skipped
+
+
+def reconstruct_host_setting(con, ledger_complete=True):
+    """Rebuild `host_setting` from the ledger (plan 0286), never from
+    `host_setting_change`. Same rules as `reconstruct_subscription_setting`:
+    written only into an absent or empty table, a surviving table is compared
+    and reported, an incomplete ledger refuses."""
+    rows = [r for r in _ledger_rows(con) if _is_host_scoped(r[0])]
+    report = {"action": "none", "events": len(rows), "rows": 0, "skipped": 0,
+              "differs": [], "ledger_only": [], "table_only": []}
+    if not rows:
+        return report
+    state, skipped = replay_host_events(r[0] for r in rows)
+    report["skipped"] = skipped
+    try:
+        existing = {(r[0], r[1]): r[2] for r in con.execute(
+            "SELECT host, key, value FROM host_setting")}
+    except sqlite3.OperationalError:
+        existing = None
+
+    if not existing:
+        if not ledger_complete:
+            report["action"] = "refused"
+            return report
+        con.executescript(SCHEMA)
+        now = _now()
+        con.executemany(
+            "INSERT INTO host_setting (host, key, value, created_at, updated_at, "
+            "updated_by) VALUES (?,?,?,?,?,?)",
+            [(h, k, v, now, now, "reconstructed") for (h, k), v in sorted(state.items())])
+        con.commit()
+        if state:
+            report["action"] = "reconstructed"
+            report["rows"] = len(state)
+        return report
+
+    report["action"] = "compared"
+    for hk, value in sorted(state.items()):
+        have = existing.get(hk)
+        if have is None:
+            report["ledger_only"].append((hk, value))
+        elif have != value:
+            report["differs"].append((hk, have, value))
+    report["table_only"] = sorted(set(existing) - set(state))
+    return report
+
+
+def describe_host_reconstruction(report, limit=10):
+    action = report["action"]
+    if action == "none":
+        return []
+    lines = []
+    if action == "reconstructed":
+        lines.append(f"host_setting: was absent — reconstructed {report['rows']} "
+                     f"row(s) from {report['events']} host-scoped event(s)")
+    elif action == "refused":
+        lines.append("host_setting: absent but NOT reconstructed — an events file "
+                     "failed to ingest, so the ledger is incomplete")
+    elif action == "compared":
+        for (host, key), have, want in report["differs"][:limit]:
+            lines.append(f"host_setting: ledger disagrees on {host} {key}: table "
+                         f"has {have!r}, ledger says {want!r} — table left unchanged")
+        for (host, key), value in report["ledger_only"][:limit]:
+            lines.append(f"host_setting: ledger names {host} {key} = {value!r}, "
+                         "table has no such row — table left unchanged")
+        n = len(report["differs"]) + len(report["ledger_only"])
+        if n > limit:
+            lines.append(f"host_setting: ... and {n - limit} more disagreement(s)")
+        if report["table_only"]:
+            lines.append(f"host_setting: {len(report['table_only'])} row(s) have "
+                         "no ledger event — covered by the snapshot only")
+    if report["skipped"]:
+        lines.append(f"host_setting: {report['skipped']} host-scoped event(s) "
+                     "could not be read and were skipped")
     return lines
 
 

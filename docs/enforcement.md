@@ -105,19 +105,22 @@ bin/fleet-sim shutdown <udid>
 ```
 
 `boot` requires an ACTIVE `sim` lease for this host held by your session,
-refuses the **4th** booted simulator (the cap that kept cihost's OOM reaper at
-bay), and binds the UDID onto your lease under its lock so `fleet-status`
-answers "whose sim is that". At capacity it lists the holders and stops — it
-refuses, **never reaps** (Principle 4) — and `shutdown` holds that line for
-every LEASE-BOUND sim: a UDID bound to another session's active lease is
-refused with the holder named. A sim booted outside the ledger has no
-ownership record to check — UDID-exact addressing bounds the blast, but the
+refuses a booted simulator past the local host's `sims` limit in
+`config/hosts.conf` (plan 0257 — the cap that kept cihost's OOM reaper at
+bay, now a reviewed number per host instead of a fixed constant; a host
+with no row, or no `sims` key, takes none, never a default), and binds the
+UDID onto your lease under its lock so `fleet-status` answers "whose sim is
+that". At capacity it lists the holders and stops — it refuses, **never
+reaps** (Principle 4) — and `shutdown` holds that line for every
+LEASE-BOUND sim: a UDID bound to another session's active lease is refused
+with the holder named. A sim booted outside the ledger has no ownership
+record to check — UDID-exact addressing bounds the blast, but the
 guarantee is only as wide as the ledger. Raw `simctl` stays the human escape
 hatch, and a sim shut down that way leaves a stale binding the next
 `fleet-sim shutdown <udid>` clears without complaint (already-gone is the
-goal state). The ≤3 check runs under a
-host lock, so two racing boots cannot land at four. `FLEET_SIMCTL` overrides
-the simctl command (the test seam).
+goal state). The capacity check runs under a host lock, so two racing boots
+cannot land past it. `FLEET_SIMCTL` overrides the simctl command (the test
+seam); `FLEET_HOSTS_CONF` does the same for `config/hosts.conf`.
 
 ## fleet-pkill
 

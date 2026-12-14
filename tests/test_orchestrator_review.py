@@ -435,7 +435,7 @@ def test_a_fix_round_whose_credential_was_rejected_says_so_first(tmp_path):
         tmp_path, exit_code=1, auth_error="Failed to authenticate: OAuth session expired",
         backend_error={"status": 401, "message": "Failed to authenticate"})
     assert why == (f"{mod.CREDENTIAL_REJECTED}: Failed to authenticate: OAuth "
-                   "session expired (fix round 1)")
+                   "session expired (fix round 1) — after work began")
 
 
 def test_a_fix_session_that_died_carries_its_exit_code(tmp_path):
@@ -576,7 +576,7 @@ def test_an_unreadable_read_that_recovers_does_not_end_the_loop(tmp_path):
 
 def test_a_repo_with_no_ci_configured_resolves_after_confirming(tmp_path):
     """Forgejo returns state "" with an empty list for a commit with no
-    statuses — MEASURED on operator/ladon. The earlier version read that empty
+    statuses — MEASURED on operator/trusthost. The earlier version read that empty
     string as unreadable, which would have failed round one on every repo
     without CI (review 2441 HIGH), and its fixture served `pending` with an
     empty list, a shape the forge never produces.

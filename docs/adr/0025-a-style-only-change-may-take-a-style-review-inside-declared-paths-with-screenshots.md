@@ -95,8 +95,9 @@ ordinals post as the same accounts as every reviewer position: ordinal 1 as
 of approvals and ADR-0024 §3 are unchanged.
 
 **5. The review is lighter in cost only.** The style reviewer is dispatched
-without shell or write tools. It reads only the evidence folder and reviews
-against a rubric for visual change. The review bar, the CI gate, what a HIGH
+without shell or write tools. It reads the evidence folder and the diff of the declared files (the diff is what
+lets it flag a non-visual hunk; `dispatch-review.py` in `operator/talos` passes it,
+as of 7a37598) and reviews against a rubric for visual change. The review bar, the CI gate, what a HIGH
 means and the approvals required are the same as for any review. A hunk that is
 not a visual value is a HIGH. That is the reviewer's check behind the path
 check, because a declared file written in a programming language can still hold

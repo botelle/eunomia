@@ -170,3 +170,50 @@ def test_the_section_is_the_same_whatever_the_triager_says():
     # no model text enters it: every line is a table row, a count, or a fenced gap.
     for line in render(doc).splitlines():
         assert (not line or line.startswith(("|", "-", ">", "`", "###", "Gaps", "Partial"))), line
+
+
+# ---------------------------------------------------- plan 0278 D5
+def _kinds():
+    return {"all pass": ["pass", "pass"], "all fail": ["fail", "fail"], "all skip": ["skip"],
+            "pass+skip": ["pass", "skip"], "fail+skip": ["fail", "skip"], "error only": ["error"]}
+
+
+def test_every_pair_of_outcome_mixes_gets_exactly_one_verdict():
+    import itertools
+    kinds = _kinds()
+    for (na, oa), (nb, ob) in itertools.product(kinds.items(), repeat=2):
+        a = lane("sub-a", 2, [T(f"a{i}", o, ["D1"]) for i, o in enumerate(oa)])
+        b = lane("sub-b", 3, [T(f"b{i}", o, ["D1"]) for i, o in enumerate(ob)])
+        v = verdicts(build([a, b], [("D1", "one")]))
+        assert list(v) == ["D1"], (na, nb)
+        clean_a, clean_b = set(oa) == {"pass"}, set(ob) == {"pass"}
+        fail_a, fail_b = bool({"fail", "error"} & set(oa)), bool({"fail", "error"} & set(ob))
+        if clean_a and clean_b:
+            want = "agree-pass"
+        elif fail_a and fail_b:
+            want = "agree-fail"
+        elif (clean_a and fail_b) or (clean_b and fail_a):
+            want = "disagree"
+        else:
+            want = "inconclusive"
+        assert v["D1"] == want, (na, nb)
+
+
+def test_all_pass_against_all_skip_is_inconclusive():
+    a = lane("sub-a", 2, [T("a", "pass", ["D1"])])
+    b = lane("sub-b", 3, [T("b", "skip", ["D1"])])
+    assert verdicts(build([a, b], [("D1", "one")])) == {"D1": "inconclusive"}
+
+
+def test_a_lane_that_did_not_run_is_missing_and_the_comparison_partial():
+    a = lane("sub-a", 2, [T("a", "pass", ["D1"])])
+    b = lane("sub-b", 3, [])
+    b["run"] = {"outcome": "refused", "reason": "the lane adds no test file"}
+    c = build([a, b], [("D1", "one")])
+    # Only the lane that ran is compared: one lane's all-pass is agree-pass,
+    # and the missing lane is what makes the comparison partial, not a verdict.
+    assert verdicts(c) == {"D1": "agree-pass"}
+    assert c["partial"] is True
+    assert c["lanes_missing"] == [{"runner": "sub-b", "pr": 3,
+                                   "reason": "the lane adds no test file"}]
+    assert "sub-b" not in c["items"][0]["lanes"]

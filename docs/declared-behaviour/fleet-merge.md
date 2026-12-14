@@ -15,7 +15,13 @@ left unmerged and logged but, unlike check 4's protected paths, never paged.
 A `critical: true` group never makes a repository itself autonomous: check 1
 (autonomy) still runs first, and a critical repository is still not touched
 at all. An unreadable or unverifiable model policy or vendored catalog is
-undecidable, not "no critical paths" — it pages and merges nothing.
+undecidable, not "no critical paths" — it pages and merges nothing. The
+critical-path read is loaded by the check itself, not at start-up: a reader
+that will not load makes each pull request that needs check 4b undecidable (a
+protected-path pull request keeps its owner-ready page, noting the read
+failed) and nothing else stops. Once per episode `bin/fleet-alarm` is run to
+send a `fleet-merge hold: critical-path read failed` page, which names only
+the exception class and, for a syntax error, its file and line.
 
 A `src` pull request whose only remaining failure at check 9 (integration
 tests) is a non-pass test still merges when every such test is discharged
@@ -34,7 +40,8 @@ least one test in the findings still `pass`. Any other class, a missing or
 duplicated test, a disposition with a non-integer `pr`, a stale or
 mismatched `triage.json`, a reopened or merged lane pull request, or no
 passing test at all refuses there instead, naming the first such condition
-that failed. Logged as
+that failed. The refusal reads `<n> of <m> tests are not pass; triage: <why>`
+(check `9 integration tests`). Logged as
 `merged (check 9: <k> lane tests discharged as test-harness-gap)` rather
 than `merged (all checks hold)` when it merges this way.
 
@@ -48,6 +55,37 @@ context that is not `success` refuses `8 ci: <context> is <state>`. A
 repository with no such setting, or whose database does not exist at all,
 keeps check 8 exactly as it reads without this rule. A `tests` pull request
 never reads this setting.
+
+A `tests` pull request's `Tests-for:` plan may be at any status on `main`
+except `abandoned` (plan 0229 D1 relaxes check `t2` from `ready`/`done`); an
+`abandoned` plan refuses there and the pull request is closed under D2(b).
+Once every other check holds for a `tests` pull request, a title starting
+`WIP:` or `[WIP]` (case-insensitive) is PATCHed, unconditionally, to drop the
+prefix; the pull request is then re-read, and the merge is refused this pass
+— no merge, but the PATCH has already gone out — if that PATCH failed, the
+re-read failed, the head had already moved by the time of the re-read, or
+the title still reads as WIP after it. Each of those four failures is logged
+once per pull request head, never retried and never paged: a failed PATCH is
+left for the next pass exactly like a failed merge, since a lane that lands
+on a later pass with the prefix already gone needs no title step at all.
+Check 11 then runs, same as always, as the last forge read before the merge
+call (plan 0229 D1). A pull request landed this way logs
+`merged (dropped WIP prefix)`.
+
+A `tests` pull request that can never land is **closed** instead of being
+decided at all: either a reviewer account withholds at its current head (the
+same test `bin/orchestrator`'s `approval_stands` applies, restated rather
+than imported) and the plan's `Plan: <id>` pull request has already merged,
+or its `Tests-for:` plan is `abandoned` on `main` (plan 0229 D2). The first
+case upserts the lane onto an issue of its own
+(`Lane-closed-for: <plan>`, one line per lane, written and read back by the
+`agent_merger` account — never `fleet-triage`'s `Lane-defects-for:`), then
+both cases post a comment, close the pull request, and post a second,
+confirming comment — in that order, so a failed write at any step leaves the
+pull request open for the next pass to retry. A
+`lane-closed-unlanded-confirmed` marker, or plan 0176's own
+`lane-closed-confirmed` marker, already at the current head means a person
+reopened it, and it is left alone until the head moves again.
 
 A pull request that passed every other check still merges only while
 `bin/fleet-watch`'s record of its repository's `main` test state, read
@@ -84,6 +122,23 @@ again rather than settling on it; this check reads the `provisional` field
 only for `green`, and reads a record with none (every one `fleet-watch`
 writes before it restarts itself onto this plan's code) as not provisional.
 
+**Refusal reasons of the two checks above, as logged.**
+- `11 main state`:
+  - `main is red at <sha8>: <failing contexts>`
+  - `main's tests are still running at <sha8>`
+  - `main's state is provisional: fleet-watch has not read the new tip's own tests yet`
+  - `main's test state is unknown`
+  - `main moved to <tip8>; its state is not read yet`
+  - `main's test state is not readable (<which>)`, where `<which>` is `no record`,
+    `unparseable record` or `record <n> minutes old`. This is the one that pages:
+    title `fleet-merge cannot decide`, body `<repo>: main's test state is not
+    readable (<which>)`.
+- `t5 meeting`:
+  - `no eunomia/meeting status on the head`
+  - `eunomia/meeting is <state>`
+  - `eunomia/meeting was created by <account>`
+  - `eunomia/meeting is success but not a meeting result (<description>)`
+
 **Exit codes.**
 - `0`: a pass completed, including one where some pull requests were
   undecidable (those page) or the repository list could not be read (paged,
@@ -113,10 +168,12 @@ writes before it restarts itself onto this plan's code) as not provisional.
   later check still runs, and the refusal logged is whichever one of those
   fails, or check 4 again if none do.
 - A push notification for an undecidable read or an identity failure, through
-  the same channel as the other watchers, and marker files recording which
+  the same channel as the other watchers (except the critical-path hold page,
+  below), and marker files recording which
   episodes have been paged. The same channel also carries, once per pull
   request head, a page for a `src` pull request refused only at check 4 with
-  every later check holding: title "Ready for your merge", body naming the
+  every later check holding (sent by `bin/fleet-alarm` instead when check 4b
+  could not be read, see below): title "Ready for your merge", body naming the
   repository, pull request number, plan, head and protected path, and the
   pull request's web URL. It also carries, once per repository per episode, a
   page for a repository whose `main`-state record (check 11) is unusable:
@@ -131,5 +188,29 @@ writes before it restarts itself onto this plan's code) as not provisional.
   nothing.
 - Never touches a critical repository, not even to comment, including never
   reading its `main`-state record.
+- Its only non-merge writes (plan 0229): a title PATCH dropping a `tests`
+  pull request's `WIP:`/`[WIP]` prefix once every other check holds (D1);
+  and, for a `tests` pull request that can never land, an issue
+  (`Lane-closed-for: <plan>`, withheld lanes only), two comments and a close
+  PATCH (D2). D1's title PATCH is attempted once, never retried and never
+  paged: a failure (the PATCH itself, the re-read, a moved head, or a title
+  that still reads as WIP) is logged once per pull request head and left for
+  the next pass, exactly like a failed merge. D2's writes are retried up to 3
+  times (2s, then 8s) on a transport failure or a 5xx, then page once
+  through `fleet-watch notify`; a 4xx or an exhausted retry leaves the pull
+  request for the next pass — except the confirming comment, which a closed
+  pull request no longer reaches through the open-pull-request list at all,
+  so it is retried from a local record instead, kept until that comment is
+  confirmed posted.
+- Pages that do not go through the watchers' channel (plan 0301): the
+  `fleet-merge hold: critical-path read failed` page, once per episode under
+  the `critical-read` marker, and the `Ready for your merge` page of a
+  protected pull request whose check 4b could not be read, are both sent by
+  running `bin/fleet-alarm` as a child process (angelia only), because the
+  watchers' channel loads `bin/orchestrator`, which may be what failed. A
+  failed hold-page delivery is not retried in the same pass; its one-line
+  status goes to the log and the recorded page. Every other page, including
+  the per-pull-request `fleet-merge cannot decide`, still goes through the
+  watchers' channel.
 - Stdout: the log lines.
 

@@ -264,8 +264,9 @@ failures, pr, note}`. Two more keys sit on the row itself, beside `stages`:
 - **`budget_seconds`** is the bound ONE attempt gets (never a stage total, so
   a retried stage does not read as over budget for time already spent and
   done): the repo's `config/impl-bounds.conf` minutes for `implementation`,
-  the per-round review dispatch timeout for `review`, `bin/fleet-meet`'s
-  `MEET_TIMEOUT_SECONDS` (900) per lane run for `test`, the wait Forgejo's own
+  the per-round review dispatch timeout for `review`, `bin/fleet-lane`'s
+  `SPAWN_TIMEOUT_SECONDS` (1800) per lane run for `test` (the bound the timed
+  `lane_run` attempt really has, not `fleet-meet`'s 900), the wait Forgejo's own
   CI history bounds for `ci` (only while a wait is actually running — a fix
   pass that outlasts a PRIOR wait's bound is not a slow build, so
   `over_budget` on `ci` stays `null` outside that one case), and `null` for
@@ -447,7 +448,11 @@ calls that plan rejected, waiting on a redispatch, not merged.
    no `answered` phase after it.
 4. **`not_closed`**: no open marked pull request, and the settled one is
    merged — whether the plan file says `ready` or `draft`, because a merged
-   pull request is a fact about the code and a status is a word in a file.
+   pull request is a fact about the code and a status is a word in a file. When
+   the newest hold event for the plan is a `partial` one, `detail` adds the fixed
+   sentence `PR #N records that part of the plan was left undone.` It never
+   quotes the PR body or the event's text (plan 0271): the ledger is published,
+   and the Remainder line restates the technical plan.
 5. **`draft`**: the status is `draft` (checked after `not_closed`, so work
    that merged under a draft is never read as merely "not dispatched yet").
 6. **`failed`, closed without merge**: no open marked pull request, and the
@@ -555,3 +560,9 @@ What the hand-built join could not have shown:
 dispatcher was armed. Twelve on the first run and twelve four days later is the
 baseline; a thirteenth would be a finding about how work actually gets done
 here, and belongs in front of the owner rather than in a column.
+
+## Plan 0278: the test stage's budget
+
+The test stage times the `lane_run` attempt, which `bin/fleet-lane` bounds by
+`SPAWN_TIMEOUT_SECONDS` (1800), not by `fleet-meet`'s timeout. `_TEST_LANE_BUDGET_SECONDS`
+in `bin/fleet-plan` is 1800 and a test asserts the two are equal.

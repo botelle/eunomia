@@ -186,6 +186,30 @@ def test_a_column_moving_to_the_next_panel_down_is_not_reported(tmp_path):
     assert rc == 0, out
 
 
+def test_a_run_that_spills_straight_into_the_next_panel_is_reported(tmp_path):
+    """No line lands in open space: the run walks across the next box's top edge.
+
+    The panels are 12px apart and the column steps 20px, so the third line goes
+    from inside the first panel to inside the second. It and the line after it
+    are the first panel's overflow. The second panel's own label, 60px further
+    down and off the run's pitch, is not.
+    """
+    rc, out = _run(tmp_path, """
+<rect class="panel" x="500" y="100" width="300" height="56"/>
+<text class="b" x="520" y="130">first panel, line one</text>
+<text class="b" x="520" y="150">first panel, line two</text>
+<rect class="panel" x="500" y="168" width="300" height="140"/>
+<text class="b" x="520" y="170">spilled line three</text>
+<text class="b" x="520" y="190">spilled line four</text>
+<text class="b" x="520" y="250">second panel's own label</text>
+""")
+    assert rc == 1, out
+    assert "'spilled line three'" in out, out
+    assert "'spilled line four'" in out, out
+    assert "second panel's own label" not in out, out
+    assert out.count("(500,100) 300x56") == 2, out
+
+
 def test_a_descender_hanging_past_the_edge_is_reported(tmp_path):
     """A baseline just inside the edge: the glyph's tail is not.
 

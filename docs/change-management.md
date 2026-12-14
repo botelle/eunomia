@@ -26,22 +26,32 @@ enforcing code merged to `main`, given in the table in §3.
 
 ## 3. The control table
 
-`in force from` was filled on 2026-10-06 from `git log --first-parent main`
-(merge commit SHA and date), never from an ADR's date. `not yet in force`
-means the enforcing code is not on `main`. Branch-protection rules live in
-Forgejo, outside this repository, and this run did not read them, so they are
-not dated here.
+`in force from` takes one of three forms, and nothing else:
+
+- a merge on this repository's `main`: `<sha> <date>`, the first-parent merge
+  commit and its date from `git log --first-parent main`, never an ADR's date;
+- a merge in another repository, for a control that repository enforces:
+  `<owner/repo>@<sha> <date>`;
+- forge configuration, for a control enforced by branch protection or another
+  forge setting: `forge configuration, not dated here; A7 snapshots record it`.
+  This repository cannot read branch protection without the admin token, so it
+  does not claim a date for it.
+
+Rows were re-filled on 2026-12-10 (first filled 2026-10-06). The two merges
+used are `bin/fleet-record` in `0962e27` (2026-10-07, plan 0119) and
+`bin/fleet-attest` in `b4e2b77` (2026-10-29, plan 0120). A control that needs
+both the recorder and its check is in force from the later one.
 
 | id | control | implemented by | in force from | evidence fields | check |
 |---|---|---|---|---|---|
-| C1 | Every change to `main` arrives through a merged pull request | branch protection; ADR-0020 §4 | not yet in force (recorder and check not on `main`; branch protection not verified in this change) | `merge_sha`, `pr` | A1 |
-| C2 | Planned work on an autonomous repo was authorised by the owner | ADR-0019 §2, §4 | not yet in force | `plan.id`, `plan.status_at_merge`, `plan.commit`, `plan.commit_merged_by` | A2 |
-| C3 | Code an agent merges was approved at its head by both reviewer accounts (the model is recorded, not compared); for owner merges, the review each had is recorded | ADR-0019 §3; ADR-0004; ADR-0020 §1 | not yet in force | `reviews[]` | A3 |
-| C4 | No agent account approves or merges a change it authored; every owner merge is recorded | ADR-0019 §4; ADR-0020 §2 | not yet in force | `author`, `merged_by`, `reviews[].account` | A4 |
-| C5 | Changes pass required tests before merge | ADR-0019 §4; branch protection | not yet in force (branch protection not verified in this change) | `statuses[]`, `required_contexts` | A5 |
-| C6 | Only the authorised merger merges, within its limits | ADR-0019 §2, §4 | not yet in force | `merged_by`, `autonomy`, `files` | A6 |
-| C7 | Changes to the controls themselves are recorded | ADR-0019 §1; ADR-0020 §3 | not yet in force (the autonomy setting and its ledger entries merged to `main` 2026-09-30, `1a3dd0b`; the recorded change events and protection snapshots are not on `main`) | autonomy change events; protection snapshots | A7 |
-| C8 | The record is complete and unedited | ADR-0020 §3, §5 | not yet in force | `source`, `supersedes`, the evidence repository's history | A8 |
+| C1 | Every change to `main` arrives through a merged pull request | branch protection; ADR-0020 §4 | forge configuration, not dated here; A7 snapshots record it | `merge_sha`, `pr` | A1 |
+| C2 | Planned work on an autonomous repo was authorised by the owner | ADR-0019 §2, §4 | `b4e2b77` 2026-10-29 (recorder `0962e27` 2026-10-07) | `plan.id`, `plan.status_at_merge`, `plan.commit`, `plan.commit_merged_by` | A2 |
+| C3 | Code an agent merges was approved at its head by both reviewer accounts (the model is recorded, not compared); for owner merges, the review each had is recorded | ADR-0019 §3; ADR-0004; ADR-0020 §1 | enforced by the merger's own repository, `<owner/repo>@<sha> <date>` not read in this change, so not dated here; the record and check are `b4e2b77` 2026-10-29 | `reviews[]` | A3 |
+| C4 | No agent account approves or merges a change it authored; every owner merge is recorded | ADR-0019 §4; ADR-0020 §2 | `b4e2b77` 2026-10-29 (recorder `0962e27` 2026-10-07) | `author`, `merged_by`, `reviews[].account` | A4 |
+| C5 | Changes pass required tests before merge | ADR-0019 §4; branch protection | forge configuration, not dated here; A7 snapshots record it | `statuses[]`, `required_contexts` | A5 |
+| C6 | Only the authorised merger merges, within its limits | ADR-0019 §2, §4 | `b4e2b77` 2026-10-29 (recorder `0962e27` 2026-10-07) | `merged_by`, `autonomy`, `files` | A6 |
+| C7 | Changes to the controls themselves are recorded | ADR-0019 §1; ADR-0020 §3 | `b4e2b77` 2026-10-29 (protection snapshots and `control-change`; the autonomy setting and its ledger entries merged to `main` 2026-09-30, `1a3dd0b`) | autonomy change events; protection snapshots | A7 |
+| C8 | The record is complete and unedited | ADR-0020 §3, §5 | `b4e2b77` 2026-10-29 (A8 history check) | `source`, `supersedes`, the evidence repository's history | A8 |
 
 ## 4. The change record
 

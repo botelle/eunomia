@@ -66,8 +66,9 @@
                 "reason_redacted": {"type": "array", "items": {"type": "string"}},
                 "source_path": {"type": "string"},
                 "duration_s": {"type": "number"},
-                "covers": {"type": "array", "items": {"type": "string"}, "$comment": "plan 0142: the plan item ids the test's `covers` markers name. Optional so a document written before plan 0142 still validates."},
-                "covers_unknown": {"type": "array", "items": {"type": "string"}, "$comment": "plan 0142: ids in `covers` that the plan at the implementation head does not list; absent when that plan could not be read"}
+                "covers_note": {"type": "string", "maxLength": 200, "$comment": "plan 0278 D6: names the test whose `covers` marker was malformed or over a cap"},
+                "covers": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 64}, "$comment": "plan 0142: the plan item ids the test's `covers` markers name. Optional so a document written before plan 0142 still validates."},
+                "covers_unknown": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 64}, "$comment": "plan 0142: ids in `covers` that the plan at the implementation head does not list; absent when that plan could not be read, unless the test carried a malformed `covers` marker (plan 0278 D6): then it holds only the bounded text of those markers, never an id judged against the plan"}
               }
             }
           }
